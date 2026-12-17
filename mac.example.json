@@ -1,0 +1,9 @@
+{
+  "state": "/private/local/xiaoluo-state",
+  "client": "/private/local/dsh-im/src/channels/shared/harness-client.mjs",
+  "endpoint": "https://console.example.org/xiaoluo/",
+  "workspace": "/private/local/workspace",
+  "output": "/private/local/workspace/exports",
+  "baseUrl": "http://127.0.0.1:3080",
+  "root": "/Volumes/agent/room-media"
+}
