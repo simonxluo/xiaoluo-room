@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Xiaoluo’s room",
+    "description": "Configure the connection in DSH plugin settings. Choose Room next to the session title to check connectivity, run a probe and read messages in the right sidebar. Sending requires an active connection."
+  }
+}

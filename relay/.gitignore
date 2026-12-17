@@ -1,0 +1,7 @@
+/room-relay
+/relay
+*.db
+*.db-*
+*.sqlite*
+.env*
+*.env

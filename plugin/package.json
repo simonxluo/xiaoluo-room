@@ -1,0 +1,52 @@
+{
+  "name": "dsh-xiaoluo-room",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Two-device live room with authenticated WebSocket relay for DeepSeek Harness",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/simonxluo/xiaoluo-room.git",
+    "directory": "plugin"
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": "^0.3.0-rc.3"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "link.js",
+    "client.js",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.3",
+    "@deepseek-ai/schemastery": "3.20.1",
+    "ws": "8.23.3"
+  }
+}
