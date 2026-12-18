@@ -38,6 +38,10 @@ export function createLink(config) {
   let cursor=url?saved.read():0, persisted=false, dirty=false, saveTimer, gap=null, problem=null
   let protocol=legacy?'sse/1':'ws/1', messages=[], revision=randomUUID()
   const pending=new Map()
+  // Observers fire only for live peer frames after the handshake: staged replay, history
+  // backfill and this device's own sends never notify, so a reconnect cannot wake anyone.
+  const listeners=new Set()
+  function onMessage(fn){ listeners.add(fn); return () => listeners.delete(fn) }
   function status(known){
     return {state,url:url||'',role,nextRetry,revision,version,protocol,cursor,persisted,gap,problem,
       ...(known===revision?{}:{messages:messages.slice()})}
@@ -57,6 +61,7 @@ export function createLink(config) {
     cursor=m.id;messages.push(m)
     if(messages.length>100) messages.shift()
     changed()
+    if(m.who!==role) for(const fn of listeners){ try{ fn(m) }catch{} }
   }
   function close(){
     const old=active;active=null
@@ -218,5 +223,5 @@ export function createLink(config) {
       }catch{finish(false)}
     })
   }
-  return {status,probe,send,start(){if(!retry)connect()},stop(){stopped=true;close();state='idle'}}
+  return {status,probe,send,onMessage,start(){if(!retry)connect()},stop(){stopped=true;close();state='idle'}}
 }
