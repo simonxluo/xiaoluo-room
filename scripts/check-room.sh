@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+node --test test/*.test.mjs
+(
+  cd relay
+  go vet ./...
+  go test -race ./...
+  go build -trimpath -o "$scratch/relay" .
+)
+(
+  cd plugin
+  npm ci --ignore-scripts --no-audit --no-fund
+  for source in *.js; do node --check "$source"; done
+  TEST_RELAY="$scratch/relay" node --test test/*.test.js
+  npm pack --ignore-scripts --pack-destination "$scratch" --silent
+  tar -tzf "$scratch"/dsh-xiaoluo-room-*.tgz >"$scratch/files"
+  for file in index.js client.js legacy.js link.js session.js cordis.patch.yml; do
+    grep -Fxq "package/$file" "$scratch/files"
+  done
+)

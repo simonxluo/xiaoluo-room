@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -154,7 +155,12 @@ func TestRetentionAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = database(t, path)
-	history, seq, err := snapshot(db, 0)
+	rd, seq, err := replay(context.Background(), db, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var history []message
+	err = rd.stream(func(v any) error { history = append(history, v.(message)); return nil })
 	if err != nil || len(history) != 2000 || seq != 2002 {
 		t.Fatal(len(history), seq, err)
 	}
@@ -165,5 +171,93 @@ func TestRetentionAndRestart(t *testing.T) {
 	}
 	if m, fresh, err := save(db, "mac", "changed", history[0].Nonce); err != nil || fresh || m != history[0] {
 		t.Fatal("lost dedup after restart")
+	}
+}
+
+func TestReadersSeeOneSnapshotDuringTrimming(t *testing.T) {
+	db := database(t, filepath.Join(t.TempDir(), "snapshot.db"))
+	text := strings.Repeat("x", maxText)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < historySize; i++ {
+		if _, err := tx.Exec("INSERT INTO messages(who,text,t,nonce) VALUES ('server',?,0,?)", text, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	readers := make([]*replayReader, 8)
+	for i := range readers {
+		var high int64
+		readers[i], high, err = replay(context.Background(), db, 0)
+		if err != nil || high != historySize {
+			t.Fatalf("snapshot %d %v", high, err)
+		}
+	}
+	if _, fresh, err := save(db, "mac", "new", nonce); err != nil || !fresh {
+		t.Fatal(err)
+	}
+	done := make(chan error, 8)
+	for _, rr := range readers {
+		go func() {
+			n := 0
+			err := rr.stream(func(v any) error {
+				n++
+				if v.(message).ID != int64(n) {
+					return fmt.Errorf("mixed epochs at %d", n)
+				}
+				return nil
+			})
+			if err == nil && n != historySize {
+				err = fmt.Errorf("only %d messages", n)
+			}
+			done <- err
+		}()
+	}
+	for range readers {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+func TestNegotiatedIdentity(t *testing.T) {
+	addr := serve(t)
+	c, _, err := websocket.DefaultDialer.Dial(addr, http.Header{"Authorization": {"Bearer " + macKey}, "X-Room-Protocol": {"2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r := receive[readyV2](t, c)
+	if r.Role != "mac" || r.Protocol != 2 || r.Type != "ready" {
+		t.Fatal("invalid handshake")
+	}
+}
+
+func TestReplayWindow(t *testing.T) {
+	db := database(t, filepath.Join(t.TempDir(), "window.db"))
+	for i := 0; i < 120; i++ {
+		if _, _, err := save(db, "mac", "hi", fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ since, window, first int64 }{{0, 100, 21}, {101, 100, 102}, {0, 0, 1}} {
+		rd, high, err := replayWindow(context.Background(), db, tc.since, tc.window)
+		if err != nil || high != 120 {
+			t.Fatal(high, err)
+		}
+		want := tc.first
+		err = rd.stream(func(v any) error {
+			if v.(message).ID != want {
+				return fmt.Errorf("expected %d", want)
+			}
+			want++
+			return nil
+		})
+		if err != nil || want != 121 {
+			t.Fatal(want, err)
+		}
 	}
 }

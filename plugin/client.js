@@ -7,6 +7,8 @@ window.__ModuleLoader__.load({
     const body = 'sidebar.right.pane.tab'
     const labels = {
       zh: {
+        build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'连接需检查，身份或凭据不匹配。',
+        grant:'允许本端助手发言', revoke:'结束授权', budget:'剩余发言次数', policy:'授权后 10 分钟内最多 4 次。收到消息不会自动唤醒助手。',legacyOver:'旧房间最多支持 4000 个字符。',
         title: '小罗的房间', open: '打开小罗的房间', room: '房间', loading: '读取中…', idle: '未连接',
         online: '已连接', offline: '已断开', connecting: '连接中…', retry: '下次重连', unknown: '状态不可用',
         address: '地址', role: '身份', unset: '未设置', setup: '在 DSH 插件设置中修改连接信息。',
@@ -16,6 +18,8 @@ window.__ModuleLoader__.load({
         error: '未确认发送结果，请先查看消息记录。', unavailable: '暂时读不到房间状态，正在重试。',
       },
       en: {
+        build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check connection, role and credentials.',
+        grant:'Allow local agent', revoke:'End grant', budget:'Turns left', policy:'Up to 4 sends in 10 minutes. Incoming messages do not wake the agent.',legacyOver:'Legacy rooms accept 4,000 characters.',
         title: 'Xiaoluo’s room', open: 'Open Xiaoluo’s room', room: 'Room', loading: 'Loading…', idle: 'Not connected',
         online: 'Connected', offline: 'Disconnected', connecting: 'Connecting…', retry: 'Next retry', unknown: 'Unavailable',
         address: 'Address', role: 'Identity', unset: 'Not set', setup: 'Edit the connection in DSH plugin settings.',
@@ -63,7 +67,7 @@ window.__ModuleLoader__.load({
     function address(raw) {
       try {
         const u = new URL(raw)
-        if (['ssh:', 'wss:', 'ws:'].includes(u.protocol) && u.host) {
+        if (['ssh:', 'wss:', 'ws:', 'http:'].includes(u.protocol) && u.host) {
           return `${u.protocol}//${u.host}${u.pathname === '/ws' ? '/ws' : ''}`
         }
       } catch { /* not configured */ }
@@ -106,6 +110,7 @@ window.__ModuleLoader__.load({
           const [notice, setNotice] = useState('')
           const [revision, refresh] = useState(0)
           const log = useRef(null)
+          const lastRevision = useRef(null)
           const pinned = useRef(true)
           const active = useRef(null)
           useEffect(() => () => active.current?.abort(), [])
@@ -119,8 +124,8 @@ window.__ModuleLoader__.load({
               current = new AbortController()
               const { signal } = current
               try {
-                const value = await call('status', {}, signal)
-                if (!signal.aborted) { setData(value); setStale(false) }
+                const value = await call('status', {known:lastRevision.current}, signal)
+                if (!signal.aborted) { lastRevision.current=value.revision; setData(old=>({...value,messages:value.messages??old?.messages??[]})); setStale(false) }
               } catch {
                 if (!signal.aborted) setStale(true)
               } finally {
@@ -143,7 +148,8 @@ window.__ModuleLoader__.load({
           }, [messages.at(-1)?.id, tab.visible])
           const online = data?.state === 'online' && !stale
           const text = draft.trim()
-          const over = new TextEncoder().encode(text).length > 8192
+          const tooLong=data?.protocol==='sse/1' && text.length>4000
+          const over = tooLong || new TextEncoder().encode(text).length > 8192
           const canSend = online && text && !over && !busy
           async function run(method) {
             if (active.current || (method === 'send' && !canSend)) return
@@ -152,11 +158,11 @@ window.__ModuleLoader__.load({
             setBusy(method)
             setNotice('')
             try {
-              const result = await call(method, method === 'send' ? { text } : {}, controller.signal)
+              const result = await call(method, method === 'send' ? { text } : method === 'allow' ? {enabled:!data?.turns} : {}, controller.signal)
               if (controller.signal.aborted) return
               if (!result?.ok) throw new Error('Room action failed')
               if (method === 'probe') setNotice('success')
-              else { setDraft(old => old === draft ? '' : old); pinned.current = true }
+              else if(method==='send') { setDraft(old => old === draft ? '' : old); pinned.current = true }
             } catch {
               if (!controller.signal.aborted) setNotice(method === 'probe' ? 'failed' : 'error')
             } finally {
@@ -173,9 +179,17 @@ window.__ModuleLoader__.load({
               h('dl', null,
                 h('dt', null, t('address')), h('dd', null, address(data?.url) || t('unset')),
                 h('dt', null, t('role')), h('dd', null, data?.role || t('unset')),
+                h('dt', null, t('build')), h('dd', null, [data?.version,data?.protocol].filter(Boolean).join(' / ')),
+                h('dt', null, t('cursor')), h('dd', null, data?.cursor ?? '—'),
                 data?.nextRetry && !stale ? h('dt', null, t('retry')) : null,
                 data?.nextRetry && !stale ? h('dd', null, clock(data.nextRetry)) : null),
-              h('small', null, t('setup')),
+              data?.gap && h('p',{role:'alert',className:'xlr-error'},t('gap')),
+              data?.problem && data.problem!=='network' && h('p',{role:'alert',className:'xlr-error'},t('issue')),
+              online && data?.persisted===false && h('p',{role:'alert'},t('volatile')),
+              h('div',{className:'xlr-row'},
+                h('small',null,t('budget')+' '+(data?.turns||0)),
+                h('button',{type:'button',disabled:!!busy||!data||(!online&&!data.turns),onClick:()=>run('allow')},t(data?.turns?'revoke':'grant'))),
+              h('small', null, t('policy')),
               stale && h('p', { role: 'alert', className: 'xlr-error' }, t('unavailable')),
               notice && notice !== 'error' && h('p', { role: 'status', className: notice === 'failed' ? 'xlr-error' : '' }, t(notice)),
               (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') })),
@@ -194,7 +208,7 @@ window.__ModuleLoader__.load({
                 } }),
               h('div', { className: 'xlr-row' },
                 h('small', { role: 'status', className: over || notice === 'error' ? 'xlr-error' : '' },
-                  over ? t('over') : notice === 'error' ? t('error') : online ? '⌘ / Ctrl + Enter' : t('waiting')),
+                  over ? t(tooLong?'legacyOver':'over') : notice === 'error' ? t('error') : online ? '⌘ / Ctrl + Enter' : t('waiting')),
                 h('button', { type: 'button', className: 'xlr-send', disabled: !canSend, onClick: () => run('send') },
                   t(busy === 'send' ? 'sending' : 'send')))))
         }

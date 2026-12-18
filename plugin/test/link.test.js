@@ -1,13 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomBytes} from 'node:crypto'
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,writeFileSync,rmSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
+import {WebSocketServer} from 'ws'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createLink,endpoint} from '../link.js'
+import {checkpoint} from '../session.js'
 
 test('no default target; refuse unsafe URLs',()=>{
   for(const u of ['ssh://-oProxyCommand','ssh://foo bar','ws://example.org/ws','wss://secret@example.org/ws','wss://example.org/ws?t=x']) assert.throws(()=>endpoint(u))
@@ -34,7 +36,58 @@ test('live relay: both directions, manual probe and replay',{skip:!process.env.T
   const a=open('mac',mac), b=open('server',server)
   assert.ok((await a.probe()).ok && (await b.probe()).ok)
   assert.ok((await a.send('你好')).ok);assert.ok((await b.send('hello')).ok)
+  assert.equal(a.status().protocol,'ws/2')
+  // Probing a live link must not force a replay. Allow both peer frames to arrive.
+  for(let i=0;i<100&&a.status().messages.length<2;i++)await delay(10)
   assert.ok((await a.probe()).ok);assert.deepEqual(a.status().messages.map(m=>m.text),['你好','hello'])
   assert.equal(b.status().messages.length,2);assert.ok(!JSON.stringify(a.status()).includes(mac))
   assert.equal((await b.send('大'.repeat(3000))).ok,false)
+})
+test('WS identity mismatch never commits buffered data or watermark, old relay still works',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'room-protocol-'))
+  const tokenFile=join(dir,'key')
+  writeFileSync(tokenFile,randomBytes(32).toString('hex'),{mode:0o600})
+  const server=new WebSocketServer({host:'127.0.0.1',port:0})
+  await once(server,'listening')
+  const links=[]
+  t.after(()=>{for(const link of links)link.stop();server.close();rmSync(dir,{recursive:true,force:true})})
+  let compatible=false
+  server.on('connection',ws=>{
+    ws.send(JSON.stringify({type:'message',who:'server',id:1,t:123,text:'private fixture'}))
+    ws.send(JSON.stringify({type:'ready',seq:1,...(compatible?{}:{role:'server',protocol:2})}))
+  })
+  const start=()=>{const link=createLink({url:'ws://127.0.0.1:'+server.address().port+'/ws',role:'mac',tokenFile})
+    links.push(link);link.start();return link}
+  const a=start();assert.equal((await a.probe()).ok,false)
+  assert.equal(a.status().problem,'identity')
+  assert.equal(a.status().cursor,0);assert.deepEqual(a.status().messages,[])
+  a.stop();compatible=true
+  const b=start();assert.equal((await b.probe()).ok,true)
+  assert.equal(b.status().protocol,'ws/1')
+  assert.equal(b.status().cursor,1)
+})
+
+test('a rebuilt WS room starts at zero even when old cold-start since equals the new seq',async t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'room-reset-')))
+  const tokenFile=join(dir,'key')
+  writeFileSync(tokenFile,randomBytes(32).toString('hex'),{mode:0o600})
+  const server=new WebSocketServer({host:'127.0.0.1',port:0})
+  await once(server,'listening')
+  const url='ws://127.0.0.1:'+server.address().port+'/ws'
+  assert.ok(checkpoint(dir,url,'mac').write(102))
+  const link=createLink({url,stateDir:dir,role:'mac',tokenFile})
+  t.after(()=>{link.stop();server.close();rmSync(dir,{recursive:true,force:true})})
+  const offsets=[]
+  server.on('connection',(ws,req)=>{
+    const since=Number(new URL(req.url,url).searchParams.get('since'))
+    offsets.push(since)
+    for(let id=since+1;id<=2;id++)ws.send(JSON.stringify({type:'message',who:'server',id,t:123,text:'new'}))
+    ws.send(JSON.stringify({type:'ready',seq:2,role:'mac',protocol:2}))
+  })
+  link.start()
+  assert.equal((await link.probe()).ok,false)
+  assert.ok((await link.probe()).ok)
+  assert.equal(link.status().gap,'reset')
+  assert.deepEqual(offsets,[2,0])
+  assert.deepEqual(link.status().messages.map(m=>m.id),[1,2])
 })

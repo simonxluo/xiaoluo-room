@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"net/url"
 	"path/filepath"
@@ -30,7 +31,8 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(9) // one ordered writer plus up to eight short-lived replay snapshots
+	db.SetMaxIdleConns(1)
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		who TEXT NOT NULL, text TEXT NOT NULL, t INTEGER NOT NULL,
@@ -43,26 +45,48 @@ func openDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// Under the room lock, capture a stable replay and its high-water mark.
-func snapshot(db *sql.DB, since int64) ([]message, int64, error) {
-	var seq int64
-	if err := db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages`).Scan(&seq); err != nil {
-		return nil, 0, err
-	}
-	rows, err := db.Query(`SELECT id,who,text,t,nonce FROM messages WHERE id>? ORDER BY id`, since)
+type replayReader struct {
+	tx   *sql.Tx
+	rows *sql.Rows
+}
+
+func replay(ctx context.Context, db *sql.DB, since int64) (*replayReader, int64, error) {
+	return replayWindow(ctx, db, since, 0)
+}
+
+func replayWindow(ctx context.Context, db *sql.DB, since, window int64) (*replayReader, int64, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	var history []message
-	for rows.Next() {
-		m := message{Type: "message"}
-		if err := rows.Scan(&m.ID, &m.Who, &m.Text, &m.T, &m.Nonce); err != nil {
-			return nil, 0, err
-		}
-		history = append(history, m)
+	var seq int64
+	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM messages").Scan(&seq); err != nil {
+		tx.Rollback()
+		return nil, 0, err
 	}
-	return history, seq, rows.Err()
+	if window > 0 && since < seq-window {
+		since = seq - window
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id,who,text,t,nonce FROM messages WHERE id>? ORDER BY id", since)
+	if err != nil {
+		tx.Rollback()
+		return nil, 0, err
+	}
+	return &replayReader{tx, rows}, seq, nil
+}
+func (rr *replayReader) stream(send func(any) error) error {
+	defer rr.tx.Rollback()
+	defer rr.rows.Close()
+	for rr.rows.Next() {
+		m := message{Type: "message"}
+		if err := rr.rows.Scan(&m.ID, &m.Who, &m.Text, &m.T, &m.Nonce); err != nil {
+			return err
+		}
+		if err := send(m); err != nil {
+			return err
+		}
+	}
+	return rr.rows.Err()
 }
 
 func save(db *sql.DB, who, text, nonce string) (message, bool, error) {

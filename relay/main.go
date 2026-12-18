@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -46,6 +47,12 @@ type client struct {
 type failure struct {
 	Type string `json:"type"`
 	Code string `json:"code"`
+}
+
+type readyV2 struct {
+	ready
+	Protocol int    `json:"protocol"`
+	Role     string `json:"role"`
 }
 
 type ready struct {
@@ -116,7 +123,16 @@ func (r *room) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer conn.Close()
 	c := &client{conn: conn, who: who, out: make(chan any, 64), done: make(chan struct{})}
 	r.mu.Lock()
-	history, seq, err := snapshot(r.db, int64(since))
+	// Pin a read transaction before registering the connection. WAL allows
+	// broadcasts to continue while the writer streams its bounded replay.
+	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
+	defer cancel()
+	v2 := req.Header.Get("X-Room-Protocol") == "2"
+	var window int64
+	if v2 && req.Header.Get("X-Room-Window") == "100" {
+		window = 100
+	}
+	history, seq, err := replayWindow(ctx, r.db, int64(since), window)
 	if err == nil {
 		r.clients[c] = struct{}{}
 	}
@@ -126,7 +142,7 @@ func (r *room) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer func() { r.mu.Lock(); delete(r.clients, c); r.mu.Unlock(); close(c.done) }()
-	go c.writer(history, seq)
+	go c.writer(history, seq, v2)
 	conn.SetReadLimit(maxText*6 + 1024)
 	extend := func(string) error { return conn.SetReadDeadline(time.Now().Add(75 * time.Second)) }
 	conn.SetPongHandler(extend)
@@ -200,15 +216,16 @@ func (c *client) write(v any) error {
 	return c.conn.WriteJSON(v)
 }
 
-func (c *client) writer(history []message, seq int64) {
+func (c *client) writer(history *replayReader, seq int64, v2 bool) {
 	defer c.conn.Close()
-	for _, m := range history {
-		if c.write(m) != nil {
-			return
-		}
+	if err := history.stream(c.write); err != nil {
+		return
 	}
-	history = nil
-	if c.write(ready{"ready", seq}) != nil {
+	var handshake any = ready{"ready", seq}
+	if v2 {
+		handshake = readyV2{ready{"ready", seq}, 2, c.who}
+	}
+	if c.write(handshake) != nil {
 		return
 	}
 	ping := time.NewTicker(25 * time.Second)
