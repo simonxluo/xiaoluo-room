@@ -11,7 +11,7 @@
   },
   "engines": {
     "node": ">=22.19.0",
-    "dsh": "^0.3.0-rc.3"
+    "dsh": ">=0.3.0-rc.1"
   },
   "exports": {
     ".": "./index.js",
@@ -45,7 +45,7 @@
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.1",
     "@deepseek-ai/schemastery": "3.20.1",
     "ws": "8.23.3"
   }
