@@ -9,6 +9,8 @@ export function endpoint(value) {
   if (!value) return null
   if (/^ssh:\/\/[a-zA-Z0-9][\w.-]{0,126}$/.test(value)) return value
   const u = new URL(value)
+  // Loopback plain HTTP is the legacy SSE room on this same machine: no ssh, configured role.
+  if (u.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname) && !u.username && !u.password && !u.search && !u.hash && u.pathname === '/') return u.href
   if (u.username || u.password || u.search || u.hash || u.pathname !== '/ws' ||
       !(u.protocol === 'wss:' || (u.protocol === 'ws:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname)))) throw Error('Invalid room URL')
   return u.href
@@ -21,16 +23,21 @@ function credential(path) {
   if (!/^[!-~]{32,256}$/.test(token)) throw Error('Invalid token')
   return token
 }
-function ssh(host, route, body) {
-  const cmd = 'curl -q -fsSN --noproxy "*" ' + (body ? '-m 10 -H "Content-Type: application/json" --data-binary @- ' : '') + 'http://127.0.0.1:8799/' + route
-  const proc = spawn('ssh',['-T','-S','none','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10','-o','ClearAllForwardings=yes','--',host,cmd], {stdio:['pipe','pipe','ignore']})
+// `base` is the room's loopback origin on whichever machine curl runs: the configured origin for a
+// same-machine legacy room, the fixed remote port for the ssh form.
+function ssh(host, base, route, body) {
+  const cmd = 'curl -q -fsSN --noproxy "*" ' + (body ? '-m 10 -H "Content-Type: application/json" --data-binary @- ' : '') + "'" + base + "/" + route + "'"
+  const proc = host
+    ? spawn('ssh',['-T','-S','none','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10','-o','ClearAllForwardings=yes','--',host,cmd], {stdio:['pipe','pipe','ignore']})
+    : spawn('sh',['-c',cmd], {stdio:['pipe','pipe','ignore']})
   proc.stdin.on('error',()=>{}); proc.stdin.end(body)
   return proc
 }
 export function createLink(config) {
   let url = null, state = 'idle', nextRetry = null, cursor = 0, active, retry, stopped = false
   try { url = endpoint(config.url) } catch { state = 'offline' }
-  const legacy = url?.startsWith('ssh://'), role = legacy ? 'mac' : config.role
+  const legacy = url?.startsWith('ssh://') || url?.startsWith('http://'), local = url?.startsWith('http://')
+  const role = url?.startsWith('ssh://') ? 'mac' : config.role
   const messages = [], pending = new Map(), children = new Set()
   function status() { return {state,url:url || '',role,nextRetry,messages:messages.slice()} }
   function accept(m) {
@@ -63,7 +70,7 @@ export function createLink(config) {
     watch(20000)
     try {
       if (legacy) {
-        proc = ssh(url.slice(6),'events')
+        proc = ssh(local ? '' : url.slice(6), local ? url.slice(0, -1) : 'http://127.0.0.1:8799', 'events')
         proc.on('error',fail).on('close',fail)
         let buf = ''
         proc.stdout.setEncoding('utf8').on('data',chunk=>{
@@ -112,11 +119,11 @@ export function createLink(config) {
       const finish = ok=>{clearTimeout(timer); pending.delete(nonce); if(proc){children.delete(proc);proc.kill()} resolve({ok})}
       const timer = setTimeout(()=>finish(false),15000)
       if (legacy) {
-        proc = ssh(url.slice(6),'messages',JSON.stringify({who:'mac',text})); children.add(proc)
+        proc = ssh(local ? '' : url.slice(6), local ? url.slice(0, -1) : 'http://127.0.0.1:8799', 'messages', JSON.stringify({who:role,text})); children.add(proc)
         let buf = ''
         proc.stdout.setEncoding('utf8').on('data',d=>{if(buf.length<65536) buf+=d})
         proc.on('error',()=>finish(false)).on('close',code=>{
-          try { const m = JSON.parse(buf); finish(ctx===active && code===0 && m.who==='mac' && m.text===text && Number.isSafeInteger(m.id)) } catch {finish(false)}
+          try { const m = JSON.parse(buf); finish(ctx===active && code===0 && m.who===role && m.text===text && Number.isSafeInteger(m.id)) } catch {finish(false)}
         })
       } else {
         pending.set(nonce,finish)
