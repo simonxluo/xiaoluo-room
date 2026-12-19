@@ -81,6 +81,9 @@ async function execute(opts,job,modern) {
   await journal('offered');
   const claimed=await event({op:'claim'});
   requireThat(claimed.state==='running');
+  const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
+    /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
+    (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
   const cancel=new AbortController();
   const until=runUntil(job.expires);
   const timeout=AbortSignal.timeout(Math.max(1,until-Date.now()));
@@ -153,7 +156,7 @@ async function execute(opts,job,modern) {
         if (kind==='approval') progress('等待 Mac 本机审批');
         else if (kind==='resumed') progress('本机审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
-      },opts.settings?.prepare());
+      },opts.settings?.prepare(),approval);
       active.throwIfAborted();
       if (result.filename) {
         requireThat(result.op==='finish');
@@ -192,13 +195,13 @@ function localHarness(config,connection) {
       if (!harness) {
         const {HarnessClient}=await import(pathToFileURL(config.client));
         harness=new HarnessClient({...(connection||{baseUrl:config.baseUrl}),workspace:config.workspace,
-          autostart:false,rpcIdPrefix:'room'});
+          autostart:false,rpcIdPrefix:'room',competitiveApprovals:true});
       }
       await harness.ensureRunning({signal});
       return true;
     },
-    ask(job,out,signal,update,prepare) {
-      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope})(job,out);
+    ask(job,out,signal,update,prepare,approval) {
+      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,approval})(job,out);
     }
   };
 }

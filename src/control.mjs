@@ -28,11 +28,17 @@ export function describe(state, resources=false) {
   };
   const lines=[mac+' · '+lane(dispatch.mac),
     '服务器 · '+lane(dispatch.server)+(resources&&c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':'')];
+  if (state.approvals?.length) {
+    const pending=state.approvals.filter(a=>!a.choice);
+    const ids=[...new Set(state.approvals.map(a=>(a.target==='mac'?'Mac ':'服务器 ')+a.job.slice(0,8)))];
+    lines.push(ids.join('、')+' · '+(pending.length?'待审批 '+pending.length+' 项，请打开小罗控制台':'审批决定等待设备确认'));
+  }
   if (!resources) {
     const j=list[0];
     if (!j) lines.push('暂无任务。');
     else if (dispatch[j.target].status!=='review' || j.id!==dispatch[j.target].blockerId) {
-      const progress=j.state==='running'||j.state==='paused' ? j.progress : '';
+      const progress=state.approvals?.some(a=>a.job===j.id)?'审批处理中':
+        j.state==='running'||j.state==='paused' ? j.progress : '';
       lines.push('最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
         (j.deliveryUnknown?'已执行，投递待核对':(progress||label[j.state]))+'。');
     }

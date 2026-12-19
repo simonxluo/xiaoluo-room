@@ -1,5 +1,7 @@
 # Mac 独立接收器
 
+手机单次审批需要 2.3 或更高版本的交互式接收器和支持该功能的服务器。请使用原 Host 插件或受支持的本机 HarnessClient，保留原有身份和权限。本页的 headless 模式不提供交互式审批。不要为升级启动第二个接收器，先核对未决任务。
+
 适用于已与服务器配对、Mac 只能主动发起 HTTPS 连接的设备。接收器常驻，收到需要模型的任务才启动一次 DSH headless。Desktop 退出后可以继续工作。系统睡眠、断网或用户注销期间，服务器需要等设备恢复。登录时启动的服务没有唤醒睡眠设备的能力。[Apple 的 LaunchAgent 说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
 
 ## 切换前

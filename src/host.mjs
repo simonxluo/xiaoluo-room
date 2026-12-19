@@ -2,9 +2,10 @@ import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
-import { protocol, capabilities, runUntil, settingsCapable, settingsVersion } from './protocol.mjs';
+import { protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
 import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
+import { approvalHub, approvalVersion } from './approval-hub.mjs';
 
 const idle = '请先在控制台配对 Mac。';
 export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs = 25000, capacity = createCapacity(), handoffs = 1 }) {
@@ -28,19 +29,24 @@ export function host({ db, root, link, server, send, principal, ready: connected
     q.recover();
   } catch (err) { q.close(); throw err; }
   const settings = deviceSettings(q);
+  const approvals = approvalHub(q,{ready,notify:({id,target,job})=>send({id,msg_type:'text',content:{
+    text:(target==='mac'?'Mac':'服务器')+' 任务 '+job.slice(0,8)+' 需要审批。请在小罗控制台核对本次操作。'+(link||'')
+  }})});
   let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < 75000;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
     const identity = { id:job.id, step:job.step };
     q.transition('server',{...identity,op:'claim',lane:job.diagnostic?'diagnostic':'work'});
+    const channel=job.diagnostic?null:approvals.start(job);
     try {
-      const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} : await server({...job,expires:runUntil(job.expires)});
+      const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} :
+        await server({...job,expires:runUntil(job.expires)},channel.exchange);
       requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
       q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
       try { q.submit('server',{...identity,op:'uncertain'}); } catch {}
-    }
+    } finally { channel?.close(); }
   };
   async function pump() {
     if (closed) return;
@@ -73,9 +79,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
     } catch { console.warn('[room] queue unavailable'); }
   }
   // Progress and intervention states are pulled by the panel and status commands.
-  // Only a completed payload may trigger unsolicited Feishu delivery.
+  // Only a completed payload or a new live approval triggers a notification.
   const timer = setInterval(()=>{
-    try { q.sweep(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
+    try { q.sweep(); approvals.sweep(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
   },30000);
   timer.unref();
   signal();
@@ -99,6 +105,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const paired = q.setting('mac');
     requireThat(ready());
     const v3 = data?.protocol === protocol;
+    if (v3 && data.op==='approval') {
+      const response=approvals.device(data);
+      lastPoll=Date.now();
+      return response;
+    }
     if (v3 && data.op === 'settings') {
       const response = settings.report(data,worker);
       lastPoll = Date.now();
@@ -155,11 +166,17 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
+    if (v3 && lane==='work' && approvalCapable(worker)) {
+      const channel=approvals.start(q.get(data.id));
+      return {state,protocol,approvalVersion,approvalLease:channel.lease};
+    }
+    if (terminal.includes(data.op)) approvals.sweep();
     return v3 ? {state,protocol} : {state};
   }
   function owner(data) {
     const {op,id,value,step} = data;
     requireThat(ready());
+    if (op==='decide') return approvals.decide(data);
     if (op==='configureMac') {
       const message = settings.configure(data,worker);
       wake?.();
@@ -181,6 +198,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
     q.control(value,step,op);
+    approvals.sweep();
     signal();
     return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 10 分钟。';
   }
@@ -199,15 +217,16 @@ export function host({ db, root, link, server, send, principal, ready: connected
           worker.executorReady?'ready':'waiting'),
         server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
       };
-      return {paired:key ? hash(key).slice(0,12) : '',online:contact,lastContact:lastPoll,macSettings:settings.state(worker),
-        worker:contact ? worker || {protocol:2} : null,capacity:resources,dispatch,jobs:q.recent().map(({result,...j})=>{
+      const jobs=q.recent().map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < 7*86400000};
-      })};
+      });
+      return {paired:key ? hash(key).slice(0,12) : '',online:contact,lastContact:lastPoll,macSettings:settings.state(worker),
+        worker:contact ? worker || {protocol:2} : null,capacity:resources,dispatch,jobs,approvals:approvals.state(jobs)};
     },
     close() {
-      closed=true; clearInterval(timer); wake?.(); q.close();
+      closed=true; clearInterval(timer); wake?.(); approvals.close(); q.close();
     }
   };
 }

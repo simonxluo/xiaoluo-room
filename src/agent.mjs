@@ -1,5 +1,6 @@
 import { permittedText } from './privacy.mjs';
 import { requireThat } from './queue.mjs';
+import { approvalsFor } from './approval-client.mjs';
 
 // DSH tools keep the device's existing permissions. Only this adapter can request a handoff.
 export function instruction(job, out) {
@@ -56,7 +57,7 @@ function observeApprovals(scope,sessionId,signal,update) {
   }
   return {close,notify:()=>{ if (!closed && !pending.size) update?.(); }};
 }
-export function dsh(harness, workspace, parent, onUpdate, {prepare,scope}={}) {
+export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approval}={}) {
   return async (job, out) => {
     const ms = job.expires-Date.now();
     requireThat(ms > 0);
@@ -71,12 +72,18 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope}={}) {
     signal.throwIfAborted();
     const prompt = instruction(job,out);
     const observer=observeApprovals(scope,session,signal,onUpdate);
+    const approvals=approval && approvalsFor({session,job,signal,exchange:approval});
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};
+      if (approvals) Object.assign(opts,{onInteraction:approvals.onInteraction,onInteractionResolved:approvals.onInteractionResolved});
       const result = harness.workspaceSession
         ? await harness.workspaceSession(session,key).ask(prompt,opts)
         : await harness.ask(session,prompt,opts);
       return answer(result);
-    } finally { observer.close(); }
+    } finally {
+      observer.close();
+      approvals?.close();
+      await approvals?.drain();
+    }
   };
 }

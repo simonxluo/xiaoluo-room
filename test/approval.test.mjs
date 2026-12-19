@@ -1,0 +1,249 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,realpath,rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
+import {setTimeout as wait} from 'node:timers/promises';
+import {envelope} from '../src/auth.mjs';
+import {host} from '../src/host.mjs';
+import {once,init} from '../src/mac.mjs';
+import {dsh} from '../src/agent.mjs';
+import {describe} from '../src/control.mjs';
+import {hello} from '../src/protocol.mjs';
+import {approvalHub,displayable} from '../src/approval-hub.mjs';
+import {approvalsFor} from '../src/approval-client.mjs';
+import {Queue} from '../src/queue.mjs';
+
+const token=()=>randomUUID().replaceAll('-','');
+const decision=(a,choice='allowed-once')=>({op:'decide',id:randomUUID(),check:true,step:a.step,
+  value:{job:a.job,key:a.key,choice}});
+const open=()=>({kind:'open',key:token(),tool:'files.write',args:'{"path":"report.md"}',deadline:Date.now()+30000});
+function interaction(sessionId,respond,id=token()) {
+  return {sessionId,kind:'approval',interactionId:id,rpcId:token(),respond,
+    payload:{type:'approval/requested',sessionId,approvalId:id,toolName:'files.write',callId:'call-1'},
+    toolCall:{name:'files.write',callId:'call-1',arguments:'{"path":"report.md"}'}};
+}
+async function until(fn) {
+  for (let n=0;n<500;n++) {if(fn())return;await wait(10);}
+  assert.fail('timed out');
+}
+async function fixture(t,server) {
+  const root=await realpath(await mkdtemp(join(tmpdir(),'approval-')));
+  const pair=await init(root), key=await readFile(join(root,'device.pem'));
+  const sent=[];
+  const room=host({db:join(root,'test.sqlite'),waitMs:0,root,principal:()=> 'test',
+    capacity:()=>({pauseBackground:false}),server,send:async msg=>{sent.push(msg);return 'ack';}});
+  room.owner({op:'pair',value:pair.publicKey});
+  const call=body=>room.device(envelope(key,body));
+  t.after(async()=>{room.close();await rm(root,{recursive:true,force:true})});
+  return {root,room,sent,call};
+}
+
+test('owner decisions stay bound to simultaneous server and signed Mac sessions',async t=>{
+  const accepted=[],requests=[];
+  function run(target,job,approval,signal) {
+    const session=target+'-session';
+    const adapter={createSession:async()=>session,
+      async ask(id,prompt,opts){
+        const answer=Promise.withResolvers();
+        const e=interaction(id,async result=>{
+          accepted.push(result.value);
+          setImmediate(()=>answer.resolve('completed'));
+          return {accepted:true};
+        });
+        requests.push(e);
+        opts.onInteraction(e);
+        opts.onInteraction({...e,recovered:true});
+        return answer.promise;
+      }};
+    return dsh(adapter,'/tmp',signal,undefined,{approval})(job);
+  }
+  const {root,room,call,sent}=await fixture(t,(job,exchange)=>run('server',job,exchange));
+  room.create({id:'mac',goal:'first',target:'mac'});
+  room.create({id:'server',goal:'second',target:'server'});
+  const work=once({call,root,state:root,output:root,heartbeatMs:100,
+    ask:(job,out,signal,update,prepare,exchange)=>run('mac',job,exchange,signal)});
+  await until(()=>room.state().approvals.length===2&&sent.length===2);
+  const state=room.state();
+  assert.ok(state.jobs.every(j=>j.state==='running'));
+  assert.match(describe(state),/待审批 2 项/);
+  assert.doesNotMatch(JSON.stringify(sent)+describe(state),/report\.md|files\.write/);
+  for (const e of requests) assert.ok(!JSON.stringify(state).includes(e.interactionId));
+  const mac=state.approvals.find(a=>a.target==='mac'),server=state.approvals.find(a=>a.target==='server');
+  assert.equal(mac.args,'{"path":"report.md"}');
+  assert.throws(()=>room.owner({...decision(mac),check:false}));
+  assert.throws(()=>room.owner(decision({...mac,key:server.key})));
+  assert.throws(()=>room.owner({...decision(mac),step:1}));
+  assert.throws(()=>room.owner(decision(mac,'allow-always')));
+  assert.match(room.owner(decision(mac)),/等待/);
+  assert.throws(()=>room.owner(decision(mac,'rejected')));
+  assert.equal(accepted.length,0);
+  room.owner(decision(server,'rejected'));
+  await work;
+  await until(()=>room.state().jobs.every(j=>j.state==='done'));
+  assert.equal(sent.length,4);
+  assert.deepEqual(accepted.map(v=>[v.sessionId,v.outcome]).sort(),[
+    ['mac-session','allowed-once'],['server-session','rejected']]);
+  for(const a of accepted) assert.ok(requests.some(e=>e.sessionId===a.sessionId&&e.interactionId===a.approvalId));
+  assert.deepEqual(room.state().approvals,[]);
+  assert.ok(room.state().jobs.every(j=>j.approvalTiming.waitMs>0 &&
+    j.approvalTiming.outcome===(j.target==='mac'?'allowed-once':'rejected')));
+  assert.throws(()=>room.owner(decision(mac)));
+});
+
+test('old, headless and diagnostic claims never receive interactive leases',async t=>{
+  const {room,call}=await fixture(t);
+  for(const [n,text] of ['xl3/2.2.0/host/ready',hello('headless',true),hello('host',true)].entries()){
+    const {id}=room.create({id:'job-'+n,target:'mac',goal:'status',diagnostic:n===2});
+    await call({op:'poll',text});
+    const claim=await call({protocol:3,op:'claim',id,step:0});
+    assert.equal(claim.approvalLease,undefined);
+    await assert.rejects(call({protocol:3,op:'approval',id,step:0,lease:token(),request:open()}));
+    room.owner({op:'cancel',value:id,step:0});
+  }
+});
+
+test('immutable approval, duplicate transport, scope, cancellation, no owner decision via device',async t=>{
+  const {room,call,sent}=await fixture(t);
+  const {id}=room.create({id:'job',target:'mac',goal:'work'});
+  await call({op:'poll',text:hello('host',true)});
+  const ref={protocol:3,id,step:0};
+  const {approvalLease:lease}=await call({...ref,op:'claim'});
+  const request=open(), data={...ref,op:'approval',lease,request};
+  await assert.rejects(call({...data,lease:token()}));
+  await assert.rejects(call({...data,step:1}));
+  await assert.rejects(call({...data,request:{...request,choice:'allowed-once'}}));
+  const opened=await call(data);
+  assert.equal(opened.choice,null);
+  assert.deepEqual(await call(data),opened);
+  await assert.rejects(call({...data,request:{...request,args:'{}'}}));
+  const [a]=room.state().approvals;
+  await assert.rejects(call({...decision(a),protocol:3}));
+  assert.equal(sent.length,1);
+  room.owner(decision(a));
+  room.owner({op:'cancel',value:id,step:0});
+  await assert.rejects(call(data));
+  assert.deepEqual(room.state().approvals,[]);
+  assert.equal(room.state().jobs[0].state,'cancelled');
+});
+
+test('deadline rejects even a queued allowance, overlapping wait is counted once and restart cannot replay it',t=>{
+  let now=Date.now();
+  const q=new Queue(':memory:',()=>now);
+  t.after(()=>q.close());
+  const j=q.create({id:token(),goal:'work',target:'mac'});
+  q.transition('mac',{id:j.id,step:0,op:'claim'});
+  const opts={ready:()=>true};
+  const hub=approvalHub(q,opts), channel=hub.start(j);
+  const a={...open(),deadline:now+5000}, b={...open(),deadline:now+6000};
+  now+=1000;channel.exchange(a);
+  now+=1000;channel.exchange(b);
+  const items=hub.state(q.recent());
+  hub.decide(decision(items[0]));
+  now+=3000;
+  assert.equal(channel.exchange({kind:'poll',key:a.key}).choice,'rejected');
+  assert.throws(()=>hub.decide(decision(items[0])));
+  channel.exchange({kind:'end',key:a.key,outcome:'rejected'});
+  assert.equal(channel.exchange(a).closed,true);
+  const jobs=q.recent();hub.state(jobs);
+  assert.equal(jobs[0].approvalTiming.waitMs,4000);
+  assert.equal(jobs[0].approvalTiming.activeMs,1000);
+  hub.decide(decision(items[1]));
+  hub.close();
+  const restarted=approvalHub(q,opts);
+  assert.deepEqual(restarted.state(q.recent()),[]);
+  assert.throws(()=>restarted.decide(decision(items[1])));
+  assert.equal(q.get(j.id).state,'running');
+  assert.ok(!JSON.stringify(q.db.prepare('SELECT * FROM approval_log').all()).includes('report.md'));
+});
+
+test('sensitive or mismatched operations never cross the wire and cannot be approved',async()=>{
+  assert.equal(displayable('files.write','{"path":"report.md"}'),true);
+  for (const text of ['{"path":".env"}','{"secret":"test"}','{"a":"\\u202e"}','{"path":"'+ 'x'.repeat(3400)+'"}','[1]'])
+    assert.equal(displayable('files.write',text),false);
+  const wire=[],answers=[];
+  const c=approvalsFor({session:'s',signal:new AbortController().signal,job:{expires:Date.now()+100000},
+    exchange:e=>{wire.push(e);return {...e,choice:'allowed-once'}}});
+  const e=interaction('s',r=>{answers.push(r.value.outcome);return {accepted:true}});
+  e.toolCall.callId='unrelated';
+  c.onInteraction(e);await until(()=>answers.length>0);
+  assert.equal(wire[0].tool,null);assert.equal(wire[0].args,null);
+  assert.deepEqual(answers,['rejected']);
+  c.close();
+});
+
+test('lost contact forces a single local rejection, never a late grant',async()=>{
+  const blocked=Promise.withResolvers(),answers=[];
+  const c=approvalsFor({session:'s',signal:new AbortController().signal,job:{expires:Date.now()+100000},
+    windowMs:50,exchange:data=>data.kind==='open'?blocked.promise:undefined});
+  const e=interaction('s',r=>{answers.push(r.value.outcome);return {accepted:true}});
+  c.onInteraction(e);
+  await until(()=>answers.length===1);
+  blocked.resolve({choice:'allowed-once'});
+  c.onInteraction(e);
+  await wait(20);c.close();
+  assert.deepEqual(answers,['rejected']);
+});
+
+test('native resolution wins the race with a pending remote allowance',async()=>{
+  const sent=[],answers=[],gate=Promise.withResolvers();
+  const c=approvalsFor({session:'s',signal:new AbortController().signal,job:{expires:Date.now()+100000},
+    exchange:r=>{sent.push(r);return r.kind==='open'?gate.promise:null}});
+  const e=interaction('s',r=>answers.push(r));
+  c.onInteraction({...e,sessionId:'other'});
+  assert.equal(sent.length,0);
+  c.onInteraction(e);
+  c.onInteractionResolved({...e,outcome:'rejected'});
+  gate.resolve({...sent[0],choice:'allowed-once'});
+  await c.drain();c.close();
+  assert.deepEqual(answers,[]);
+  assert.equal(sent.at(-1).outcome,'rejected');
+});
+
+test('a turn ending before its receipt does not manufacture an uncertain outcome',async()=>{
+  const receipt=Promise.withResolvers(),calls=[];
+  const c=approvalsFor({session:'s',signal:new AbortController().signal,job:{expires:Date.now()+100000},
+    exchange:r=>{calls.push(r);return {...r,choice:'allowed-once'}}});
+  const e=interaction('s',()=>receipt.promise);
+  c.onInteraction(e);
+  await wait(5);c.close();
+  const finished=c.drain();
+  receipt.resolve({accepted:true});
+  await finished;
+  assert.equal(calls.at(-1).outcome,'allowed-once');
+});
+test('missing receipt cannot authorize a retry or change a previous outcome',async()=>{
+  const calls=[],results=[];
+  const c=approvalsFor({session:'s',signal:new AbortController().signal,job:{expires:Date.now()+100000},
+    exchange:r=>{calls.push(r);return {...r,choice:'allowed-once'}}});
+  const e=interaction('s',r=>{results.push(r.value.outcome);throw Error('connection lost')});
+  c.onInteraction(e);
+  await until(()=>calls.length===2);
+  c.onInteraction(e);
+  c.close();await c.drain();
+  assert.deepEqual(results,['allowed-once']);
+  assert.equal(calls.at(-1).outcome,'unconfirmed');
+});
+test('a hidden action can be rejected only, and a stale endpoint cannot be approved',t=>{
+  let now=Date.now();
+  const q=new Queue(':memory:',()=>now);
+  t.after(()=>q.close());
+  const j=q.create({id:token(),goal:'work',target:'mac'});
+  q.transition('mac',{id:j.id,step:0,op:'claim'});
+  const hub=approvalHub(q,{ready:()=>true}), channel=hub.start(j);
+  const hidden={...open(),tool:null,args:null};
+  channel.exchange(hidden);
+  const [item]=hub.state(q.recent());
+  assert.throws(()=>hub.decide(decision(item)));
+  hub.decide(decision(item,'rejected'));
+  const a=open();
+  channel.exchange(a);
+  now+=16000;
+  const stale=hub.state(q.recent())[1];
+  assert.equal(stale.connected,false);
+  assert.throws(()=>hub.decide(decision(stale)));
+  channel.exchange({kind:'poll',key:a.key});
+  assert.ok(hub.decide(decision(stale)));
+  hub.close();
+});

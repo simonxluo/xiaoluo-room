@@ -1,0 +1,108 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { approvalWindow, displayable } from './approval-hub.mjs';
+
+// An approval remains bound to the original in-process DSH callback. Never
+// construct an executable operation from a room message, progress or model output.
+export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs=approvalWindow}) {
+  const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
+  let closed=false;
+  function done(r,outcome) {
+    if (pending.get(r.id)!==r) return;
+    pending.delete(r.id);
+    clearTimeout(r.timer);
+    r.stop.abort();
+    if (!['allowed-once','rejected','cancelled','unavailable'].includes(outcome)) outcome='unconfirmed';
+    if (!r.opened) return;
+    const end=Promise.resolve().then(()=>exchange({kind:'end',key:r.key,outcome},AbortSignal.timeout(3500)))
+      .catch(()=>{}).finally(()=>reports.delete(end));
+    reports.add(end);
+  }
+  function resolved(e) {
+    if (e?.kind!=='approval' || e.sessionId!==session) return;
+    const r=pending.get(e.interactionId);
+    if (r) done(r,e.outcome);
+  }
+  function respond(r,choice) {
+    if (pending.get(r.id)!==r || r.sent) return;
+    r.sent=true;
+    clearTimeout(r.timer);
+    r.stop.abort();
+    const reply=submit(r,choice).finally(()=>responses.delete(reply));
+    responses.add(reply);
+    return reply;
+  }
+  async function submit(r,choice) {
+    const allow=choice==='allowed-once' && r.tool!==null && r.deadline>Date.now() &&
+      !closed && !signal.aborted && !r.interaction.recovered;
+    const outcome=allow?'allowed-once':'rejected';
+    try {
+      const result=await r.interaction.respond({ok:true,value:{sessionId:session,approvalId:r.id,outcome}},
+        {signal:AbortSignal.timeout(5000),timeoutMs:5000});
+      done(r,result?.accepted===true?outcome:'unconfirmed');
+    } catch { done(r,'unconfirmed'); } // Lost receipt: never repeat a positive answer.
+  }
+  async function run(r) {
+    const {key,stop,tool,args}=r;
+    const open={kind:'open',key,deadline:r.deadline,tool,args};
+    let registered=false;
+    while (!stop.signal.aborted) {
+      if (closed || signal.aborted || Date.now()>=r.deadline) return respond(r,'rejected');
+      try {
+        r.opened=true;
+        const reply=await exchange(registered?{kind:'poll',key}:open,
+          AbortSignal.any([stop.signal,AbortSignal.timeout(6000)]));
+        if (stop.signal.aborted) return;
+        if (reply?.key!==key || reply.closed || !Number.isSafeInteger(reply.deadline) ||
+          reply.deadline>open.deadline) return respond(r,'rejected');
+        registered=true;
+        r.deadline=Math.min(r.deadline,reply.deadline);
+        if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice);
+      } catch (e) {
+        if (e?.status===403 || e?.status===401) return respond(r,'rejected');
+      }
+      await delay(interval,undefined,{signal:stop.signal}).catch(()=>{});
+    }
+  }
+  function received(e) {
+    if (closed || signal.aborted || e?.sessionId!==session || typeof e.respond!=='function') return;
+    if (e.kind==='question') {
+      // A question is never an approval. Yield to a native provider where available.
+      void Promise.resolve().then(()=>e.withdraw?e.withdraw():e.respond({ok:false,
+        error:{code:'cancelled',message:'Question requires the original client',details:{}}})).catch(()=>{});
+      return;
+    }
+    const p=e.payload,id=e.interactionId;
+    if (e.kind!=='approval' || !id || typeof id!=='string' || !e.rpcId ||
+        p?.type!=='approval/requested' || p.sessionId!==session || p.approvalId!==id || seen.has(id)) return;
+    const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
+    const c=e.toolCall;
+    let raw;
+    try { raw=typeof c?.arguments==='string'?c.arguments:JSON.stringify(c?.arguments); } catch {}
+    const visible=!!p.callId && p.callId===c?.callId && p.toolName===c?.name && displayable(p.toolName,raw);
+    const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
+      tool:visible?p.toolName:null,args:visible?raw:null};
+    pending.set(id,r);
+    if (seen.size>=24 || pending.size>8 || e.recovered || deadline<=Date.now()) {
+      void respond(r,'rejected');
+      return;
+    }
+    seen.add(id);
+    r.timer=setTimeout(()=>void respond(r,'rejected'),deadline-Date.now());
+    r.timer.unref();
+    void run(r).catch(()=>respond(r,'rejected'));
+  }
+  function close() {
+    if (closed) return;
+    closed=true;
+    signal.removeEventListener('abort',close);
+    for (const r of pending.values()) if (!r.sent) void respond(r,'rejected');
+  }
+  signal.addEventListener('abort',close,{once:true});
+  return {onInteraction:received,onInteractionResolved:resolved,close,
+    async drain(){
+      // The turn may finish just before the Host response receipt arrives.
+      await Promise.allSettled([...responses]);
+      await Promise.allSettled([...reports]);
+    }};
+}
