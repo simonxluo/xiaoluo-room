@@ -183,3 +183,66 @@ test('a returning legacy poll can diagnose an unresolved job without taking more
   assert.equal(jobs().find(j=>j.id===id).state,'unknown');
   assert.equal(sent.length,0);
 });
+
+test('contact, readiness, workload and server pressure are independent',async t=>{
+  const {room,call,create,probe}=await setup(t,{capacity:()=>({pauseBackground:true})});
+  assert.equal(room.state().dispatch.mac.status,'offline');
+  assert.equal(room.state().dispatch.server.status,'pressure');
+  await call({op:'poll'});
+  assert.equal(room.state().dispatch.mac.status,'legacy');
+  await call({op:'poll',text:'xl3/2.2.0/host/waiting'});
+  assert.equal(room.state().dispatch.mac.status,'waiting');
+  await call({op:'poll',text:'xl3/2.2.0/host/ready'});
+  assert.equal(room.state().dispatch.mac.status,'ready');
+  const {id}=create('mac-work');
+  await call({op:'claim',protocol:3,step:0,id});
+  create('already-saved');probe('check');
+  assert.deepEqual(room.state().dispatch.mac,{status:'running',blockerId:id,queued:1});
+  await call({op:'uncertain',protocol:3,step:0,id});
+  assert.equal(room.state().online,true);
+  assert.deepEqual(room.state().dispatch.mac,{status:'review',blockerId:id,queued:1});
+  assert.throws(()=>room.owner({op:'new',id:'manual',target:'mac',value:'new request'}),{code:'EXECUTION_UNRESOLVED'});
+  assert.equal(room.state().jobs.length,3);
+  assert.equal((await call({op:'poll'})).job.diagnostic,1);
+});
+
+test('a blocked Feishu request is refused once, never replayed or routed to the other pool',async t=>{
+  const {room,call,create,jobs,probe,sent}=await setup(t,{server:async()=>({op:'finish',text:'ok'})});
+  const {id}=create('unclear');
+  await call({op:'poll'});await call({op:'claim',id,step:0});
+  await call({op:'uncertain',id,step:0});
+  const replies=[];
+  const send=(text,n)=>command({message:{message_id:'om_'+n,chat_id:'chat',chat_type:'p2p',
+    message_type:'text',create_time:String(Date.now()),content:JSON.stringify({text})},
+    sender:{sender_type:'user',sender_id:{open_id:'owner'}}},
+    {owner:'owner',chat:()=> 'chat',allowed:true,natural:true,room,report:async v=>replies.push(v.content.text)});
+  const request=()=>send('/协作 自动 导出这个视频','work');
+  request();request();
+  await delay(5);
+  assert.equal(replies.length,1);
+  assert.match(replies[0],/未排队/);
+  assert.equal(jobs().length,1);
+  assert.equal(sent.length,0);
+  probe('read-only');
+  const {job}=await call({op:'poll'});
+  assert.equal(job.diagnostic,1);
+  await call({op:'claim',id:job.id,step:0});
+  await call({op:'finish',id:job.id,step:0,text:'ok'});
+  send('/协作 server 计算','srv');
+  await until(()=>sent.length===1);
+  send('Mac 在线吗','q');send('/协作 状态','s');send('/协作 资源','r');
+  await delay(5);
+  assert.equal(replies.length,4);
+  for (const message of replies) {
+    assert.ok(message.includes(id.slice(0,8)));
+    assert.doesNotMatch(message,/导出这个视频|计算结果/);
+  }
+  assert.equal(room.state().dispatch.mac.status,'review');
+  assert.equal((await call({op:'poll'})).job,null);
+  room.owner({op:'cancel',value:id,step:0});
+  request();
+  await delay(5);
+  assert.equal(replies.length,4);
+  assert.equal((await call({op:'poll'})).job,null);
+  assert.equal(jobs().length,3);
+});

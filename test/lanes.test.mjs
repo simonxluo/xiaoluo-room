@@ -285,3 +285,36 @@ test('bounded grants survive retries and renewal without enabling another round 
   q.create(job(3,{handoffs:0}));
   assert.equal(q.get(id(3)).left_count,0);
 });
+
+test('direct requests respect the execution fence at the deadline, before maintenance',t=>{
+  const {q,clock}=memory(t);
+  const direct=n=>q.create(job(n),{rejectUnresolved:true});
+  direct(1);q.transition('mac',claim(1));
+  direct(2);
+  q.create(job(3,{minutes:60}));
+  assert.deepEqual(q.dispatch('mac','offline'),{status:'running',blockerId:id(1),queued:2});
+  clock.now=q.get(id(1)).expires;
+  assert.deepEqual(q.dispatch('mac','offline'),{status:'review',blockerId:id(1),queued:1});
+  assert.throws(()=>direct(4),{code:'EXECUTION_UNRESOLVED'});
+  assert.equal(q.get(id(4)),undefined);
+  assert.equal(q.get(id(1)).state,'unknown');
+  assert.throws(()=>q.control(id(2),0,'extend'),{code:'EXECUTION_UNRESOLVED'});
+  assert.equal(q.get(id(2)).state,'expired');
+  assert.equal(q.offer('mac','work'),null);
+  q.control(id(1),0,'cancel');
+  assert.equal(direct(4).state,'archived');
+  assert.equal(q.get(id(4)),undefined);
+  assert.equal(q.offer('mac','work').id,id(3));
+  assert.deepEqual(q.dispatch('mac','legacy'),{status:'legacy',blockerId:null,queued:1});
+});
+
+test('delivery uncertainty and active diagnostics do not gate a fresh direct request',t=>{
+  const {q}=memory(t);
+  q.create(job(1));q.transition('mac',claim(1));q.submit('mac',finish(1));
+  q.reserveDelivery();q.settle(id(1),null);
+  q.create(probe(2));q.transition('mac',claim(2,'diagnostic'));
+  assert.deepEqual(q.dispatch('mac','ready'),{status:'ready',blockerId:null,queued:0});
+  assert.equal(q.create(job(3),{rejectUnresolved:true}).state,'queued');
+  assert.equal(q.offer('mac','work').id,id(3));
+  assert.equal(q.reserveDelivery(),undefined);
+});

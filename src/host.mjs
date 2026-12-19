@@ -83,7 +83,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function create({id, target, goal, minutes, diagnostic}) {
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
-    const job = q.create({id:hash(id).slice(0,32), target, goal, minutes, diagnostic, handoffs});
+    const job = q.create({id:hash(id).slice(0,32), target, goal, minutes, diagnostic, handoffs},
+      {rejectUnresolved:true});
+    if (job.state==='archived') return job;
     signal();
     return job;
   }
@@ -174,7 +176,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
     }
     if (op==='new' || op==='probe') {
       const diagnostic = op === 'probe';
-      create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic});
+      const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic});
+      requireThat(job.state!=='archived','request already handled');
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
     q.control(value,step,op);
@@ -190,8 +193,14 @@ export function host({ db, root, link, server, send, principal, ready: connected
     state() {
       requireThat(ready());
       const key = q.setting('mac');
-      return {paired:key ? hash(key).slice(0,12) : '',online:online(),lastContact:lastPoll,macSettings:settings.state(worker),
-        worker:online() ? worker || {protocol:2} : null,capacity:capacity(),jobs:q.recent().map(({result,...j})=>{
+      const contact = online(), resources = capacity();
+      const dispatch = {
+        mac:q.dispatch('mac',!key?'unpaired':!contact?'offline':!worker?'legacy':
+          worker.executorReady?'ready':'waiting'),
+        server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
+      };
+      return {paired:key ? hash(key).slice(0,12) : '',online:contact,lastContact:lastPoll,macSettings:settings.state(worker),
+        worker:contact ? worker || {protocol:2} : null,capacity:resources,dispatch,jobs:q.recent().map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < 7*86400000};

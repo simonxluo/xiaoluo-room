@@ -14,6 +14,12 @@ const fingerprint = (target, text) => hash(target + ':' + text.normalize('NFKC')
 const day = 86400000;
 const active = "('queued','running','ready','sending')";
 const pending = "('queued','running','ready','sending','paused','expired','unknown')";
+export class DispatchHeld extends Error {
+  constructor(target, id) {
+    super(`${target==='mac'?'Mac':'服务器'} 任务 ${id.slice(0,8)} 的执行结果待核对。本次请求未排队，请核对后再提交。`);
+    this.code = 'EXECUTION_UNRESOLVED';
+  }
+}
 const outcomes = {
   needs_input:'还需补充信息，请关闭后带上完整要求重新提交',
   needs_approval:'需要本机授权，请先核对设备，再关闭并重新提交',
@@ -131,13 +137,29 @@ export class Queue {
       requireThat(this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n < 12, 'queue full');
     }
   }
-  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4 }) {
+  // The owner view and claims use the same fence, independently of the history window.
+  blocker(target, now = this.now()) {
+    requireThat(device(target));
+    const job = this.one(`SELECT id,state,expires FROM jobs WHERE target=? AND diagnostic=0
+      AND (state='running' OR (state='unknown' AND result IS NULL))
+      ORDER BY state='unknown' DESC,created,rowid LIMIT 1`,target);
+    if (!job) return null;
+    return {id:job.id, status:job.state==='unknown' || job.expires<=now ? 'review':'running'};
+  }
+  dispatch(target, fallback) {
+    const now = this.now();
+    const blocker = this.blocker(target,now);
+    const {queued} = this.one(`SELECT count(*) queued FROM jobs WHERE target=? AND diagnostic=0
+      AND state='queued' AND expires>?`,target,now);
+    return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued};
+  }
+  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4 }, {rejectUnresolved=false}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
     requireThat([10, 60, 180].includes(minutes) && typeof diagnostic === 'boolean');
     requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
     // The host sets the budget. A replay across upgrades retains the original grant.
     const origin = hash(JSON.stringify([target, goal, minutes, diagnostic]));
-    return this.tx(() => {
+    const result = this.tx(() => {
       const old = this.one('SELECT origin FROM roots WHERE id=?', id);
       if (old) {
         requireThat(old.origin === origin, 'id conflict');
@@ -145,6 +167,15 @@ export class Queue {
       }
       const now = this.now();
       this.sweep();
+      if (rejectUnresolved && !diagnostic) {
+        const blocker = this.blocker(target,now);
+        if (blocker?.status==='review') {
+          // Commit ONLY the deduplication digest. A delayed webhook replay after
+          // manual reconciliation must never turn a refusal into an execution.
+          this.run('INSERT INTO roots VALUES (?,?)', id, origin);
+          return new DispatchHeld(target,blocker.id);
+        }
+      }
       this.#capacity(target, diagnostic);
       requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < 6, 'rate limited');
       this.run('INSERT INTO roots VALUES (?,?)', id, origin);
@@ -154,6 +185,8 @@ export class Queue {
       this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
       return this.get(id);
     });
+    if (result instanceof DispatchHeld) throw result;
+    return result;
   }
   // Peek does not consume a job. A worker persists the offer locally before claim.
   offer(target, lane = 'any') {
@@ -161,8 +194,7 @@ export class Queue {
     const now = this.now();
     // A completed result with an unknown delivery receipt is not a running operation.
     // Only an explicit diagnostic request can pass an unresolved execution.
-    if (lane !== 'diagnostic' && this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=0
-      AND (state='running' OR (state='unknown' AND result IS NULL))`, target)) return null;
+    if (lane !== 'diagnostic' && this.blocker(target,now)) return null;
     const probeBusy = this.one("SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state='running'", target);
     if (lane === 'diagnostic' && probeBusy) return null;
     const first = lane === 'diagnostic' ? 1 : 0;
@@ -259,6 +291,10 @@ export class Queue {
         requireThat(!this.one('SELECT 1 FROM step_reports WHERE id=? AND step=? AND outcome IS NOT NULL',id,step),
           'close and resubmit');
         const target = j.state === 'expired' ? j.target : j.target === 'mac' ? 'server' : 'mac';
+        if (!j.result && !j.diagnostic) {
+          const blocker = this.blocker(target);
+          if (blocker?.status==='review') throw new DispatchHeld(target,blocker.id);
+        }
         this.#capacity(target,j.diagnostic);
         // Only legacy grants reset on extension. Resuming a paused handoff costs one transfer.
         const limit = this.one('SELECT handoffs FROM job_limits WHERE id=?',id);

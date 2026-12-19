@@ -1,5 +1,5 @@
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
-import { hash } from './queue.mjs';
+import { DispatchHeld, hash } from './queue.mjs';
 // Only direct owner requests. Keep quoted text, advice and ambiguous chat in the normal conversation.
 export function macIntent(text) {
   const s = text.trim();
@@ -14,20 +14,30 @@ export function placement(goal) {
   return /(?:\bmac(?:os)?\b|苹果电脑|本地素材|视频|剪辑|转码|渲染|出图|绘图|生图|生成图片|生成图像|ffmpeg|comfyui)/iu.test(goal) ? 'mac' : 'server';
 }
 export function describe(state, resources=false) {
-  const {online,worker,capacity:c,jobs}=state;
+  const {online,worker,capacity:c,jobs,dispatch}=state;
   const mac=!state.paired?'Mac 未配对':!online?'Mac 最近未联系':worker?.protocol===3?
     'Mac 接收器 '+worker.version+' · '+(worker.executorReady?'执行器自检通过':'执行器未就绪'):'Mac 最近有联系，执行器状态未知';
   const label={running:'已领取',queued:'排队中',unknown:'执行待核对',expired:'已过期',paused:'已暂停',ready:'等待投递',sending:'投递中',done:'已投递',cancelled:'已关闭'};
   const list=jobs.filter(j=>!j.diagnostic).sort((a,b)=>b.updated-a.updated);
-  const busy=target=>list.some(j=>j.target===target && j.state==='unknown' && !j.deliveryUnknown)?'执行待核对':
-    list.some(j=>j.target===target && j.state==='running')?'忙碌':'无在途执行';
-  if (resources) return [
-    '服务器 · '+(c?.pauseBackground?'资源紧张，暂缓新计算':busy('server'))+(c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':''),
-    mac+' · '+busy('mac'),'等待领取 '+list.filter(j=>j.state==='queued').length+' 项'
-  ].join('\n');
-  const j=list[0];
-  return mac+'。'+(j ? '最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
-    (j.deliveryUnknown?'已执行，投递待核对':(j.progress||label[j.state]))+'。':'暂无任务。');
+  const lane=({status,blockerId,queued})=>{
+    const id=blockerId?.slice(0,8);
+    const reason={review:`${id} 执行待核对，暂停接单`,running:`${id} 已领取`,
+      ready:'可接单',pressure:'资源紧张，暂缓新计算',offline:'等待连接',waiting:'等待执行器',
+      legacy:'可排队',unpaired:'暂不可派单'}[status];
+    return reason+(queued?' · 已排队 '+queued+' 项':'');
+  };
+  const lines=[mac+' · '+lane(dispatch.mac),
+    '服务器 · '+lane(dispatch.server)+(resources&&c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':'')];
+  if (!resources) {
+    const j=list[0];
+    if (!j) lines.push('暂无任务。');
+    else if (dispatch[j.target].status!=='review' || j.id!==dispatch[j.target].blockerId) {
+      const progress=j.state==='running'||j.state==='paused' ? j.progress : '';
+      lines.push('最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
+        (j.deliveryUnknown?'已执行，投递待核对':(progress||label[j.state]))+'。');
+    }
+  }
+  return lines.join('\n');
 }
 export function command(event, { owner, chat, allowed, room, report, natural=false }) {
   const m=event?.message;
@@ -57,6 +67,6 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       if (target==='mac' && !room.state().paired) tell('error','请先在控制台的双机协作中配对 Mac。');
       else room.create({id,target,minutes:Number(match[2]||(target==='mac'?180:10)),goal});
     }
-  } catch { tell('error','未确认任务已保存，请在控制台核对。'); }
+  } catch (e) { tell('error',e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。'); }
   return true;
 }
