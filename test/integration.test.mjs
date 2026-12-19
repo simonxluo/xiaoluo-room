@@ -17,7 +17,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 const link='https://console.example.org/xiaoluo/';
 async function setup(t,opts={}) {
   const dir=await realpath(await mkdtemp(join(tmpdir(),'room-test-')));
-  const room=host({principal:()=> 'test-owner',db:join(dir,'queue.sqlite'),root:dir,link,waitMs:0,...opts});
+  const room=host({capacity:()=>({pauseBackground:false}),principal:()=> 'test-owner',db:join(dir,'queue.sqlite'),root:dir,link,waitMs:0,...opts});
   t.after(async()=>{room.close();await rm(dir,{force:true,recursive:true})});
   const {publicKey}=await init(dir);
   room.owner({op:'pair',value:publicKey});
@@ -59,7 +59,7 @@ test('Mac -> server -> Mac -> single Feishu post, receipts never call a model',a
     return ok({data:{message_id:'receipt'}});
   }});
   const server=async j=>{asked++;assert.equal(j.note,'export');return {op:'handoff',text:'make image'}};
-  const {room,mac}=await setup(t,{server,send});
+  const {room,mac}=await setup(t,{server,send,handoffs:4});
   const job=room.create({target:'mac',id:'test',goal:'start'});
   const ask=async(j,out)=>{
     asked++;

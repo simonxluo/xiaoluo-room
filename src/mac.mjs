@@ -1,11 +1,14 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
-import { readFile, writeFile, mkdir, open, lstat, realpath, unlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { readFile, writeFile, mkdir, lstat, realpath, unlink } from 'node:fs/promises';
+import { join, resolve, basename } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './queue.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
+import { hello, runUntil, workerVersion } from './protocol.mjs';
+import { checked, report, flushReports, reconcile, save } from './reports.mjs';
 import { prepare } from './media.mjs';
 
 async function privateKey(dir) {
@@ -36,84 +39,193 @@ export function transport(url,key,signal) {
   requireThat(!origin.search && !origin.hash && origin.pathname.endsWith('/'));
   const endpoint = new URL('device',origin);
   requireThat(endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password);
-  return async data => {
+  const send = async data => {
     const r = await fetch(endpoint,{
       method:'POST',headers:{'Content-Type':'application/json'},body:envelope(key,data),
       redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(40000),...(signal ? [signal] : [])])
     });
-    requireThat(r.ok);
+    if (!r.ok) throw Object.assign(Error('device unavailable'),{status:r.status});
     return r.json();
   };
+  const device=createPublicKey(key).export({format:'der',type:'spki'}).toString('base64url');
+  send.binding=hash(JSON.stringify([endpoint.href,device]));
+  return send;
 }
-export async function once({call, state, root, ask, output}) {
-  const {job} = await call({op:'poll'});
+// A free receiver has exactly one long poll. During work a separate, short
+// signed contact can carry a probe even when the model has no output.
+export async function once(opts) {
+  const {call,mode='host',available=true}=opts;
+  const {job,protocol}=await call({op:'poll',text:hello(mode,available)});
   if (!job) return false;
-  const {id,step} = job;
+  if (!available && !job.diagnostic) {
+    // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
+    await delay(5000,undefined,{signal:opts.signal});
+    return false;
+  }
+  return execute(opts,job,protocol===3);
+}
+
+async function execute(opts,job,modern) {
+  const {call,state,root,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
+  const {id,step}=job;
   requireThat(/^[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(step) && step>=0 &&
-    job.target === 'mac' && job.expires > Date.now());
-  const path = join(state,id+'-'+step+'.json');
-  const journal = await open(path,'w',0o600);
-  try {
-    await journal.writeFile(JSON.stringify({id,step,expires:job.expires}));
-    await journal.sync();
-  } finally { await journal.close(); }
-  const event = data => call({...data,id,step});
-  const claimed = await event({op:'claim'});
+    job.target==='mac' && Number.isSafeInteger(job.expires) && job.expires>Date.now());
+  const path=join(state,id+'-'+step+'.json');
+  const journal=phase=>save(path,{id,step,phase,expires:job.expires});
+  const wrap=data=>({...data,id,step,...(modern?{protocol:3}:{})});
+  const event=data=>call(wrap(data));
+  await journal('offered');
+  const claimed=await event({op:'claim'});
   requireThat(claimed.state==='running');
+  const cancel=new AbortController();
+  const until=runUntil(job.expires);
+  const timeout=AbortSignal.timeout(Math.max(1,until-Date.now()));
+  const active=AbortSignal.any([cancel.signal,timeout,...(signal?[signal]:[])]);
+  let stopped=false, polling=false, checking=false, timer, lastProgress=0;
+  const progress=text=>{
+    if (stopped || active.aborted) return;
+    lastProgress=Date.now();
+    void event({op:'progress',text}).catch(()=>{});
+  };
+  async function contact() {
+    if (polling || stopped || active.aborted) return;
+    polling=true;
+    try {
+      const r=await call({op:'status',id,step,text:hello(mode,available)});
+      if (stopped || active.aborted) return;
+      if (r.active===false) cancel.abort();
+      if (!checking && r.protocol===3 && r.probe?.diagnostic && r.probe.id!==id) {
+        checking=true;
+        void execute(opts,r.probe,true).catch(()=>{}).finally(()=>{checking=false});
+      }
+    } catch { /* A missed connection is not permission to run another copy. */ }
+    finally { polling=false; }
+  }
   let result;
   try {
-    const out = join(output,id+'-'+step);
+    await journal('claimed');
+    active.throwIfAborted();
     if (job.diagnostic) {
-      requireThat(await realpath(root) === resolve(root));
-      const probe = join(root,'.probe-'+id);
-      await writeFile(probe,id,{flag:'wx',mode:0o600});
-      await unlink(probe);
-      result = {op:'finish',text:'Mac 已领单，共享目录可写。'};
+      const probe=join(root,'.probe-'+id);
+      const budget=AbortSignal.any([active,AbortSignal.timeout(8000)]);
+      const io=async()=>{
+        requireThat(await realpath(root)===resolve(root));
+        budget.throwIfAborted();
+        await writeFile(probe,id,{flag:'wx',mode:0o600});
+        await unlink(probe);
+      };
+      await Promise.race([io(),new Promise((_,reject)=>{
+        budget.addEventListener('abort',()=>reject(budget.reason),{once:true});
+      })]);
+      result={op:'finish',text:'Mac 接收器 '+workerVersion+' · '+mode+' · 共享目录可写 · '+(available?'执行器自检通过':'执行器未就绪')};
     } else {
+      timer=setInterval(contact,heartbeatMs);
+      timer.unref();
+      const out=join(output,id+'-'+step);
       await mkdir(out,{recursive:true,mode:0o700});
-      requireThat(await realpath(out) === resolve(out));
-      result = await ask(job,out);
-      requireThat(['finish','handoff'].includes(result.op));
+      requireThat(await realpath(out)===resolve(out));
+      active.throwIfAborted();
+      await journal('started');
+      progress('已启动本机任务');
+      result=await ask({...job,expires:until},out,active,()=>{
+        if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
+      });
+      active.throwIfAborted();
       if (result.filename) {
-        requireThat(result.op==='finish' && (await event({op:'status'})).active);
-        await event({op:'progress',text:'正在处理媒体'});
-        result.artifact = await prepare({root,out,filename:result.filename,id,
-          signal:AbortSignal.timeout(Math.max(1,job.expires-Date.now()))});
+        requireThat(result.op==='finish' && (await event({op:'status',text:hello(mode,available)})).active);
+        progress('正在校验媒体');
+        result.artifact=await prepare({root,out,filename:result.filename,id,signal:active});
       }
     }
-    await event({op:result.op,text:result.text,artifact:result.artifact});
-    await unlink(path);
-    return true;
+    if (!modern && ['failed','needs_input','needs_approval'].includes(result.op)) {
+      result={op:'finish',text:'未完成，请核对。'+result.text};
+    }
+    checked({id,step,protocol:3,op:result.op,text:result.text,artifact:result.artifact});
   } catch (err) {
-    // Never ask DSH again on a lost receipt. A committed result makes this transition stale.
-    await event({op:'uncertain'}).catch(()=>{});
+    await journal('uncertain').catch(()=>{});
+    if (modern) await report(state,call,wrap({op:'uncertain'})).catch(()=>{});
+    else await event({op:'uncertain'}).catch(()=>{});
     throw err;
+  } finally { stopped=true; clearInterval(timer); }
+  // A lost response must never cause the model or an external action to run again.
+  const terminal=wrap({op:result.op,text:result.text,artifact:result.artifact});
+  if (modern) await report(state,call,terminal);
+  else {
+    await call(terminal);
+    await unlink(path);
   }
+  return true;
 }
+
+function localHarness(config,connection) {
+  let harness;
+  return {
+    async check(signal) {
+      if (!harness) {
+        const {HarnessClient}=await import(pathToFileURL(config.client));
+        harness=new HarnessClient({...(connection||{baseUrl:config.baseUrl}),workspace:config.workspace,
+          autostart:false,rpcIdPrefix:'room'});
+      }
+      await harness.ensureRunning({signal});
+      return true;
+    },
+    ask(job,out,signal,update) {
+      return dsh(harness,config.workspace,signal,update)(job,out);
+    }
+  };
+}
+
 export async function listen(config,signal,connection) {
-  const {state,client,endpoint,workspace,baseUrl,output,root} = config;
-  if (!connection) requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
-  const {HarnessClient} = await import(pathToFileURL(client));
-  const h = new HarnessClient({...(connection || {baseUrl}),workspace,autostart:false,rpcIdPrefix:'room'});
-  const call = transport(endpoint,await privateKey(state),signal);
-  const ask = dsh(h,workspace,signal);
-  let backoff = 1000;
+  const key=await privateKey(config.state);
+  // An OS-managed lock dies with the receiver. A stale PID file cannot prevent reconnect.
+  const lock=new DatabaseSync(join(config.state,'receiver.sqlite'));
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    await receive(config,signal,connection,key);
+  } finally { lock.close(); }
+}
+async function receive(config,signal,connection,key) {
+  const {state,endpoint,baseUrl,output,root}=config;
+  const mode=config.runner==='headless'?'headless':connection?'host':'local';
+  if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
+  const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
+  const call=transport(endpoint,key,signal);
+  let backoff=1000,flushAt=0,recovering=false,reviewAt=0;
   while (!signal?.aborted) {
     try {
-      await h.ensureRunning({signal:AbortSignal.timeout(6000)});
+      if (!recovering && Date.now()>=flushAt) {
+        recovering=true;
+        flushAt=Date.now()+60000;
+        void flushReports(state,call).then(async()=>{
+          if (Date.now()>=reviewAt) {
+            reviewAt=Date.now()+15*60000;
+            await reconcile(state,call);
+          }
+        }).catch(()=>{}).finally(()=>{recovering=false});
+      }
+      const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
+      const available=await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
       if (signal?.aborted) return;
-      await once({call,state,ask,output,root});
-      backoff = 1000;
+      await once({call,state,ask:runner.ask,output,root,available,mode,signal});
+      backoff=1000;
     } catch {
-      if (backoff === 1000) console.warn('[room] device unavailable, backing off');
-      await delay(backoff+Math.floor(Math.random()*500),undefined,{signal});
-      backoff = Math.min(60000,backoff*2);
+      if (signal?.aborted) return;
+      if (backoff===1000) console.warn('[room] contact interrupted, retrying');
+      await delay(backoff+Math.floor(Math.random()*500),undefined,{signal}).catch(()=>{});
+      backoff=Math.min(60000,backoff*2);
     }
   }
 }
+
 if (import.meta.main) {
-  const [cmd,path] = process.argv.slice(2);
+  const [cmd,path]=process.argv.slice(2);
   if (cmd==='init' && path) console.log(await init(resolve(path)));
-  else if (cmd==='listen' && path) await listen(JSON.parse(await readFile(path,'utf8')));
-  else throw Error('usage: node src/mac.mjs init STATE_DIR | listen CONFIG_FILE');
+  else if (cmd==='listen' && path) {
+    const config=basename(path)==='worker.local.json' ? await (await import('./standalone.mjs')).readWorkerConfig(resolve(path))
+      : JSON.parse(await readFile(path,'utf8'));
+    requireThat(config.runner===undefined || (config.runner==='headless' && basename(path)==='worker.local.json'));
+    const controller=new AbortController();
+    for (const sig of ['SIGTERM','SIGINT']) process.once(sig,()=>controller.abort());
+    await listen(config,controller.signal);
+  } else throw Error('usage: node src/mac.mjs init STATE_DIR | listen CONFIG_FILE');
 }

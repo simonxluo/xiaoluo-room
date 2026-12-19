@@ -1,0 +1,149 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,readdir,rm,realpath} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
+import {host} from '../src/host.mjs';
+import {once,init} from '../src/mac.mjs';
+import {envelope} from '../src/auth.mjs';
+import {flushReports} from '../src/reports.mjs';
+import {command,placement} from '../src/control.mjs';
+import {answer} from '../src/agent.mjs';
+
+async function until(fn) {
+  for (let n=0;n<250;n++) {if (fn()) return;await delay(10);}
+  assert.fail('timed out');
+}
+async function setup(t,opts={}) {
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'pools-')));
+  const sent=[];
+  const room=host({db:join(dir,'isolated.sqlite'),root:dir,waitMs:0,principal:()=> 'single-owner',
+    capacity:()=>({pauseBackground:false}),send:async m=>{sent.push(m);return 'ok'},...opts});
+  t.after(async()=>{room.close();await rm(dir,{recursive:true,force:true})});
+  const key=await init(dir);
+  room.owner({op:'pair',value:key.publicKey});
+  const privateKey=await readFile(join(dir,'device.pem'));
+  const call=data=>room.device(envelope(privateKey,data));
+  const mac={call,state:dir,root:dir,output:dir,heartbeatMs:25};
+  const create=(id,goal='test')=>room.create({id,goal,target:'mac'});
+  const probe=(id,target='mac')=>room.owner({op:'probe',target,id});
+  const jobs=()=>room.state().jobs;
+  return {room,mac,call,sent,create,probe,jobs};
+}
+test('Mac first: a v3 receiver speaks only v2 fields until the host acknowledges v3',async t=>{
+  const {mac,create,probe,call,jobs,sent}=await setup(t);
+  const legacy=async data=>{
+    assert.ok(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k)));
+    const r=await call({...data,...(data.op==='poll'||data.op==='status'?{text:undefined}:{})});
+    assert.ok(!r.protocol);
+    return r;
+  };
+  probe('before');
+  await once({...mac,call:legacy});
+  assert.match(jobs()[0].text,/2\.1\.0/);
+  create('legacy');
+  await once({...mac,call:legacy,ask:async()=>({op:'finish',text:'ok'})});
+  await until(()=>sent.length===1);
+  assert.ok(jobs().every(j=>j.state==='done'));
+});
+test('new server accepts a legacy receiver, never advertises nonexistent probe support',async t=>{
+  const {call,create,room}=await setup(t);
+  const {id}=create('legacy');
+  const {job}=await call({op:'poll'});
+  assert.equal(job.id,id);
+  await call({op:'claim',id,step:0});
+  assert.equal(room.state().worker.protocol,2);
+  assert.deepEqual(await call({op:'status',id,step:0}),{active:true});
+  await call({op:'finish',id,step:0,text:'ok'});
+});
+test('a long model turn still reports contact, runs probes independently and notices cancellation',async t=>{
+  const {room,mac,create,probe,jobs,sent}=await setup(t);
+  const {id}=create('work');
+  let turns=0;
+  const started=Promise.withResolvers();
+  const work=once({...mac,ask:async(job,out,signal)=>{
+    turns++;started.resolve();
+    await delay(3000,null,{signal});return {op:'finish',text:'never'};
+  }});
+  await started.promise;
+  probe('concurrent');
+  await until(()=>jobs().some(j=>j.diagnostic&&j.state==='done'));
+  const j=jobs().find(j=>j.id===id);
+  assert.ok(j.heartbeatAt);
+  assert.equal(j.state,'running');
+  room.owner({op:'cancel',value:id,step:0});
+  await assert.rejects(work);
+  assert.equal(jobs().find(j=>j.id===id).state,'cancelled');
+  assert.deepEqual([turns,sent.length],[1,0]);
+  assert.ok(!(await readdir(mac.state)).some(f=>f.endsWith('.json')));
+});
+test('DSH unavailable does not block paired read/write probe, normal jobs wait',async t=>{
+  const {mac,room,create,probe,jobs}=await setup(t);
+  create('ordinary');probe('availability');
+  const device={...mac,available:false,mode:'headless',ask:()=>assert.fail()};
+  await once(device);
+  assert.equal(room.state().worker.executorReady,false);
+  assert.ok(jobs().find(j=>j.diagnostic).text.includes('未就绪'));
+  assert.equal(await once(device),false);
+  assert.equal(jobs().find(j=>!j.diagnostic).state,'queued');
+});
+test('an interrupted report is resent without running the model or sending twice',async t=>{
+  const {mac,call,create,jobs,sent}=await setup(t);
+  let turns=0;
+  create('retry');
+  await assert.rejects(once({...mac,ask:async()=>{turns++;return {op:'finish',text:'ok'}},
+    call:async d=>{const r=await call(d);if(d.op==='finish') throw Error('lost response');return r}}));
+  await until(()=>jobs()[0].state==='done');
+  assert.ok((await readdir(mac.state)).some(f=>f.startsWith('pending-')));
+  await flushReports(mac.state,call);
+  assert.ok(!(await readdir(mac.state)).some(f=>f.endsWith('.json')));
+  assert.deepEqual([turns,sent.length],[1,1]);
+});
+test('high pressure holds only new server compute, queries and approvals stay separate',async t=>{
+  let pause=true,turns=0;
+  const {mac,room,create,jobs,probe,sent}=await setup(t,{
+    capacity:()=>({pauseBackground:pause}),server:async()=>{turns++;return {op:'finish',text:'ok'}}});
+  room.create({id:'server',target:'server',goal:'do later'});
+  probe('cpu','server');
+  create('ask');
+  await once({...mac,ask:async()=>answer('需要哪份材料？')});
+  await until(()=>jobs().some(j=>j.diagnostic&&j.state==='done'));
+  const j=jobs().find(j=>j.outcome==='needs_input');
+  assert.equal(j.state,'paused');
+  assert.equal(j.canExtend,false);
+  assert.equal(turns+sent.length,0);
+  pause=false;probe('resume','server');
+  await until(()=>sent.length===1);
+  assert.equal(turns,1);
+});
+test('owner status and resource queries do not wake a model; auto respects data locality',async t=>{
+  const {room,jobs}=await setup(t);
+  const replies=[];
+  function send(text,id='x',sender='owner'){
+    return command({message:{message_id:'om_'+id,message_type:'text',chat_id:'chat',chat_type:'p2p',
+      create_time:String(Date.now()),content:JSON.stringify({text})},sender:{sender_type:'user',sender_id:{open_id:sender}}},
+      {owner:'owner',chat:()=> 'chat',allowed:true,natural:true,room,report:async v=>replies.push(v.content.text)});
+  }
+  send('/协作 资源','1');send('/协作 状态','2');send('Mac 在线吗','3');send('/协作 状态','4','other');
+  await delay(5);
+  assert.equal(replies.length,3);assert.equal(jobs().length,0);
+  send('/协作 自动 导出这个视频');send('/协作 自动 导出这个视频');
+  assert.equal(jobs().length,1);assert.equal(jobs()[0].target,'mac');
+  assert.equal(placement('检查服务器视频目录'),'server');
+});
+test('a slow diagnostic exchange does not interrupt contact with the running task',async t=>{
+  const {mac,call,probe,create,jobs}=await setup(t);
+  const {id}=create('independent');
+  let beats=0;
+  const release=Promise.withResolvers(),checking=Promise.withResolvers();
+  const run=once({...mac,call:async d=>{
+    if(d.op==='status') beats++;
+    if(d.op==='claim'&&d.id!==id) {checking.resolve();await release.promise;}
+    return call(d);
+  },ask:async()=>{probe('slow');await release.promise;return {op:'finish',text:'ok'}}});
+  await Promise.race([checking.promise,delay(1500,undefined,{ref:false})]);
+  try { await until(()=>beats>=3); } finally { release.resolve(); }
+  await run;
+  await until(()=>jobs().every(j=>j.state==='done'));
+});

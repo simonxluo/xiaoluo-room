@@ -1,23 +1,62 @@
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
 import { hash } from './queue.mjs';
-export function command(event, { owner, chat, allowed, room, report }) {
-  const m = event?.message;
-  if (m?.chat_type !== 'p2p' || m.message_type !== 'text' || event.sender?.sender_type !== 'user') return false;
+// Only direct owner requests. Keep quoted text, advice and ambiguous chat in the normal conversation.
+export function macIntent(text) {
+  const s = text.trim();
+  if (!s || s.length>2000 || /[\r\n`「『“”"]|mac\s*地址|^(?:不要|别|不用|如果|假如|为什么|怎么|如何)|(?:不要|不用|别让|别叫|别去|举例|翻译|转述|这句话)/iu.test(s)) return false;
+  return /^(?:请|麻烦|帮我|请帮我)?(?:让|叫|联系|问问|问|找|交给|转给)?(?:我的?)?(?:mac(?:端|上|上的)?(?:的)?(?:小罗)?|小罗[（(]mac[）)]|苹果电脑)(?=$|[\s，,:：。！？?]|帮|请|查|看看|在吗|在线|你|现在|能否|处理|打开|导出|生成|剪|把|发|回|跑|执行)/iu.test(s) ||
+    /^(?:请|麻烦)?(?:帮我|给我)?(?:看一下|看看|查一下|查查|检查|获取|读取|打开|导出|把|在|用|从|调取|统计|查看|找一下|发一下)(?:我[的这台]*|一下|下|这台|那台|本机|家里[的]?|公司[的]?|在|从|用|\s){0,8}(?:mac(?![a-z])|苹果电脑)/iu.test(s);
+}
+// Only an explicit auto request delegates placement. Never migrate data to the
+// other environment because its peer is offline, slow, or under memory pressure.
+export function placement(goal) {
+  if (/(?:服务器|云端|linux|nginx|new[ -]?api)/iu.test(goal)) return 'server';
+  return /(?:\bmac(?:os)?\b|苹果电脑|本地素材|视频|剪辑|转码|渲染|出图|绘图|生图|生成图片|生成图像|ffmpeg|comfyui)/iu.test(goal) ? 'mac' : 'server';
+}
+export function describe(state, resources=false) {
+  const {online,worker,capacity:c,jobs}=state;
+  const mac=!state.paired?'Mac 未配对':!online?'Mac 最近未联系':worker?.protocol===3?
+    'Mac 接收器 '+worker.version+' · '+(worker.executorReady?'执行器自检通过':'执行器未就绪'):'Mac 最近有联系，执行器状态未知';
+  const label={running:'已领取',queued:'排队中',unknown:'执行待核对',expired:'已过期',paused:'已暂停',ready:'等待投递',sending:'投递中',done:'已投递',cancelled:'已关闭'};
+  const list=jobs.filter(j=>!j.diagnostic).sort((a,b)=>b.updated-a.updated);
+  const busy=target=>list.some(j=>j.target===target && j.state==='unknown' && !j.deliveryUnknown)?'执行待核对':
+    list.some(j=>j.target===target && j.state==='running')?'忙碌':'无在途执行';
+  if (resources) return [
+    '服务器 · '+(c?.pauseBackground?'资源紧张，暂缓新计算':busy('server'))+(c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':''),
+    mac+' · '+busy('mac'),'等待领取 '+list.filter(j=>j.state==='queued').length+' 项'
+  ].join('\n');
+  const j=list[0];
+  return mac+'。'+(j ? '最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
+    (j.deliveryUnknown?'已执行，投递待核对':(j.progress||label[j.state]))+'。':'暂无任务。');
+}
+export function command(event, { owner, chat, allowed, room, report, natural=false }) {
+  const m=event?.message;
+  if (m?.chat_type!=='p2p'||m.message_type!=='text'||event.sender?.sender_type!=='user') return false;
   let text;
-  try { text = JSON.parse(m.content).text; } catch { return false; }
-  if (typeof text !== 'string' || !/^\/协作(?:\s|$)/.test(text)) return false;
-  if (event.sender.sender_id?.open_id !== owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)
-    || !m.create_time || !(Math.abs(Date.now() - Number(m.create_time)) < 300000)) return true;
-  const id = 'feishu-'+m.message_id;
-  let error;
-  const match = /^\/协作\s+(mac|server|服务器)(?:\s+(10|60|180)m)?\s+([\s\S]+)$/i.exec(text);
+  try {text=JSON.parse(m.content).text;} catch {return false;}
+  if (typeof text!=='string') return false;
+  const explicit=/^\/协作(?:\s|$)/.test(text);
+  const info=/^\/协作\s+(状态|资源)\s*$/.exec(text);
+  const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:在吗|在线吗|是否在线|状态|任务进度|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
+  const route=!explicit && natural===true && !m.parent_id && !m.root_id && (status || macIntent(text));
+  if (!explicit && !route) return false;
+  if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)
+    || !m.create_time || !(Math.abs(Date.now()-Number(m.create_time))<300000)) return true;
+  const id='feishu-'+m.message_id;
+  const tell=(kind,text)=>void Promise.resolve().then(()=>report({id:hash(kind+id).slice(0,32),
+    msg_type:'text',content:{text}})).catch(()=>console.warn('[room] status receipt uncertain'));
+  const match=route ? [text,'mac','180',text] : /^\/协作\s+(mac|server|服务器|自动)(?:\s+(10|60|180)m)?\s+([\s\S]+)$/i.exec(text);
   try {
-    if (!match) error = '用法为 /协作 mac 任务内容，或 /协作 server 任务内容。';
-    else if (!room || !room.state().paired) error = '请先在控制台的双机协作中配对 Mac。';
-    else if (chat() !== m.chat_id) error = '当前私聊未绑定。请先通过控制台核对。';
-    else room.create({id,target:match[1].toLowerCase()==='mac'?'mac':'server',
-      minutes:Number(match[2]||10),goal:match[3].trim()});
-  } catch { error = '未确认任务已保存，请在控制台核对。'; }
-  if (error) void report({id:hash('error-'+id).slice(0,32),msg_type:'text',content:{text:error}}).catch(()=>{});
+    if (!m.chat_id || chat()!==m.chat_id) return true;
+    if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
+    else if (info || status) tell('status',describe(room.state(),info?.[1]==='资源'));
+    else if (!match) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
+    else {
+      const goal=match[3].trim();
+      const target=match[1]==='自动'?placement(goal):match[1].toLowerCase()==='mac'?'mac':'server';
+      if (target==='mac' && !room.state().paired) tell('error','请先在控制台的双机协作中配对 Mac。');
+      else room.create({id,target,minutes:Number(match[2]||(target==='mac'?180:10)),goal});
+    }
+  } catch { tell('error','未确认任务已保存，请在控制台核对。'); }
   return true;
 }

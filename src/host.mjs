@@ -1,10 +1,12 @@
 import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
+import { createCapacity } from './capacity.mjs';
+import { protocol, capabilities, runUntil } from './protocol.mjs';
 import { deliver } from './feishu.mjs';
 
 const idle = '请先在控制台配对 Mac。';
-export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs = 25000 }) {
+export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs = 25000, capacity = createCapacity(), handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -24,26 +26,30 @@ export function host({ db, root, link, server, send, principal, ready: connected
     });
     q.recover();
   } catch (err) { q.close(); throw err; }
-  let lastPoll = 0, wake, running = false, closed = false, delivery = false;
+  let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < 75000;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
     const identity = { id:job.id, step:job.step };
-    q.transition('server',{...identity, op:'claim'});
+    q.transition('server',{...identity,op:'claim',lane:job.diagnostic?'diagnostic':'work'});
     try {
-      const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} : await server(job);
-      requireThat(['handoff','finish'].includes(response.op) && !response.filename);
-      q.transition('server',{...identity, op:response.op, text:response.text});
+      const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} : await server({...job,expires:runUntil(job.expires)});
+      requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
+      q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
-      try { q.transition('server',{...identity,op:'uncertain'}); } catch {}
+      try { q.submit('server',{...identity,op:'uncertain'}); } catch {}
     }
   };
   async function pump() {
     if (closed) return;
     try {
       if (!ready()) return;
-      if (!running) {
-        const job = q.offer('server');
+      // Probes are bounded and never start a model or consume the compute slot.
+      const probe = q.offer('server','diagnostic');
+      if (probe) await run(probe);
+      if (closed || !ready()) return;
+      if (!running && !capacity().pauseBackground) {
+        const job = q.offer('server','work');
         if (job) {
           running = true;
           void run(job).catch(()=>console.warn('[room] server dispatch unavailable')).finally(()=>{
@@ -64,8 +70,30 @@ export function host({ db, root, link, server, send, principal, ready: connected
       }
     } catch { console.warn('[room] queue unavailable'); }
   }
+  // Report only live owner requests, never historical messages or probes.
+  const started = Date.now();
+  function notify() {
+    if (!ready() || closed || !send) return;
+    const now = Date.now();
+    const j = q.one(`SELECT id,step,state,target,progress,result IS NOT NULL AS deliveredWork FROM jobs WHERE diagnostic=0
+      AND ((state='queued' AND updated<=? AND expires>?) OR
+        (state='running' AND updated<=? AND expires>?) OR
+        (state IN ('expired','unknown','paused') AND updated>=?))
+      AND NOT EXISTS (SELECT 1 FROM seen WHERE seen.id=jobs.id AND mark='notice:'||jobs.step||':'||jobs.state)
+      ORDER BY updated LIMIT 1`,now-30000,now,now-120000,now,started);
+    if (!j) return;
+    const mark = `notice:${j.step}:${j.state}`;
+    const device = j.target==='mac'?'Mac':'服务器';
+    const reason = {queued:j.target==='server'||online()?`${device} 尚未领取，任务仍在排队。`:'Mac 暂时离线，已排队，过期前恢复可继续。',
+      running:`${device} 已领取，超过两分钟未更新进度，尚未收到结果。`,
+      expired:'任务已过期，不会自动重跑，请在控制台核对后续期。',
+      unknown:j.deliveredWork?'执行已结束，飞书回执待核对。':'执行结果待核对，不会自动重试。',paused:(j.progress||'操作已暂停')+'，请在控制台查看。'}[j.state];
+    if (!q.run('INSERT OR IGNORE INTO seen VALUES (?,?)',j.id,mark)) return;
+    void Promise.resolve().then(()=>send({id:hash(j.id+mark).slice(0,32),msg_type:'text',
+      content:{text:`双机协作 ${j.id.slice(0,8)}：${reason}`}})).catch(()=>console.warn('[room] status delivery uncertain'));
+  }
   const timer = setInterval(()=>{
-    try { q.sweep(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
+    try { q.sweep(); void pump(); notify(); } catch { console.warn('[room] maintenance unavailable'); }
   },30000);
   timer.unref();
   signal();
@@ -73,7 +101,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function create({id, target, goal, minutes, diagnostic}) {
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
-    const job = q.create({id:hash(id).slice(0,32), target, goal, minutes, diagnostic});
+    const job = q.create({id:hash(id).slice(0,32), target, goal, minutes, diagnostic, handoffs});
     signal();
     return job;
   }
@@ -82,40 +110,61 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
-    requireThat(data && ['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op));
-    requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k)));
-    if (data.op === 'poll') {
+    const v3 = data?.protocol === protocol;
+    const terminal = ['finish','handoff','uncertain','needs_input','needs_approval','failed'];
+    requireThat(data && (['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op)
+      || (v3 && terminal.includes(data.op))));
+    requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k) || (v3 && k==='protocol')));
+    if (data.op === 'poll' || data.op === 'status') {
+      if (data.op==='status' && data.text==='xl3:reconcile') {
+        requireThat(/^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
+        const j=q.get(data.id);
+        return {protocol,closed:!!j && j.target==='mac' && j.step===data.step && ['cancelled','done'].includes(j.state)};
+      }
+      const caps = capabilities(data.text);
+      requireThat(!data.artifact && (data.text===undefined || caps));
+      if (data.op==='poll') requireThat(!wake,'only one listener');
+      else requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
       lastPoll = Date.now();
-      if (!q.offer('mac') && waitMs > 0) {
-        requireThat(!wake,'only one listener');
+      worker = caps;
+      if (data.op === 'status') {
+        const j = q.get(data.id);
+        const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>Date.now();
+        if (!caps) return {active};
+        if (active) q.heartbeat(data.id,data.step);
+        return {active,protocol,closed:j?.target==='mac' && j.step===data.step &&
+          ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
+      }
+      const next = () => caps ? q.offer('mac','diagnostic') ||
+        (caps.executorReady ? q.offer('mac','work') : null) : q.offer('mac');
+      if (!next() && waitMs > 0) {
         await new Promise(resolve => {
           const t = setTimeout(()=>wake?.(),waitMs);
           wake = () => { clearTimeout(t); wake = null; resolve(); };
         });
       }
       requireThat(!closed && paired === q.setting('mac') && ready());
-      return {job:q.offer('mac')};
+      return caps ? {job:next(),protocol} : {job:next()};
     }
     requireThat(typeof data.id === 'string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
-    if (data.op === 'status') {
-      lastPoll = Date.now();
-      const j = q.get(data.id);
-      return {active:j?.target === 'mac' && j.step === data.step && j.state === 'running' && j.expires>Date.now()};
-    }
     if (data.artifact !== undefined) { requireThat(data.op === 'finish'); validate(data.artifact); }
     requireThat(paired === q.setting('mac'));
-    const state = q.transition('mac',data);
+    // A cancelled step acknowledges disposal, never success. No state transition or delivery.
+    if (v3 && terminal.includes(data.op) && q.one("SELECT 1 FROM jobs WHERE id=? AND step=? AND target='mac' AND state='cancelled'",data.id,data.step))
+      return {protocol,state:'cancelled'};
+    const lane = v3 && data.op==='claim' ? (q.get(data.id)?.diagnostic ? 'diagnostic':'work') : 'any';
+    const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
-    return {state};
+    return v3 ? {state,protocol} : {state};
   }
   function owner(data) {
     const {op,id,value,step} = data;
     requireThat(ready());
     if (op === 'pair' || op === 'unpair') {
-      requireThat(!q.recent().some(x=>!['cancelled','done'].includes(x.state)));
+      requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
       q.set('mac',op==='pair' ? (publicKey(value),value) : '');
-      lastPoll=0; signal();
+      lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
     }
     if (op==='new' || op==='probe') {
@@ -136,7 +185,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
     state() {
       requireThat(ready());
       const key = q.setting('mac');
-      return {paired:key ? hash(key).slice(0,12) : '',online:online(),jobs:q.recent().map(({result,...j})=>{
+      return {paired:key ? hash(key).slice(0,12) : '',online:online(),lastContact:lastPoll,
+        worker:online() ? worker || {protocol:2} : null,capacity:capacity(),jobs:q.recent().map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < 7*86400000};

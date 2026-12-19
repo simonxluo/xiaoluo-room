@@ -41,11 +41,20 @@ jobs:
           git archive --format=tar.gz -o room-plugin.tar.gz HEAD:plugin -- \
             LICENSE README.md client.js cordis.patch.yml icon.svg index.js \
             link.js legacy.js session.js locale/en.json locale/zh.json package.json package-lock.json
+      - name: Package paired worker separately
+        run: git archive --format=tar.gz --prefix=xiaoluo-room/ -o room-worker.tar.gz HEAD -- src scripts/mac-worker.mjs MAC-WORKER.md
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: room-plugin.tar.gz
+          subject-path: |
+            room-plugin.tar.gz
+            room-worker.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: room-plugin
           path: room-plugin.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: room-worker
+          path: room-worker.tar.gz
           if-no-files-found: error

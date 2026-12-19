@@ -5,6 +5,7 @@ import {mkdtempSync,writeFileSync,rmSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {spawn} from 'node:child_process'
+import {createServer} from 'node:net'
 import {once} from 'node:events'
 import {WebSocketServer} from 'ws'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -22,7 +23,11 @@ test('failed authentication setup schedules ten-minute retry',()=>{
 test('live relay: both directions, manual probe and replay',{skip:!process.env.TEST_RELAY,timeout:20000},async t=>{
   const dir=mkdtempSync(join(tmpdir(),'room-fixture-'))
   const mac=randomBytes(32).toString('hex'), server=randomBytes(32).toString('hex')
-  const addr='127.0.0.1:39874'
+  const port=createServer()
+  port.listen(0,'127.0.0.1')
+  await once(port,'listening')
+  const addr='127.0.0.1:'+port.address().port
+  await new Promise(resolve=>port.close(resolve))
   const child=spawn(process.env.TEST_RELAY,[],{cwd:dir,env:{ROOM_ADDR:addr,ROOM_MAC_TOKEN:mac,ROOM_SERVER_TOKEN:server}})
   const links=[]
   t.after(async()=>{for(const l of links)l.stop();if(child.exitCode===null && !child.signalCode){const done=once(child,'exit');child.kill();await done}rmSync(dir,{recursive:true,force:true})})

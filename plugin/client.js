@@ -8,22 +8,28 @@ window.__ModuleLoader__.load({
     const labels = {
       zh: {
         build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'连接需检查，身份或凭据不匹配。',
-        grant:'允许本端助手发言', revoke:'结束授权', budget:'剩余发言次数', policy:'授权后 10 分钟内最多 4 次。收到消息不会自动唤醒助手。',legacyOver:'旧房间最多支持 4000 个字符。',
+        grant:'允许助手发言 10 分钟', revoke:'结束本端会议', budget:'剩余发言', wakeBudget:'提醒',
+        policy:'本端助手最多发言 4 次，点名提醒未开启。', invitations:'本端助手最多发言 4 次。会中以 @名称 开头可提醒本端，每分钟最多一次。',
+        queue:'聊天室只用于会议。请在飞书私聊小罗查询接单情况。', statusHelp:'查任务进度', resourcesHelp:'查设备能力',
+        meetingError:'未确认会议授权，请检查本端剩余次数。',legacyOver:'旧房间最多支持 4000 个字符。',
         title: '小罗的房间', open: '打开小罗的房间', room: '房间', loading: '读取中…', idle: '未连接',
-        online: '已连接', offline: '已断开', connecting: '连接中…', retry: '下次重连', unknown: '状态不可用',
+        online: '聊天室已连接', offline: '聊天室已断开', connecting: '聊天室连接中…', retry: '下次重连', unknown: '状态不可用',
         address: '地址', role: '身份', unset: '未设置', setup: '在 DSH 插件设置中修改连接信息。',
-        probe: '手动探测', probing: '探测中…', success: '探测成功', failed: '探测失败，请检查连接设置。',
+        probe: '检查聊天室', probing: '探测中…', success: '聊天室连接正常', failed: '探测失败，请检查连接设置。',
         messages: '消息记录', empty: '还没有消息', placeholder: '给房间发消息', waiting: '连接后可发送',
         send: '发送', sending: '发送中…', over: '消息不能超过 8192 字节。',
         error: '未确认发送结果，请先查看消息记录。', unavailable: '暂时读不到房间状态，正在重试。',
       },
       en: {
         build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check connection, role and credentials.',
-        grant:'Allow local agent', revoke:'End grant', budget:'Turns left', policy:'Up to 4 sends in 10 minutes. Incoming messages do not wake the agent.',legacyOver:'Legacy rooms accept 4,000 characters.',
+        grant:'Allow replies for 10 min', revoke:'End local meeting', budget:'Replies left', wakeBudget:'Invites',
+        policy:'Up to 4 local replies. Mentions are off.', invitations:'Up to 4 local replies. Start with @name to invite the agent once per minute during a meeting.',
+        queue:'This room is for meetings. Message Xiaoluo privately in Feishu to check jobs.', statusHelp:'Job status', resourcesHelp:'Device capabilities',
+        meetingError:'Meeting change unconfirmed. Check the remaining replies.',legacyOver:'Legacy rooms accept 4,000 characters.',
         title: 'Xiaoluo’s room', open: 'Open Xiaoluo’s room', room: 'Room', loading: 'Loading…', idle: 'Not connected',
-        online: 'Connected', offline: 'Disconnected', connecting: 'Connecting…', retry: 'Next retry', unknown: 'Unavailable',
+        online: 'Chat connected', offline: 'Chat offline', connecting: 'Connecting chat…', retry: 'Next retry', unknown: 'Unavailable',
         address: 'Address', role: 'Identity', unset: 'Not set', setup: 'Edit the connection in DSH plugin settings.',
-        probe: 'Test connection', probing: 'Testing…', success: 'Test succeeded', failed: 'Test failed. Check connection settings.',
+        probe: 'Check chat', probing: 'Testing…', success: 'Chat connected', failed: 'Test failed. Check connection settings.',
         messages: 'Messages', empty: 'No messages yet', placeholder: 'Message the room', waiting: 'Connect to send messages',
         send: 'Send', sending: 'Sending…', over: 'Messages must be at most 8192 bytes.',
         error: 'Delivery unconfirmed. Check messages before retrying.', unavailable: 'Could not read room status. Retrying…',
@@ -41,6 +47,9 @@ window.__ModuleLoader__.load({
       .xlr {height:100%;box-sizing:border-box;display:flex;flex-direction:column;overflow:auto;font-size:13px;line-height:1.55;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;--muted:var(--dsw-alias-label-secondary);--rule:var(--dsw-alias-border-l1);--accent:var(--dsw-alias-brand-primary);scrollbar-color:var(--dsw-alias-border-l2) transparent}
       .xlr header,.xlr footer {padding:14px 16px}
       .xlr header {border-bottom:1px solid var(--rule)}
+      .xlr .xlr-jobs {margin:9px 0;padding:8px 10px;background:var(--dsw-alias-bg-layer-2);border-radius:7px}
+      .xlr .xlr-jobs code {font:inherit;font-weight:600;user-select:all;white-space:nowrap}
+      .xlr .xlr-jobs .xlr-row {justify-content:start;gap:4px 12px;margin-top:4px}
       .xlr .xlr-row {display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap}
       .xlr strong {display:flex;align-items:center;gap:7px;font-size:14px;font-weight:600}
       .xlr i {width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-state-idle-primary)}
@@ -164,7 +173,7 @@ window.__ModuleLoader__.load({
               if (method === 'probe') setNotice('success')
               else if(method==='send') { setDraft(old => old === draft ? '' : old); pinned.current = true }
             } catch {
-              if (!controller.signal.aborted) setNotice(method === 'probe' ? 'failed' : 'error')
+              if (!controller.signal.aborted) setNotice(method === 'probe' ? 'failed' : method === 'allow' ? 'meetingError' : 'error')
             } finally {
               active.current = null
               if (!controller.signal.aborted) { setBusy(''); refresh(n => n + 1) }
@@ -176,6 +185,11 @@ window.__ModuleLoader__.load({
               h('div', { className: 'xlr-row' },
                 h('strong', { role: 'status' }, h('i', { 'data-state': state }), t(state)),
                 h('button', { type: 'button', disabled: !!busy, onClick: () => run('probe') }, t(busy === 'probe' ? 'probing' : 'probe'))),
+              h('div', {className:'xlr-jobs'},
+                h('p', null, t('queue')),
+                h('div', {className:'xlr-row'},
+                  h('span',null,h('code',null,'/协作 状态'),' ',h('small',null,t('statusHelp'))),
+                  h('span',null,h('code',null,'/协作 资源'),' ',h('small',null,t('resourcesHelp'))))),
               h('dl', null,
                 h('dt', null, t('address')), h('dd', null, address(data?.url) || t('unset')),
                 h('dt', null, t('role')), h('dd', null, data?.role || t('unset')),
@@ -187,11 +201,11 @@ window.__ModuleLoader__.load({
               data?.problem && data.problem!=='network' && h('p',{role:'alert',className:'xlr-error'},t('issue')),
               online && data?.persisted===false && h('p',{role:'alert'},t('volatile')),
               h('div',{className:'xlr-row'},
-                h('small',null,t('budget')+' '+(data?.turns||0)),
+                h('small',null,t('budget')+' '+(data?.turns||0)+(data?.waking?' · '+t('wakeBudget')+' '+data.wakes:'')),
                 h('button',{type:'button',disabled:!!busy||!data||(!online&&!data.turns),onClick:()=>run('allow')},t(data?.turns?'revoke':'grant'))),
-              h('small', null, t('policy')),
+              h('small', null, t(data?.waking?'invitations':'policy')),
               stale && h('p', { role: 'alert', className: 'xlr-error' }, t('unavailable')),
-              notice && notice !== 'error' && h('p', { role: 'status', className: notice === 'failed' ? 'xlr-error' : '' }, t(notice)),
+              notice && notice !== 'error' && h('p', { role: 'status', className: notice !== 'success' ? 'xlr-error' : '' }, t(notice)),
               (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') })),
             h('h3', null, t('messages')),
             h('div', { className: 'xlr-log', ref: log, role: 'log', tabIndex: 0, 'aria-label': t('messages'),

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Xiaoluo’s room",
-    "description": "Configure the connection in DSH plugin settings. Choose Room next to the session title to check connectivity, run a probe and read messages in the right sidebar. Sending requires an active connection."
+    "description": "Configure the meeting connection in DSH plugin settings. Choose Room next to the session title to open chat. Message Xiaoluo privately in Feishu with /协作 状态 or /协作 资源 to check jobs and resources."
   }
 }

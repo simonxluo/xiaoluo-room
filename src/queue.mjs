@@ -12,7 +12,13 @@ const validText = (s, max = 2800) => typeof s === 'string' && s.trim() && s.leng
 const device = s => ['server', 'mac'].includes(s);
 const fingerprint = (target, text) => hash(target + ':' + text.normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
 const day = 86400000;
+const active = "('queued','running','ready','sending')";
 const pending = "('queued','running','ready','sending','paused','expired','unknown')";
+const outcomes = {
+  needs_input:'还需补充信息，请关闭后带上完整要求重新提交',
+  needs_approval:'需要本机授权，请先核对设备，再关闭并重新提交',
+  failed:'执行失败，请核对原因后关闭任务'
+};
 
 export class Queue {
   constructor(path, clock = Date.now) {
@@ -35,6 +41,12 @@ export class Queue {
       PRAGMA trusted_schema=OFF;
       PRAGMA cache_size=-512;
       PRAGMA wal_autocheckpoint=128;
+    `);
+    try { this.tx(() => this.#migrate()); }
+    catch (err) { this.db.close(); throw err; }
+  }
+  #migrate() {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, goal TEXT NOT NULL,
         target TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,
@@ -43,12 +55,31 @@ export class Queue {
         progress TEXT NOT NULL DEFAULT '', result TEXT, receipt TEXT, diagnostic INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS inbox ON jobs(state,target,created);
-      CREATE UNIQUE INDEX IF NOT EXISTS occupied ON jobs(target) WHERE state='running';
       CREATE TABLE IF NOT EXISTS seen (id TEXT, mark TEXT, PRIMARY KEY(id,mark));
       CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, until_ms INTEGER);
       CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY,v TEXT);
       CREATE TABLE IF NOT EXISTS roots (id TEXT PRIMARY KEY, origin TEXT);
+      CREATE TABLE IF NOT EXISTS job_limits (id TEXT PRIMARY KEY, handoffs INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS worker_contact (id TEXT PRIMARY KEY, step INTEGER NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS step_reports (
+        id TEXT NOT NULL, step INTEGER NOT NULL, digest TEXT NOT NULL, late_at INTEGER, outcome TEXT,
+        PRIMARY KEY(id,step)
+      ) WITHOUT ROWID;
+      -- A rolled-back host must not mistake an intervention for a paused handoff.
+      CREATE TRIGGER IF NOT EXISTS protect_outcomes BEFORE UPDATE OF state ON jobs
+        WHEN OLD.state='paused' AND NEW.state IN ('queued','ready')
+          AND EXISTS (SELECT 1 FROM step_reports WHERE id=OLD.id AND step=OLD.step AND outcome IS NOT NULL)
+        BEGIN SELECT RAISE(ABORT, 'close and resubmit'); END;
+      CREATE TRIGGER IF NOT EXISTS protect_budget BEFORE UPDATE OF left_count ON jobs
+        WHEN NEW.left_count > OLD.left_count AND EXISTS (SELECT 1 FROM job_limits WHERE id=OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'handoff limit reached'); END;
     `);
+    // Keep the index name, job columns and states understood by a rolled-back host.
+    // Both versions recheck eligibility under BEGIN IMMEDIATE before every claim.
+    const columns = this.db.prepare('PRAGMA index_info(occupied)').all().map(c => c.name).join(',');
+    if (columns === 'target') this.db.exec('DROP INDEX occupied');
+    else requireThat(!columns || columns === 'target,diagnostic', 'unexpected queue index');
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS occupied ON jobs(target,diagnostic) WHERE state='running'");
   }
   close() { this.db.close(); }
   run(sql, ...values) { return this.db.prepare(sql).run(...values).changes; }
@@ -64,22 +95,47 @@ export class Queue {
   get(id) { return this.one('SELECT * FROM jobs WHERE id=?', id); }
   setting(k) { return this.one('SELECT v FROM settings WHERE k=?', k)?.v; }
   set(k, v) { this.run('INSERT OR REPLACE INTO settings VALUES (?,?)', k, v); }
+  heartbeat(id, step) {
+    requireThat(typeof id === 'string' && Number.isSafeInteger(step));
+    const now = this.now();
+    // This proves contact only. Never advance progress, change ownership or renew a deadline.
+    return this.run(`INSERT OR REPLACE INTO worker_contact(id,step,at)
+      SELECT id,step,? FROM jobs WHERE id=? AND step=? AND target='mac'
+      AND state='running' AND expires>?`, now, id, step, now) === 1;
+  }
   sweep() {
     const now = this.now();
     this.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'expired' END,
       updated=? WHERE state IN ('running','queued','ready') AND expires<=?`, now, now);
+    // A diagnostic cannot invoke the model or deliver a message. A lost probe
+    // must not occupy the execution lane or consume a pending slot forever.
+    this.run(`UPDATE jobs SET state='cancelled',progress='连接检查未完成',updated=?
+      WHERE diagnostic=1 AND state IN ('expired','unknown')`, now);
     this.run('DELETE FROM nonces WHERE until_ms<?', now);
     this.run("DELETE FROM jobs WHERE state IN ('done','cancelled') AND updated<?", now - 7 * day);
     this.run('DELETE FROM seen WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM worker_contact WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM step_reports WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM job_limits WHERE id NOT IN (SELECT id FROM jobs)');
   }
   // Only the single server host calls this at startup. A submitted action may have succeeded.
   recover() {
     this.run("UPDATE jobs SET state='unknown',updated=? WHERE state='sending' OR (target='server' AND state='running')", this.now());
     this.sweep();
   }
-  create({ id, target, goal, minutes = 10, diagnostic = false }) {
+  #capacity(target, diagnostic) {
+    if (diagnostic) {
+      requireThat(!this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state IN ${active}`, target),
+        'diagnostic pending');
+    } else {
+      requireThat(this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n < 12, 'queue full');
+    }
+  }
+  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4 }) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
     requireThat([10, 60, 180].includes(minutes) && typeof diagnostic === 'boolean');
+    requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
+    // The host sets the budget. A replay across upgrades retains the original grant.
     const origin = hash(JSON.stringify([target, goal, minutes, diagnostic]));
     return this.tx(() => {
       const old = this.one('SELECT origin FROM roots WHERE id=?', id);
@@ -89,38 +145,87 @@ export class Queue {
       }
       const now = this.now();
       this.sweep();
-      requireThat(this.one(`SELECT count(*) n FROM jobs WHERE state IN ${pending}`).n < 12, 'queue full');
+      this.#capacity(target, diagnostic);
       requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < 6, 'rate limited');
       this.run('INSERT INTO roots VALUES (?,?)', id, origin);
-      this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic)
-        VALUES(?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic);
+      if (handoffs < 4) this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
+      this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
+        VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
       this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
       return this.get(id);
     });
   }
   // Peek does not consume a job. A worker persists the offer locally before claim.
-  offer(target) {
-    requireThat(device(target));
+  offer(target, lane = 'any') {
+    requireThat(device(target) && ['any','work','diagnostic'].includes(lane));
     const now = this.now();
-    if (this.one("SELECT 1 FROM jobs WHERE target=? AND state IN ('running','unknown')", target)) return null;
+    // A completed result with an unknown delivery receipt is not a running operation.
+    // Only an explicit diagnostic request can pass an unresolved execution.
+    if (lane !== 'diagnostic' && this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=0
+      AND (state='running' OR (state='unknown' AND result IS NULL))`, target)) return null;
+    const probeBusy = this.one("SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state='running'", target);
+    if (lane === 'diagnostic' && probeBusy) return null;
+    const first = lane === 'diagnostic' ? 1 : 0;
+    const last = lane === 'work' || probeBusy ? 0 : 1;
     return this.one(`SELECT id,goal,target,note,step,left_count,expires,diagnostic FROM jobs
-      WHERE target=? AND state='queued' AND expires>? ORDER BY created,rowid LIMIT 1`, target, now) ?? null;
+      WHERE target=? AND state='queued' AND expires>? AND diagnostic BETWEEN ? AND ?
+      ORDER BY created,rowid LIMIT 1`, target, now, first, last) ?? null;
   }
-  transition(target, { id, step, op, text, artifact }) {
+  transition(target, data) { return this.#apply(target, data, false); }
+  // Only terminal reports can be retried. A duplicate claim can never authorize more work.
+  submit(target, data) {
+    requireThat(typeof data.op === 'string' && (['finish','handoff','uncertain'].includes(data.op) ||
+      Object.hasOwn(outcomes,data.op)));
+    return this.#apply(target, data, true);
+  }
+  #apply(target, { id, step, op, text, artifact, lane = 'any' }, record) {
     requireThat(device(target) && Number.isSafeInteger(step));
     return this.tx(() => {
       const j = this.get(id), now = this.now();
-      requireThat(j && j.target === target && j.step === step && now < j.expires, 'stale');
+      requireThat(j && j.state !== 'cancelled', 'stale');
+      const outcome = record && Object.hasOwn(outcomes,op) ? op : null;
+      let result;
+      if (outcome) {
+        requireThat(!j.diagnostic && validText(text) && artifact === undefined);
+      } else if (op === 'finish') {
+        requireThat(validText(text, 4000) && (!artifact || (!j.diagnostic && target === 'mac')));
+        result = JSON.stringify({ text, artifact });
+        requireThat(Buffer.byteLength(result) <= 15000);
+      } else if (op === 'handoff') {
+        requireThat(!j.diagnostic && validText(text) && !artifact);
+      } else if (op === 'uncertain') {
+        requireThat(text === undefined && artifact === undefined);
+      }
+      if (record) {
+        const digest = hash(JSON.stringify([target, op, text, artifact]));
+        const prior = this.one('SELECT digest FROM step_reports WHERE id=? AND step=?', id, step);
+        if (prior) {
+          requireThat(prior.digest === digest, 'report conflict');
+          return j.state;
+        }
+        requireThat(j.target === target && j.step === step, 'stale');
+        const late = !j.diagnostic && j.result === null &&
+          ((j.state === 'running' && now >= j.expires) || j.state === 'unknown');
+        this.run('INSERT INTO step_reports(id,step,digest,late_at,outcome) VALUES(?,?,?,?,?)',
+          id, step, digest, late ? now : null, late ? null : outcome);
+        if (late) {
+          // Never write a late result to jobs.result. That would clear the execution fence.
+          this.run("UPDATE jobs SET state='unknown',updated=? WHERE id=? AND state='running'", now, id);
+          return 'unknown';
+        }
+      }
+      requireThat(j.target === target && j.step === step && now < j.expires, 'stale');
       if (op === 'claim') {
-        requireThat(j.state === 'queued' && this.offer(target)?.id === id, 'unavailable');
+        requireThat(j.state === 'queued' && this.offer(target,lane)?.id === id, 'unavailable');
         this.run("UPDATE jobs SET state='running',updated=?,progress='' WHERE id=?", now, id);
       } else {
         requireThat(j.state === 'running', 'not running');
-        if (op === 'progress') {
+        if (outcome) {
+          this.run("UPDATE jobs SET state='paused',progress=?,note=?,updated=? WHERE id=?", outcomes[outcome], text, now, id);
+        } else if (op === 'progress') {
           requireThat(validText(text, 160));
           this.run('UPDATE jobs SET progress=?,updated=? WHERE id=?', text, now, id);
         } else if (op === 'handoff') {
-          requireThat(!j.diagnostic && validText(text) && !artifact);
           const next = target === 'mac' ? 'server' : 'mac';
           const mark = fingerprint(next, text);
           const repeated = this.one('SELECT 1 FROM seen WHERE id=? AND mark=?', id, mark);
@@ -133,9 +238,6 @@ export class Queue {
               state='queued',progress='',updated=? WHERE id=?`, next, text, now, id);
           }
         } else if (op === 'finish') {
-          requireThat(validText(text, 4000) && (!artifact || (!j.diagnostic && target === 'mac')));
-          const result = JSON.stringify({ text, artifact });
-          requireThat(Buffer.byteLength(result) <= 15000);
           this.run("UPDATE jobs SET state=?,result=?,progress='',updated=? WHERE id=?",
             j.diagnostic ? 'done' : 'ready', result, now, id);
         } else if (op === 'uncertain') {
@@ -154,9 +256,16 @@ export class Queue {
         this.run("UPDATE jobs SET state='cancelled',updated=? WHERE id=?", this.now(), id);
       } else {
         requireThat(op === 'extend' && ['expired','paused'].includes(j.state));
+        requireThat(!this.one('SELECT 1 FROM step_reports WHERE id=? AND step=? AND outcome IS NOT NULL',id,step),
+          'close and resubmit');
         const target = j.state === 'expired' ? j.target : j.target === 'mac' ? 'server' : 'mac';
-        this.run(`UPDATE jobs SET state=?,target=?,step=step+1,left_count=4,progress='',
-          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, this.now()+600000, this.now(), id);
+        this.#capacity(target,j.diagnostic);
+        // Only legacy grants reset on extension. Resuming a paused handoff costs one transfer.
+        const limit = this.one('SELECT handoffs FROM job_limits WHERE id=?',id);
+        const remaining = limit ? Math.min(limit.handoffs,j.left_count) - Number(j.state === 'paused') : 4;
+        requireThat(remaining >= 0,'handoff limit reached');
+        this.run(`UPDATE jobs SET state=?,target=?,step=step+1,left_count=?,progress='',
+          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, remaining, this.now()+600000, this.now(), id);
       }
     });
   }
@@ -173,7 +282,26 @@ export class Queue {
       receipt ? 'done' : 'unknown', receipt || null, this.now(), id) === 1);
   }
   recent() {
-    return this.db.prepare(`SELECT id,step,target,goal,state,progress,expires,updated,diagnostic,result
-      FROM jobs ORDER BY state IN ${pending} DESC,updated DESC LIMIT 16`).all();
+    // Reserve space for each device's latest probe, without pinning old probes
+    // above newer results. Do lookups only for the selected display window.
+    return this.db.prepare(`WITH visible AS (
+      SELECT rowid AS slot FROM jobs ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)
+        OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 GROUP BY target)) DESC,
+        state IN ${pending} DESC,updated DESC,rowid DESC LIMIT 16
+      )
+      SELECT id,step,target,goal,state,progress,expires,updated,diagnostic,result,note,left_count,
+      (SELECT at FROM worker_contact WHERE id=j.id AND step=j.step) AS heartbeatAt,
+      (SELECT late_at FROM step_reports WHERE id=j.id AND step=j.step) AS lateEvidenceAt,
+      (SELECT outcome FROM step_reports WHERE id=j.id AND step=j.step) AS outcome,
+      (SELECT handoffs FROM job_limits WHERE id=j.id) AS budget
+      FROM jobs j WHERE rowid IN (SELECT slot FROM visible)
+      ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,updated DESC,rowid DESC`).all()
+      .map(({note, left_count, budget, ...j}) => ({
+        ...j,
+        deliveryUnknown:j.state === 'unknown' && j.result !== null,
+        outcomeNote:j.outcome ? note.slice(0,400) : null,
+        canExtend:j.state === 'expired' ||
+          (j.state === 'paused' && !j.outcome && (budget === null || Math.min(budget,left_count)>0))
+      }));
   }
 }
