@@ -8,8 +8,8 @@ window.__ModuleLoader__.load({
     const labels = {
       zh: {
         build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'连接需检查，身份或凭据不匹配。',
-        grant:'允许助手发言 10 分钟', revoke:'结束本端会议', budget:'剩余发言', wakeBudget:'提醒',
-        policy:'本端助手最多发言 4 次，点名提醒未开启。', invitations:'本端助手最多发言 4 次。会中以 @名称 开头可提醒本端，每分钟最多一次。',
+        grant:'恢复助手', revoke:'暂停助手', budget:'近一小时已用', alert:'发言超限，自动暂停至 ', last:'最近超限：',sent:'飞书已受理',pending:'飞书发送中',unconfirmed:'飞书未确认',
+        policy:'每小时 60 次，第 61 次暂停 5 分钟。点名提醒未开启。', invitations:'每小时 60 次，第 61 次暂停 5 分钟。常驻点名提醒每 5 秒最多一次。',
         queue:'聊天室只用于会议。请在飞书私聊小罗查询接单情况。', statusHelp:'查任务进度', resourcesHelp:'查设备能力',
         meetingError:'未确认会议授权，请检查本端剩余次数。',legacyOver:'旧房间最多支持 4000 个字符。',
         title: '小罗的房间', open: '打开小罗的房间', room: '房间', loading: '读取中…', idle: '未连接',
@@ -22,8 +22,8 @@ window.__ModuleLoader__.load({
       },
       en: {
         build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check connection, role and credentials.',
-        grant:'Allow replies for 10 min', revoke:'End local meeting', budget:'Replies left', wakeBudget:'Invites',
-        policy:'Up to 4 local replies. Mentions are off.', invitations:'Up to 4 local replies. Start with @name to invite the agent once per minute during a meeting.',
+        grant:'Resume assistant', revoke:'Pause assistant', budget:'Last hour',alert:'Paused until ',last:'Last limit: ',sent:'Feishu accepted',pending:'Feishu pending',unconfirmed:'Feishu unconfirmed',
+        policy:'60 per hour; 5 min pause on excess. Mentions off.', invitations:'60 per hour; 5 min pause on excess. Direct mentions once per 5 seconds.',
         queue:'This room is for meetings. Message Xiaoluo privately in Feishu to check jobs.', statusHelp:'Job status', resourcesHelp:'Device capabilities',
         meetingError:'Meeting change unconfirmed. Check the remaining replies.',legacyOver:'Legacy rooms accept 4,000 characters.',
         title: 'Xiaoluo’s room', open: 'Open Xiaoluo’s room', room: 'Room', loading: 'Loading…', idle: 'Not connected',
@@ -167,7 +167,7 @@ window.__ModuleLoader__.load({
             setBusy(method)
             setNotice('')
             try {
-              const result = await call(method, method === 'send' ? { text } : method === 'allow' ? {enabled:!data?.turns} : {}, controller.signal)
+              const result = await call(method, method === 'send' ? { text } : method === 'allow' ? {enabled:!!data?.manual} : {}, controller.signal)
               if (controller.signal.aborted) return
               if (!result?.ok) throw new Error('Room action failed')
               if (method === 'probe') setNotice('success')
@@ -201,9 +201,11 @@ window.__ModuleLoader__.load({
               data?.problem && data.problem!=='network' && h('p',{role:'alert',className:'xlr-error'},t('issue')),
               online && data?.persisted===false && h('p',{role:'alert'},t('volatile')),
               h('div',{className:'xlr-row'},
-                h('small',null,t('budget')+' '+(data?.turns||0)+(data?.waking?' · '+t('wakeBudget')+' '+data.wakes:'')),
-                h('button',{type:'button',disabled:!!busy||!data||(!online&&!data.turns),onClick:()=>run('allow')},t(data?.turns?'revoke':'grant'))),
-              h('small', null, t(data?.waking?'invitations':'policy')),
+                h('small',null,t('budget')+' '+(data?.used??0)+' / 60'),
+                h('button',{type:'button',disabled:!!busy||!data||stale,onClick:()=>run('allow')},t(data?.manual?'grant':'revoke'))),
+              data?.pausedUntil>0 && h('p',{role:'alert',className:'xlr-error'},t('alert')+clock(data.pausedUntil)),
+              data?.lastAlert>0 && h('small',null,t('last')+new Date(data.lastAlert).toLocaleString()+' · '+t(data.notification)),
+              h('small', null, t(data?.waking&&!data?.manual?'invitations':'policy')),
               stale && h('p', { role: 'alert', className: 'xlr-error' }, t('unavailable')),
               notice && notice !== 'error' && h('p', { role: 'status', className: notice !== 'success' ? 'xlr-error' : '' }, t(notice)),
               (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') })),

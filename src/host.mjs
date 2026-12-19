@@ -104,6 +104,16 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
+    if (data?.op==='room_limit') {
+      const now=Date.now(),at=data.at;
+      requireThat(Object.keys(data).length===2 && Number.isSafeInteger(at) && Math.abs(now-at)<60000);
+      const key='mac-room-limit-v1';
+      const last=Number(q.setting(key)||0);
+      if (last&&at-last<300000) return {notified:false};
+      q.set(key,String(at));
+      const receipt=await send({id:hash('mac-room-limit:'+at).slice(0,32),msg_type:'text',content:{text:'⚠️ Mac 房间助手：过去一小时已尝试发言 60 次，第 61 次被拦截。已暂停自动发言和点名唤醒 5 分钟。手动聊天和签名任务不受影响。'}});
+      return {notified:!!receipt};
+    }
     const v3 = data?.protocol === protocol;
     if (v3 && data.op==='approval') {
       const response=approvals.device(data);

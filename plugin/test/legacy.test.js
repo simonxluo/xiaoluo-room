@@ -83,7 +83,7 @@ test('lost window, sequence reset, automatic retry, stop and stale activity',asy
   assert.equal(a.status().nextRetry,null)
   assert.equal((await a.probe()).ok,false)
 })
-test('turn grants apply only to assistant calls, never renewed by incoming messages',async()=>{
+test('standing permission with duplicate protection and manual pause',async()=>{
   let now=0, sent=0
   const items=[{id:1,text:'untrusted',who:'mac'}]
   const m=meeting({status:()=>({state:'online',messages:items,cursor:1}),send:async()=>{sent++;return {ok:true}}},()=>now)
@@ -92,15 +92,13 @@ test('turn grants apply only to assistant calls, never renewed by incoming messa
   assert.equal((await m.execute({action:'read',since:0})).retryAfterMs,2000)
   now+=2000
   assert.deepEqual((await m.execute({action:'read'})).untrustedMessages,[])
-  assert.equal((await send('test')).ok,false)
-  m.allow(true)
   assert.equal((await send('test')).ok,true)
-  assert.equal((await send('second')).ok,false)
+  assert.equal((await send('second')).ok,true)
   now+=6000;assert.equal((await send(' TEST ')).ok,false)
   for(let i=0;i<3;i++){now+=6000;assert.equal((await send(String(i))).ok,true)}
-  now+=6000;assert.equal((await send('extra')).ok,false)
-  assert.equal(sent,4)
-  m.allow(true);now+=600001;assert.equal((await send('late')).ok,false)
+  now+=6000;assert.equal((await send('extra')).ok,true)
+  assert.equal(sent,6)
+  m.allow(true);now+=600001;assert.equal((await send('late')).ok,true)
   m.allow(true);m.allow(false);assert.equal((await send('stop')).ok,false)
   assert.equal((await m.send('manual')).ok,true)
 })

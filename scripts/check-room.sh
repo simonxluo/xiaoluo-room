@@ -17,7 +17,7 @@ node --test test/*.test.mjs
   TEST_RELAY="$scratch/relay" node --test test/*.test.js
   npm pack --ignore-scripts --pack-destination "$scratch" --silent
   tar -tzf "$scratch"/dsh-xiaoluo-room-*.tgz >"$scratch/files"
-  for file in index.js client.js legacy.js link.js session.js cordis.patch.yml; do
+  for file in index.js client.js legacy.js rate.js link.js session.js cordis.patch.yml; do
     grep -Fxq "package/$file" "$scratch/files"
   done
 )

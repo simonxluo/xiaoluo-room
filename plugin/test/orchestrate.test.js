@@ -43,15 +43,13 @@ async function setup(t,{config={},schedule=fakeSchedule()}={}) {
   return {link,room,schedule,post,dispose,advance:ms=>{time+=ms}}
 }
 
-test('wake requires a manual meeting and direct address, with a 60-second cooldown',async t=>{
+test('standing wake for direct address with a 5-second cooldown',async t=>{
   const {room,schedule,post,advance,dispose}=await setup(t)
   assert.equal(schedule.tasks.size,1)
   const [task]=schedule.tasks.values()
   assert.equal(task.target.sessionId,'sess-1')
   assert.equal(task.kind,'at')
   assert.equal(task.scheduledAt,'2099-01-01T00:00:00.000Z')
-  await post('@mac before grant')
-  room.allow(true)
   for(const text of ['普通闲聊','machine learning','Mac 在忙','@machine','@macOS','someone@mac','提到 @mac','请 @mac 看看'])
     await post(text)
   await post('@mac 自己说话','mac')
@@ -62,7 +60,7 @@ test('wake requires a manual meeting and direct address, with a 60-second cooldo
   assert.equal(schedule.submits[0].id,task.id)
   assert.match(schedule.submits[0].text,/#\d+ server-lead 指名找你/)
   assert.doesNotMatch(schedule.submits[0].text,/看到回一句/)
-  advance(59999)
+  advance(4999)
   await post('@mac 还在同一窗口')
   assert.equal(schedule.submits.length,1)
   advance(1)
@@ -73,13 +71,13 @@ test('wake requires a manual meeting and direct address, with a 60-second cooldo
   await post('@mac after revoke')
   room.allow(true)
   advance(600000)
-  await post('@mac after expiry')
-  assert.equal(schedule.submits.length,2)
+  await post('mac：继续')
+  assert.equal(schedule.submits.length,3)
   await dispose()
   assert.equal(schedule.tasks.size,0,'only a new, unchanged plugin reminder is removed')
   room.allow(true)
   await post('@mac after dispose')
-  assert.equal(schedule.submits.length,2)
+  assert.equal(schedule.submits.length,3)
 })
 
 test('wake is opt-in and missing schedule does not break the room',async t=>{
@@ -94,7 +92,7 @@ test('wake is opt-in and missing schedule does not break the room',async t=>{
   }
 })
 
-test('custom aliases are literal, anchored and capped even if the assistant never replies',async t=>{
+test('custom aliases are literal, anchored and remain enabled even if the assistant never replies',async t=>{
   const {room,schedule,post,advance}=await setup(t,{config:{role:'server-lead',wakeNames:'小云, srv.1'}})
   room.allow(true)
   await post('@srvX1 hello','mac')
@@ -105,9 +103,8 @@ test('custom aliases are literal, anchored and capped even if the assistant neve
     await post(text,'mac')
     advance(60000)
   }
-  assert.equal(schedule.submits.length,4)
-  assert.equal(room.status().wakes,0)
-  assert.equal(room.status().turns,4)
+  assert.equal(schedule.submits.length,5)
+  assert.equal(room.status().turns,60)
 })
 
 test('a revoked grant cannot submit after an asynchronous lookup, even if renewed',async t=>{

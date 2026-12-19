@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoluo-room",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "license": "MIT",
   "description": "Two-device live room with authenticated WebSocket relay for DeepSeek Harness",
@@ -21,6 +21,7 @@
   },
   "files": [
     "index.js",
+    "rate.js",
     "link.js",
     "client.js",
     "locale/*.json",
