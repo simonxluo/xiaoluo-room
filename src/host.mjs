@@ -2,7 +2,8 @@ import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
-import { protocol, capabilities, runUntil } from './protocol.mjs';
+import { protocol, capabilities, runUntil, settingsCapable, settingsVersion } from './protocol.mjs';
+import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
 
 const idle = '请先在控制台配对 Mac。';
@@ -26,6 +27,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     });
     q.recover();
   } catch (err) { q.close(); throw err; }
+  const settings = deviceSettings(q);
   let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < 75000;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
@@ -70,30 +72,10 @@ export function host({ db, root, link, server, send, principal, ready: connected
       }
     } catch { console.warn('[room] queue unavailable'); }
   }
-  // Report only live owner requests, never historical messages or probes.
-  const started = Date.now();
-  function notify() {
-    if (!ready() || closed || !send) return;
-    const now = Date.now();
-    const j = q.one(`SELECT id,step,state,target,progress,result IS NOT NULL AS deliveredWork FROM jobs WHERE diagnostic=0
-      AND ((state='queued' AND updated<=? AND expires>?) OR
-        (state='running' AND updated<=? AND expires>?) OR
-        (state IN ('expired','unknown','paused') AND updated>=?))
-      AND NOT EXISTS (SELECT 1 FROM seen WHERE seen.id=jobs.id AND mark='notice:'||jobs.step||':'||jobs.state)
-      ORDER BY updated LIMIT 1`,now-30000,now,now-120000,now,started);
-    if (!j) return;
-    const mark = `notice:${j.step}:${j.state}`;
-    const device = j.target==='mac'?'Mac':'服务器';
-    const reason = {queued:j.target==='server'||online()?`${device} 尚未领取，任务仍在排队。`:'Mac 暂时离线，已排队，过期前恢复可继续。',
-      running:`${device} 已领取，超过两分钟未更新进度，尚未收到结果。`,
-      expired:'任务已过期，不会自动重跑，请在控制台核对后续期。',
-      unknown:j.deliveredWork?'执行已结束，飞书回执待核对。':'执行结果待核对，不会自动重试。',paused:(j.progress||'操作已暂停')+'，请在控制台查看。'}[j.state];
-    if (!q.run('INSERT OR IGNORE INTO seen VALUES (?,?)',j.id,mark)) return;
-    void Promise.resolve().then(()=>send({id:hash(j.id+mark).slice(0,32),msg_type:'text',
-      content:{text:`双机协作 ${j.id.slice(0,8)}：${reason}`}})).catch(()=>console.warn('[room] status delivery uncertain'));
-  }
+  // Progress and intervention states are pulled by the panel and status commands.
+  // Only a completed payload may trigger unsolicited Feishu delivery.
   const timer = setInterval(()=>{
-    try { q.sweep(); void pump(); notify(); } catch { console.warn('[room] maintenance unavailable'); }
+    try { q.sweep(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
   },30000);
   timer.unref();
   signal();
@@ -105,12 +87,21 @@ export function host({ db, root, link, server, send, principal, ready: connected
     signal();
     return job;
   }
+  // A v2 receiver does not poll during an approval. After it reconnects
+  // allow an explicit diagnostic past an unresolved job, never another job.
+  const legacyProbe = () => !q.one("SELECT 1 FROM jobs WHERE target='mac' AND state='running'") &&
+    q.offer('mac','diagnostic') || null;
   async function device(raw) {
     requireThat(Buffer.byteLength(raw) <= 24000);
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
     const v3 = data?.protocol === protocol;
+    if (v3 && data.op === 'settings') {
+      const response = settings.report(data,worker);
+      lastPoll = Date.now();
+      return response;
+    }
     const terminal = ['finish','handoff','uncertain','needs_input','needs_approval','failed'];
     requireThat(data && (['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op)
       || (v3 && terminal.includes(data.op))));
@@ -123,6 +114,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
       }
       const caps = capabilities(data.text);
       requireThat(!data.artifact && (data.text===undefined || caps));
+      const extension = settingsCapable(caps) ? {settingsVersion} : {};
+      const negotiate = extension.settingsVersion && (!online() || !settingsCapable(worker) || worker.mode!==caps.mode);
       if (data.op==='poll') requireThat(!wake,'only one listener');
       else requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
       lastPoll = Date.now();
@@ -132,19 +125,21 @@ export function host({ db, root, link, server, send, principal, ready: connected
         const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>Date.now();
         if (!caps) return {active};
         if (active) q.heartbeat(data.id,data.step);
-        return {active,protocol,closed:j?.target==='mac' && j.step===data.step &&
+        return {active,protocol,...extension,closed:j?.target==='mac' && j.step===data.step &&
           ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
       }
       const next = () => caps ? q.offer('mac','diagnostic') ||
-        (caps.executorReady ? q.offer('mac','work') : null) : q.offer('mac');
+        (caps.executorReady ? q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
       if (!next() && waitMs > 0) {
         await new Promise(resolve => {
-          const t = setTimeout(()=>wake?.(),waitMs);
+          // Register the first poll like any other, but advertise the new
+          // capability promptly even when there is no work to dispatch.
+          const t = setTimeout(()=>wake?.(),negotiate ? Math.min(waitMs,250) : waitMs);
           wake = () => { clearTimeout(t); wake = null; resolve(); };
         });
       }
       requireThat(!closed && paired === q.setting('mac') && ready());
-      return caps ? {job:next(),protocol} : {job:next()};
+      return caps ? {job:next(),protocol,...extension} : {job:next()};
     }
     requireThat(typeof data.id === 'string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
     if (data.artifact !== undefined) { requireThat(data.op === 'finish'); validate(data.artifact); }
@@ -152,7 +147,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
     // A cancelled step acknowledges disposal, never success. No state transition or delivery.
     if (v3 && terminal.includes(data.op) && q.one("SELECT 1 FROM jobs WHERE id=? AND step=? AND target='mac' AND state='cancelled'",data.id,data.step))
       return {protocol,state:'cancelled'};
-    const lane = v3 && data.op==='claim' ? (q.get(data.id)?.diagnostic ? 'diagnostic':'work') : 'any';
+    const lane = data.op!=='claim' ? 'any' : v3 ?
+      (q.get(data.id)?.diagnostic ? 'diagnostic':'work') :
+      (legacyProbe()?.id===data.id ? 'diagnostic':'any');
     const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
@@ -161,9 +158,17 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function owner(data) {
     const {op,id,value,step} = data;
     requireThat(ready());
+    if (op==='configureMac') {
+      const message = settings.configure(data,worker);
+      wake?.();
+      return message;
+    }
     if (op === 'pair' || op === 'unpair') {
-      requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
-      q.set('mac',op==='pair' ? (publicKey(value),value) : '');
+      q.tx(()=>{
+        requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
+        q.set('mac',op==='pair' ? (publicKey(value),value) : '');
+        settings.clear();
+      });
       lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
     }
@@ -185,7 +190,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     state() {
       requireThat(ready());
       const key = q.setting('mac');
-      return {paired:key ? hash(key).slice(0,12) : '',online:online(),lastContact:lastPoll,
+      return {paired:key ? hash(key).slice(0,12) : '',online:online(),lastContact:lastPoll,macSettings:settings.state(worker),
         worker:online() ? worker || {protocol:2} : null,capacity:capacity(),jobs:q.recent().map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),

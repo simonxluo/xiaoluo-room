@@ -9,6 +9,7 @@ import {once,init} from '../src/mac.mjs';
 import {envelope} from '../src/auth.mjs';
 import {flushReports} from '../src/reports.mjs';
 import {command,placement} from '../src/control.mjs';
+import {workerVersion} from '../src/protocol.mjs';
 import {answer} from '../src/agent.mjs';
 
 async function until(fn) {
@@ -41,7 +42,7 @@ test('Mac first: a v3 receiver speaks only v2 fields until the host acknowledges
   };
   probe('before');
   await once({...mac,call:legacy});
-  assert.match(jobs()[0].text,/2\.1\.0/);
+  assert.ok(jobs()[0].text.includes(workerVersion));
   create('legacy');
   await once({...mac,call:legacy,ask:async()=>({op:'finish',text:'ok'})});
   await until(()=>sent.length===1);
@@ -146,4 +147,39 @@ test('a slow diagnostic exchange does not interrupt contact with the running tas
   try { await until(()=>beats>=3); } finally { release.resolve(); }
   await run;
   await until(()=>jobs().every(j=>j.state==='done'));
+});
+
+test('maintenance stays silent during long work, queueing, approval, and expiry',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()});
+  const {create,call,sent,jobs}=await setup(t);
+  const {id}=create('approval-silent');
+  await call({op:'poll'});
+  await call({op:'claim',id,step:0});
+  create('queue-silent');
+  t.mock.timers.tick(151000);
+  await delay(5);
+  assert.equal(sent.length,0);
+  await call({op:'needs_approval',protocol:3,id,step:0,text:'等待设备授权'});
+  t.mock.timers.tick(31000);
+  assert.equal(jobs().find(j=>j.id===id).state,'paused');
+  t.mock.timers.tick(610000);
+  await delay(5);
+  assert.equal(jobs().find(j=>j.id!==id).state,'expired');
+  assert.equal(sent.length,0);
+});
+test('a returning legacy poll can diagnose an unresolved job without taking more work',async t=>{
+  const {create,call,probe,jobs,sent}=await setup(t);
+  const {id}=create('old-work');
+  await call({op:'poll'});await call({op:'claim',id,step:0});
+  probe('probe-after-return');
+  create('more');
+  assert.equal((await call({op:'poll'})).job,null);
+  await call({op:'uncertain',id,step:0});
+  const {job}=await call({op:'poll'});
+  assert.equal(job.diagnostic,1);
+  await call({op:'claim',id:job.id,step:0});
+  await call({op:'finish',id:job.id,step:0,text:'OK'});
+  assert.equal((await call({op:'poll'})).job,null);
+  assert.equal(jobs().find(j=>j.id===id).state,'unknown');
+  assert.equal(sent.length,0);
 });

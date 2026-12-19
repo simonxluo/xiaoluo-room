@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './queue.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
+import { macSettings } from './mac-settings.mjs';
 import { hello, runUntil, workerVersion } from './protocol.mjs';
 import { checked, report, flushReports, reconcile, save } from './reports.mjs';
 import { prepare } from './media.mjs';
@@ -39,10 +40,10 @@ export function transport(url,key,signal) {
   requireThat(!origin.search && !origin.hash && origin.pathname.endsWith('/'));
   const endpoint = new URL('device',origin);
   requireThat(endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password);
-  const send = async data => {
+  const send = async (data,requestSignal) => {
     const r = await fetch(endpoint,{
       method:'POST',headers:{'Content-Type':'application/json'},body:envelope(key,data),
-      redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(40000),...(signal ? [signal] : [])])
+      redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(40000),signal,requestSignal].filter(Boolean))
     });
     if (!r.ok) throw Object.assign(Error('device unavailable'),{status:r.status});
     return r.json();
@@ -55,9 +56,12 @@ export function transport(url,key,signal) {
 // signed contact can carry a probe even when the model has no output.
 export async function once(opts) {
   const {call,mode='host',available=true}=opts;
-  const {job,protocol}=await call({op:'poll',text:hello(mode,available)});
+  const reply=await call({op:'poll',text:hello(mode,available)});
+  const {job,protocol}=reply;
+  const sync=opts.settings?.sync(reply);
+  if (!job?.diagnostic) await sync;
   if (!job) return false;
-  if (!available && !job.diagnostic) {
+  if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
     // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
     await delay(5000,undefined,{signal:opts.signal});
     return false;
@@ -82,10 +86,26 @@ async function execute(opts,job,modern) {
   const timeout=AbortSignal.timeout(Math.max(1,until-Date.now()));
   const active=AbortSignal.any([cancel.signal,timeout,...(signal?[signal]:[])]);
   let stopped=false, polling=false, checking=false, timer, lastProgress=0;
+  // A slow "started" request must not overwrite an approval notice. Coalesce
+  // newer progress while one is in flight and retry a lost notice on contact.
+  let sending=false, latest;
+  async function flushProgress() {
+    if (sending || stopped || active.aborted || !latest) return;
+    sending=true;
+    try {
+      while (latest && !stopped && !active.aborted) {
+        const text=latest;
+        latest=undefined;
+        try { await event({op:'progress',text}); }
+        catch { if (!latest) { latest=text; break; } }
+      }
+    } finally { sending=false; }
+  }
   const progress=text=>{
     if (stopped || active.aborted) return;
     lastProgress=Date.now();
-    void event({op:'progress',text}).catch(()=>{});
+    latest=text;
+    void flushProgress();
   };
   async function contact() {
     if (polling || stopped || active.aborted) return;
@@ -93,7 +113,9 @@ async function execute(opts,job,modern) {
     try {
       const r=await call({op:'status',id,step,text:hello(mode,available)});
       if (stopped || active.aborted) return;
+      void opts.settings?.sync(r);
       if (r.active===false) cancel.abort();
+      else void flushProgress();
       if (!checking && r.protocol===3 && r.probe?.diagnostic && r.probe.id!==id) {
         checking=true;
         void execute(opts,r.probe,true).catch(()=>{}).finally(()=>{checking=false});
@@ -127,12 +149,17 @@ async function execute(opts,job,modern) {
       active.throwIfAborted();
       await journal('started');
       progress('已启动本机任务');
-      result=await ask({...job,expires:until},out,active,()=>{
-        if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
-      });
+      result=await ask({...job,expires:until},out,active,kind=>{
+        if (kind==='approval') progress('等待 Mac 本机审批');
+        else if (kind==='resumed') progress('本机审批已结束，等待 DSH');
+        else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
+      },opts.settings?.prepare());
       active.throwIfAborted();
       if (result.filename) {
-        requireThat(result.op==='finish' && (await event({op:'status',text:hello(mode,available)})).active);
+        requireThat(result.op==='finish');
+        const r=await event({op:'status',text:hello(mode,available)});
+        requireThat(r.active);
+        void opts.settings?.sync(r);
         progress('正在校验媒体');
         result.artifact=await prepare({root,out,filename:result.filename,id,signal:active});
       }
@@ -160,6 +187,7 @@ async function execute(opts,job,modern) {
 function localHarness(config,connection) {
   let harness;
   return {
+    get harness() { return harness; },
     async check(signal) {
       if (!harness) {
         const {HarnessClient}=await import(pathToFileURL(config.client));
@@ -169,8 +197,8 @@ function localHarness(config,connection) {
       await harness.ensureRunning({signal});
       return true;
     },
-    ask(job,out,signal,update) {
-      return dsh(harness,config.workspace,signal,update)(job,out);
+    ask(job,out,signal,update,prepare) {
+      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope})(job,out);
     }
   };
 }
@@ -190,6 +218,7 @@ async function receive(config,signal,connection,key) {
   if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
   const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
+  const settings=await macSettings({state,call,client:()=>runner.harness,signal});
   let backoff=1000,flushAt=0,recovering=false,reviewAt=0;
   while (!signal?.aborted) {
     try {
@@ -204,17 +233,18 @@ async function receive(config,signal,connection,key) {
         }).catch(()=>{}).finally(()=>{recovering=false});
       }
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
-      const available=await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
-      if (signal?.aborted) return;
-      await once({call,state,ask:runner.ask,output,root,available,mode,signal});
+      const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
+      if (signal?.aborted) break;
+      await once({call,state,ask:runner.ask,output,root,available,mode,signal,settings});
       backoff=1000;
     } catch {
-      if (signal?.aborted) return;
+      if (signal?.aborted) break;
       if (backoff===1000) console.warn('[room] contact interrupted, retrying');
       await delay(backoff+Math.floor(Math.random()*500),undefined,{signal}).catch(()=>{});
       backoff=Math.min(60000,backoff*2);
     }
   }
+  await settings.drain();
 }
 
 if (import.meta.main) {

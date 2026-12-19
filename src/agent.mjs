@@ -28,7 +28,35 @@ export function answer(raw) {
     return {op:'needs_input',text:obj.text};
   return {op:obj.op, text:obj.text, ...(obj.filename ? {filename:obj.filename} : {})};
 }
-export function dsh(harness, workspace, parent, onUpdate) {
+// Passive observation only. Do not register an approval/request handler, capture
+// the tool arguments, claim interaction ownership, or submit an approval.
+function observeApprovals(scope,sessionId,signal,update) {
+  const pending=new Set();
+  let dispose,closed=false;
+  function close() {
+    if (closed) return;
+    closed=true;
+    signal.removeEventListener('abort',close);
+    try { dispose?.(); } catch { /* host already disposed */ }
+  }
+  if (update && scope) {
+    try {
+      dispose=scope.on('session/event',(session,event)=>{
+        if (closed || session?.id!==sessionId ||
+            !['approval/asked','approval/decided'].includes(event?.type)) return;
+        const id=event.data?.id;
+        if (typeof id!=='string' || !id) return;
+        const waiting=pending.size>0;
+        if (event.type==='approval/asked') pending.add(id);
+        else pending.delete(id);
+        if (waiting!==(pending.size>0)) update(pending.size ? 'approval' : 'resumed');
+      },{global:true});
+      signal.addEventListener('abort',close,{once:true});
+    } catch { /* older hosts do not expose events */ }
+  }
+  return {close,notify:()=>{ if (!closed && !pending.size) update?.(); }};
+}
+export function dsh(harness, workspace, parent, onUpdate, {prepare,scope}={}) {
   return async (job, out) => {
     const ms = job.expires-Date.now();
     requireThat(ms > 0);
@@ -36,11 +64,19 @@ export function dsh(harness, workspace, parent, onUpdate) {
     const key = 'xiaoluo-room:'+job.id;
     const session = await harness.createSession({workspace,conversationKey:key,signal});
     requireThat(typeof session === 'string' && session.length > 0);
-    const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:()=>onUpdate()} : {})};
+    if (prepare && !await prepare(session,signal)) {
+      signal.throwIfAborted();
+      return {op:'failed',text:'Mac 无法确认所选模型或推理强度，未向模型发送任务。请检查本机设置。'};
+    }
+    signal.throwIfAborted();
     const prompt = instruction(job,out);
-    const result = harness.workspaceSession
-      ? await harness.workspaceSession(session,key).ask(prompt,opts)
-      : await harness.ask(session,prompt,opts);
-    return answer(result);
+    const observer=observeApprovals(scope,session,signal,onUpdate);
+    try {
+      const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};
+      const result = harness.workspaceSession
+        ? await harness.workspaceSession(session,key).ask(prompt,opts)
+        : await harness.ask(session,prompt,opts);
+      return answer(result);
+    } finally { observer.close(); }
   };
 }
