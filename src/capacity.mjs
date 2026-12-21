@@ -32,7 +32,7 @@ export function sampleLinux({
 // One instance per host. Only gate the start of new server background work.
 // No timer, external command, network access or process inventory.
 export function createCapacity({
-  sample = sampleLinux, now = () => performance.now(), cacheMs = 5000
+  sample = sampleLinux, now = () => performance.now(), cacheMs = 5000, policy=()=>({})
 } = {}) {
   let cached, sampledAt, healthySince;
   let pauseBackground = false;
@@ -52,13 +52,14 @@ export function createCapacity({
     const pressure = memoryPressurePct ?? 0;
     const load = loadPerCpu ?? 0;
     const critical = mem <= 256 || pressure >= 5 || cpu >= 50 || load >= 1.5;
-    const limited = mem <= 384 || pressure >= 1 || cpu >= 20 || load >= 1;
-    const healthy = availableMiB !== null && mem >= 448 && pressure < 0.5 && cpu < 10 && load < 0.75;
+    const {reserveMiB=384,memoryPressure=1,cpuPressure=20,recoverySeconds=30}=policy();
+    const limited = mem <= reserveMiB || pressure >= memoryPressure || cpu >= cpuPressure || load >= 1;
+    const healthy = availableMiB !== null && mem >= reserveMiB+64 && pressure < 0.5 && cpu < 10 && load < 0.75;
     if (limited) pauseBackground = true;
     // One good reading or a failed read must not reopen a paused slot.
     if (pauseBackground && healthy) {
       healthySince ??= time;
-      if (time - healthySince >= 30000) pauseBackground = false;
+      if (time - healthySince >= recoverySeconds*1000) pauseBackground = false;
     } else healthySince = undefined;
     const level = critical ? 'critical' : limited ? 'limited' :
       availableMiB === null ? 'unknown' : pauseBackground ? 'limited' : 'normal';

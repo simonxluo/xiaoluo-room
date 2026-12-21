@@ -54,14 +54,14 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   const explicit=/^\/协作(?:\s|$)/.test(text);
   const info=/^\/协作\s+(状态|资源)\s*$/.exec(text);
   const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:在吗|在线吗|是否在线|状态|任务进度|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
-  const route=!explicit && natural===true && !m.parent_id && !m.root_id && (status || macIntent(text));
+  const route=!explicit && natural===true && room?.options?.().naturalMac!==false && !m.parent_id && !m.root_id && (status || macIntent(text));
   if (!explicit && !route) return false;
   if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)
     || !m.create_time || !(Math.abs(Date.now()-Number(m.create_time))<300000)) return true;
   const id='feishu-'+m.message_id;
   const tell=(kind,text)=>void Promise.resolve().then(()=>report({id:hash(kind+id).slice(0,32),
     msg_type:'text',content:{text}})).catch(()=>console.warn('[room] status receipt uncertain'));
-  const match=route ? [text,'mac','180',text] : /^\/协作\s+(mac|server|服务器|自动)(?:\s+(10|60|180)m)?\s+([\s\S]+)$/i.exec(text);
+  const match=route ? [text,'mac',null,text] : /^\/协作\s+(mac|server|服务器|自动)(?:\s+([0-9]{1,3})m)?\s+([\s\S]+)$/i.exec(text);
   try {
     if (!m.chat_id || chat()!==m.chat_id) return true;
     if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
@@ -71,7 +71,7 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       const goal=match[3].trim();
       const target=match[1]==='自动'?placement(goal):match[1].toLowerCase()==='mac'?'mac':'server';
       if (target==='mac' && !room.state().paired) tell('error','请先在控制台的双机协作中配对 Mac。');
-      else room.create({id,target,minutes:Number(match[2]||(target==='mac'?180:10)),goal});
+      else room.create({id,target,minutes:Number(match[2]||room.options?.()[target+'Minutes']||(target==='mac'?180:10)),goal});
     }
   } catch (e) { tell('error',e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。'); }
   return true;

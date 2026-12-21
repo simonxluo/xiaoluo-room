@@ -7,6 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './queue.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
+import {channel} from 'node:diagnostics_channel';
+import {valid,mediaKeys} from './preferences.mjs';
+import {approvalClock} from './approval-clock.mjs';
 import { extendedApprovalWindow } from './approval-hub.mjs';
 import { macSettings } from './mac-settings.mjs';
 import { hello, runUntil, workerVersion } from './protocol.mjs';
@@ -53,12 +56,27 @@ export function transport(url,key,signal) {
   send.binding=hash(JSON.stringify([endpoint.href,device]));
   return send;
 }
+// The meeting plugin may share this Host. Only confirm a policy after the
+// plugin accepts it. Polling remains independent if it is absent or outdated.
+const applied=new WeakMap();
+function syncMeeting(call,packet) {
+  if (!packet || !/^[a-f0-9]{24}$/.test(packet.tag)) return;
+  const payload={policy:packet.policy,tag:packet.tag,role:'mac',applied:false};
+  channel('xiaoluo-room.meeting.v1').publish(payload);
+  const prev=applied.get(call);
+  if (!payload.applied || (prev?.tag===packet.tag && Date.now()-prev.at<60000)) return;
+  applied.set(call,{tag:packet.tag,at:Date.now()});
+  void Promise.resolve().then(()=>call({op:'meeting_ack',tag:packet.tag})).then(r=>{
+    if(!r?.ok)applied.delete(call);
+  }).catch(()=>applied.delete(call));
+}
 // A free receiver has exactly one long poll. During work a separate, short
 // signed contact can carry a probe even when the model has no output.
 export async function once(opts) {
   const {call,mode='host',available=true}=opts;
   const reply=await call({op:'poll',text:hello(mode,available)});
   const {job,protocol}=reply;
+  syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
   if (!job?.diagnostic) await sync;
   if (!job) return false;
@@ -87,11 +105,16 @@ async function execute(opts,job,modern) {
     (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
   // Only an explicit offer on this claim can extend the local timer. A 2.3.0
   // host rejects approval/open requests with deadlines beyond its 5 min window.
-  const approvalWindowMs=approval && claimed.approvalWindowMs===extendedApprovalWindow
+  const negotiated=approval && valid('approvalMinutes',claimed.approvalWindowMs/60000) &&
+    Number.isSafeInteger(claimed.approvalWindowMs) && Number.isSafeInteger(claimed.approvalBudgetMs) &&
+    valid('waitWindows',claimed.approvalBudgetMs/claimed.approvalWindowMs);
+  const media=negotiated && mediaKeys.every(k=>valid(k,claimed.media?.[k])) ? claimed.media : undefined;
+  const approvalWindowMs=negotiated?claimed.approvalWindowMs:approval && claimed.approvalWindowMs===extendedApprovalWindow
     ? extendedApprovalWindow : undefined;
   const cancel=new AbortController();
   const until=runUntil(job.expires);
-  const timeout=AbortSignal.timeout(Math.max(1,until-Date.now()));
+  const clock=negotiated?approvalClock(until,claimed.approvalBudgetMs):undefined;
+  const timeout=clock?.signal??AbortSignal.timeout(Math.max(1,until-Date.now()));
   const active=AbortSignal.any([cancel.signal,timeout,...(signal?[signal]:[])]);
   let stopped=false, polling=false, checking=false, timer, lastProgress=0;
   // A slow "started" request must not overwrite an approval notice. Coalesce
@@ -121,6 +144,7 @@ async function execute(opts,job,modern) {
     try {
       const r=await call({op:'status',id,step,text:hello(mode,available)});
       if (stopped || active.aborted) return;
+      syncMeeting(call,r.meeting);
       void opts.settings?.sync(r);
       if (r.active===false) cancel.abort();
       else void flushProgress();
@@ -157,7 +181,7 @@ async function execute(opts,job,modern) {
       active.throwIfAborted();
       await journal('started');
       progress('已启动本机任务');
-      result=await ask({...job,expires:until},out,active,kind=>{
+      result=await ask({...job,expires:until,clock,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') progress('等待 Mac 本机审批');
         else if (kind==='resumed') progress('本机审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
@@ -169,7 +193,7 @@ async function execute(opts,job,modern) {
         requireThat(r.active);
         void opts.settings?.sync(r);
         progress('正在校验媒体');
-        result.artifact=await prepare({root,out,filename:result.filename,id,signal:active});
+        result.artifact=await prepare({root,out,filename:result.filename,id,signal:active,media});
       }
     }
     if (!modern && ['failed','needs_input','needs_approval'].includes(result.op)) {
@@ -181,7 +205,7 @@ async function execute(opts,job,modern) {
     if (modern) await report(state,call,wrap({op:'uncertain'})).catch(()=>{});
     else await event({op:'uncertain'}).catch(()=>{});
     throw err;
-  } finally { stopped=true; clearInterval(timer); }
+  } finally { clock?.close(); stopped=true; clearInterval(timer); }
   // A lost response must never cause the model or an external action to run again.
   const terminal=wrap({op:result.op,text:result.text,artifact:result.artifact});
   if (modern) await report(state,call,terminal);

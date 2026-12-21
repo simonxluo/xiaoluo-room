@@ -3,9 +3,11 @@ import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
 import { protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
+import { preferences, effectiveMinutes, mediaKeys, pick } from './preferences.mjs';
+import { approvalClock } from './approval-clock.mjs';
 import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
-import { approvalHub, approvalVersion, approvalWindow, extendedApprovalWindow } from './approval-hub.mjs';
+import { approvalHub, approvalVersion } from './approval-hub.mjs';
 
 function approvalPage(link) {
   if (!link) return '';
@@ -15,7 +17,7 @@ function approvalPage(link) {
 }
 
 const idle = '请先在控制台配对 Mac。';
-export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs = 25000, capacity = createCapacity(), handoffs = 1 }) {
+export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -35,6 +37,10 @@ export function host({ db, root, link, server, send, principal, ready: connected
     });
     q.recover();
   } catch (err) { q.close(); throw err; }
+  const prefs=preferences(q,handoffs);
+  const options=q.options=prefs.values;
+  capacity??=createCapacity({policy:options});
+  prefs.syncLocal();
   const settings = deviceSettings(q);
   const approvals = approvalHub(q,{ready,notify:({id,target,job,deadline,needed,signal})=>{
     const time=new Date(deadline).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
@@ -44,20 +50,23 @@ export function host({ db, root, link, server, send, principal, ready: connected
     }});
   }});
   let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
-  const online = () => !!lastPoll && Date.now()-lastPoll < 75000;
+  const online = () => !!lastPoll && Date.now()-lastPoll < options().offlineSeconds*1000;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
     const identity = { id:job.id, step:job.step };
     q.transition('server',{...identity,op:'claim',lane:job.diagnostic?'diagnostic':'work'});
-    const channel=job.diagnostic?null:approvals.start(job);
+    const windowMs=options().approvalMinutes*60000,reserve=options().waitWindows*windowMs;
+    const channel=job.diagnostic?null:approvals.start(job,windowMs,reserve);
+    const expires=runUntil(job.expires);
+    const clock=channel?approvalClock(expires,reserve):null;
     try {
       const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} :
-        await server({...job,expires:runUntil(job.expires)},channel.exchange);
+        await server({...job,expires,clock,approvalWindowMs:windowMs},channel.exchange);
       requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
       q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
       try { q.submit('server',{...identity,op:'uncertain'}); } catch {}
-    } finally { channel?.close(); }
+    } finally { clock?.close(); channel?.close(); }
   };
   async function pump() {
     if (closed) return;
@@ -81,7 +90,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
         if (job) {
           delivery = true;
           try {
-            const receipt = await deliver(job,{root,link,send});
+            if (JSON.parse(job.result).artifact) q.run('INSERT OR IGNORE INTO file_windows VALUES (?,?)',job.id,options().downloadDays);
+            const receipt = await deliver(job,{root,link,send,days:q.fileDays(job.id)});
             q.settle(job.id,receipt);
           } catch { q.settle(job.id,null); }
           finally { delivery = false; signal(); }
@@ -92,7 +102,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   // Progress and intervention states are pulled by the panel and status commands.
   // Only a completed payload or a new live approval triggers a notification.
   const timer = setInterval(()=>{
-    try { q.sweep(); approvals.sweep(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
+    try { q.sweep(); approvals.sweep(); prefs.syncLocal(); void pump(); } catch { console.warn('[room] maintenance unavailable'); }
   },30000);
   timer.unref();
   signal();
@@ -100,7 +110,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function create({id, target, goal, minutes, diagnostic}) {
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
-    const job = q.create({id:hash(id).slice(0,32), target, goal, minutes, diagnostic, handoffs},
+    const job = q.create({id:hash(id).slice(0,32), target, goal,
+      minutes:diagnostic?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:options().handoffs},
       {rejectUnresolved:true});
     if (job.state==='archived') return job;
     signal();
@@ -115,14 +126,21 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
+    if (data?.op==='meeting_ack') {
+      requireThat(Object.keys(data).length===2);
+      return prefs.acknowledge(data.tag);
+    }
     if (data?.op==='room_limit') {
       const now=Date.now(),at=data.at;
       requireThat(Object.keys(data).length===2 && Number.isSafeInteger(at) && Math.abs(now-at)<60000);
       const key='mac-room-limit-v1';
       const last=Number(q.setting(key)||0);
-      if (last&&at-last<300000) return {notified:false};
+      const policy=prefs.state(worker);
+      const limit=policy.meetingMac?options().hourlyLimit:60;
+      const pause=policy.meetingMac?options().pauseMinutes:5;
+      if (last&&at-last<pause*60000) return {notified:false};
       q.set(key,String(at));
-      const receipt=await send({id:hash('mac-room-limit:'+at).slice(0,32),msg_type:'text',content:{text:'⚠️ Mac 房间助手：过去一小时已尝试发言 60 次，第 61 次被拦截。已暂停自动发言和点名唤醒 5 分钟。手动聊天和签名任务不受影响。'}});
+      const receipt=await send({id:hash('mac-room-limit:'+at).slice(0,32),msg_type:'text',content:{text:'⚠️ Mac 房间助手：过去一小时已尝试发言 '+limit+' 次，第 '+(limit+1)+' 次被拦截。已暂停自动发言和点名唤醒 '+pause+' 分钟。手动聊天和签名任务不受影响。'}});
       return {notified:!!receipt};
     }
     const v3 = data?.protocol === protocol;
@@ -149,6 +167,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const caps = capabilities(data.text);
       requireThat(!data.artifact && (data.text===undefined || caps));
       const extension = settingsCapable(caps) ? {settingsVersion} : {};
+      if (caps && Number(caps.version.split('.')[1])>=4 && approvalCapable(caps)) extension.meeting=prefs.meeting();
       const negotiate = extension.settingsVersion && (!online() || !settingsCapable(worker) || worker.mode!==caps.mode);
       if (data.op==='poll') requireThat(!wake,'only one listener');
       else requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
@@ -164,15 +183,17 @@ export function host({ db, root, link, server, send, principal, ready: connected
       }
       const next = () => caps ? q.offer('mac','diagnostic') ||
         (caps.executorReady ? q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
-      if (!next() && waitMs > 0) {
+      const timeout=waitMs??options().longPollSeconds*1000;
+      if (!next() && timeout > 0) {
         await new Promise(resolve => {
           // Register the first poll like any other, but advertise the new
           // capability promptly even when there is no work to dispatch.
-          const t = setTimeout(()=>wake?.(),negotiate ? Math.min(waitMs,250) : waitMs);
+          const t = setTimeout(()=>wake?.(),negotiate ? Math.min(timeout,250) : timeout);
           wake = () => { clearTimeout(t); wake = null; resolve(); };
         });
       }
       requireThat(!closed && paired === q.setting('mac') && ready());
+      if (extension.meeting) extension.meeting=prefs.meeting();
       return caps ? {job:next(),protocol,...extension} : {job:next()};
     }
     requireThat(typeof data.id === 'string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
@@ -188,13 +209,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
     if (v3 && lane==='work' && approvalCapable(worker)) {
-      // 2.3.0 owns a five-minute local timer. Only a newer interactive
-      // receiver may negotiate the extended budget during the original claim.
-      const [,minor,patch]=worker.version.split('.').map(Number);
-      const longer=minor>3 || patch>=1;
-      const channel=approvals.start(q.get(data.id),longer?extendedApprovalWindow:approvalWindow);
+      // Never advertise extra execution time to a receiver with a fixed clock.
+      const minutes=effectiveMinutes(worker,options().approvalMinutes);
+      const windowMs=minutes*60000, reserve=minutes>=30?options().waitWindows*windowMs:0;
+      const channel=approvals.start(q.get(data.id),windowMs,reserve);
       return {state,protocol,approvalVersion,approvalLease:channel.lease,
-        ...(longer?{approvalWindowMs:extendedApprovalWindow}:{})};
+        ...(minutes>5?{approvalWindowMs:windowMs}:{}),
+        ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};
     }
     if (terminal.includes(data.op)) approvals.sweep();
     return v3 ? {state,protocol} : {state};
@@ -202,6 +223,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function owner(data) {
     const {op,id,value,step} = data;
     requireThat(ready());
+    if (op==='configureRoom') {
+      const message=prefs.commit(data);
+      signal();
+      return message;
+    }
     if (op==='decide') return approvals.decide(data);
     if (op==='configureMac') {
       const message = settings.configure(data,worker);
@@ -212,7 +238,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       q.tx(()=>{
         requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
         q.set('mac',op==='pair' ? (publicKey(value),value) : '');
-        settings.clear();
+        settings.clear(); prefs.clear();
       });
       lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
@@ -226,19 +252,26 @@ export function host({ db, root, link, server, send, principal, ready: connected
     q.control(value,step,op);
     approvals.sweep();
     signal();
-    return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 10 分钟。';
+    return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 '+options().extendMinutes+' 分钟。';
   }
   function approvalState(jobs) {
     requireThat(ready());
     const key=q.setting('mac'), contact=online();
     return {now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
+      approvalMinutes:{server:options().approvalMinutes,mac:contact?effectiveMinutes(worker,options().approvalMinutes):null},
       worker:contact?worker||{protocol:2}:null,approvals:approvals.state(jobs),...approvals.history()};
   }
   return {
-    owner,device,create,approvalState:()=>approvalState(),
+    owner,device,create,options,
+    preferences(){
+      requireThat(ready());
+      return {...prefs.state(online()?worker:null),online:online(),paired:!!q.setting('mac'),
+        worker:online()?worker:null};
+    },
+    approvalState:()=>approvalState(),
     download:(id,res,method)=>{
       requireThat(ready());
-      return download(root,q.get(id),res,method);
+      return download(root,q.get(id),res,method,q.fileDays(id));
     },
     state() {
       requireThat(ready());
@@ -252,9 +285,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const jobs=q.recent().map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
-          file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < 7*86400000};
+          file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};
       });
-      return {...approvalState(jobs),macSettings:settings.state(worker),capacity:resources,dispatch,jobs};
+      return {...approvalState(jobs),preferences:prefs.state(contact?worker:null),macSettings:settings.state(worker),capacity:resources,dispatch,jobs};
     },
     close() {
       closed=true; clearInterval(timer); wake?.(); approvals.close(); q.close();

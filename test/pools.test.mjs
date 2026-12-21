@@ -151,11 +151,11 @@ test('a slow diagnostic exchange does not interrupt contact with the running tas
 
 test('maintenance stays silent during long work, queueing, approval, and expiry',async t=>{
   t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()});
-  const {create,call,sent,jobs}=await setup(t);
+  const {room,create,call,sent,jobs}=await setup(t);
   const {id}=create('approval-silent');
   await call({op:'poll'});
   await call({op:'claim',id,step:0});
-  create('queue-silent');
+  room.create({id:'queue-silent',target:'mac',goal:'test',minutes:10});
   t.mock.timers.tick(151000);
   await delay(5);
   assert.equal(sent.length,0);

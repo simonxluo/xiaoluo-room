@@ -59,9 +59,9 @@ function observeApprovals(scope,sessionId,signal,update) {
 }
 export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approval,approvalWindowMs}={}) {
   return async (job, out) => {
-    const ms = job.expires-Date.now();
+    const ms = (job.clock?.ceiling??job.expires)-Date.now();
     requireThat(ms > 0);
-    const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(parent ? [parent] : [])]);
+    const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(parent ? [parent] : []),...(job.clock?[job.clock.signal]:[])]);
     const key = 'xiaoluo-room:'+job.id;
     const session = await harness.createSession({workspace,conversationKey:key,signal});
     requireThat(typeof session === 'string' && session.length > 0);
@@ -72,8 +72,8 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     signal.throwIfAborted();
     const prompt = instruction(job,out);
     const observer=observeApprovals(scope,session,signal,onUpdate);
-    const approvals=approval && approvalsFor({session,job,signal,exchange:approval,
-      windowMs:job.target==='mac'?approvalWindowMs:undefined});
+    const approvals=approval && approvalsFor({session,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+      clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};
       if (approvals) Object.assign(opts,{onInteraction:approvals.onInteraction,onInteractionResolved:approvals.onInteractionResolved});

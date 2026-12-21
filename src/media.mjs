@@ -36,7 +36,7 @@ async function publish(input, root, id, ext, signal) {
   }
 }
 // Only files produced inside this task's output directory can be published.
-export async function prepare({ out, filename, root, id, signal }) {
+export async function prepare({ out, filename, root, id, signal, media={} }) {
   requireThat(typeof filename === 'string' && /^[^/\\.\0][^/\\\0]{0,159}$/u.test(filename));
   requireThat(await realpath(out) === resolve(out));
   let ext = extname(filename).slice(1).toLowerCase();
@@ -49,9 +49,9 @@ export async function prepare({ out, filename, root, id, signal }) {
   try {
     const source = join(root,name(id,original));
     const args = movie(ext)
-      ? [...videoProtocol,'-i', source,'-t','60','-vf',"scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+      ? [...videoProtocol,'-i', source,'-t',String(media.previewSeconds??60),'-vf',"scale='min("+ (media.previewWidth??1280) +",iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
         '-map','0:v:0','-map','0:a:0?','-c:v','libx264','-pix_fmt','yuv420p','-preset','veryfast',
-        '-threads','2','-b:v','2200k','-maxrate','2700k','-bufsize','3500k','-c:a','aac','-b:a','96k','-movflags','+faststart']
+        '-threads',String(media.previewThreads??2),'-b:v','2200k','-maxrate','2700k','-bufsize','3500k','-c:a','aac','-b:a','96k','-movflags','+faststart']
       : ['-protocol_whitelist','file','-format_whitelist','png_pipe,jpeg_pipe,webp_pipe,gif','-i',source,
         '-vf',"scale='min(1920,iw)':-2",'-frames:v','1','-q:v','3'];
     await exec('ffmpeg',['-nostdin','-v','error',...args,'-map_metadata','-1',preview],{timeout:300000,signal});

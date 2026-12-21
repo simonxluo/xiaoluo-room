@@ -45,6 +45,7 @@ function onVerifiedFeishuMessage(event) {
 | 请求 | 身份校验 | 宿主处理 |
 |---|---|---|
 | POST device | Ed25519 签名由模块验证，失败返回 403 | 限制 JSON 请求体 24000 字节，将原始 UTF-8 字符串交给 `await room.device(raw)`。禁止透传到管理接口 |
+| GET preferences | 所有者登录并检查状态权限 | 返回 room.preferences() 与会话的 CSRF 令牌。该读取不调用模型或会话快照 |
 | GET state | 当前所有者登录 | 将 `room.state()` 作为 collaboration 字段供页面显示。文本按纯文本渲染 |
 | POST room | 当前所有者登录、同源、CSRF、请求编号、敏感操作二次确认 | `room.owner(data)`，仅允许下表的操作。做法参见下文 |
 | GET 或 HEAD files/{id} | 验证当前所有者身份，每次下载重新检查 | 只接收 32 位小写十六进制 ID，调用 `await room.download(id,res,req.method)`。未登录时经 OAuth 验证后只跳回原文件。严禁公开静态目录 |
@@ -52,7 +53,8 @@ function onVerifiedFeishuMessage(event) {
 | 管理动作 op | 参数 |
 |---|---|
 | pair / unpair | 绑定时 value 为 Mac 公钥的 SPKI DER base64url 字符串。清空在途任务后才能换设备 |
-| new | id 为单次操作的 UUID，重试保持不变。target 为 mac 或 server，value 为目标，minutes 为 10、60 或 180 |
+| new | id 为单次操作的 UUID，重试保持不变。target 为 mac 或 server，value 为目标，minutes 为 10 到 720 的整数 |
+| configureRoom | 一次性 id、check 为 true、step 为读取的 revision、value 为有改动的字段。冲突时需重新核对 |
 | probe | id 与 target 同上，一般选 mac |
 | extend / cancel | value 为任务编号，step 为页面最后读到的步骤编号 |
 

@@ -11,7 +11,7 @@
 沿用控制台认证和所有者绑定，在服务端调用 `room.state().macSettings`。没有快照时隐藏编辑器。只在已配对、设备近期有联系、`fresh` 为真、`supported` 包含 `selection` 且没有 `pending` 或 `deferred` 的变更时允许提交。
 
 - `models` 给出可选择的 `provider`、`model` 和 `efforts`。界面只能选择上报的值。`values.selection` 是本机当前保存的偏好，`null` 表示跟随默认。
-- 由所有者明确确认后调用 `room.owner({op:'configureMac',id:crypto.randomUUID(),check:true,step:settings.deviceRevision,value:{selection}})`。`selection` 可以是 `null`，也可以是含 `provider`、`model` 和可选 `reasoningEffort` 的对象。校验当前配置版本后提交，服务端等待设备签名确认。请求有效期为 10 分钟。
+- 由所有者明确确认后调用 `room.owner({op:'configureMac',id:crypto.randomUUID(),check:true,step:settings.deviceRevision,value:{selection}})`。`selection` 可以是 `null`，也可以是含 `provider`、`model` 和可选 `reasoningEffort` 的对象。校验当前配置版本后提交，服务端等待设备签名确认。请求有效期默认 10 分钟，可在房间设置调整。
 - `change.state` 的 `pending` 或 `deferred` 表示等待。`applied` 表示同一配对设备已确认本地保存。`expired`、`rejected`、`conflict` 需重新读取。避免自动重复提交。
 - 新建会话时先选模型并读取实际值。只有 `currentRevision===deviceRevision` 且 `current` 与所选模型及指定强度一致时，界面才可显示会话验证通过。读回失败时若有用户指定的偏好，停止本次执行，避免把请求静默送到另一个模型。
 

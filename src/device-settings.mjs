@@ -56,7 +56,7 @@ export function deviceSettings(q) {
       }
       requireThat(!active(change) && step === snapshot.deviceRevision && step < Number.MAX_SAFE_INTEGER &&
         available(snapshot,patch) && !same(snapshot.values,patch),'settings conflict');
-      record.change = {id:request,baseRevision:step,patch,state:'pending',expires:now+ttl,updated:now};
+      record.change = {id:request,baseRevision:step,patch,state:'pending',expires:now+(q.options().selectionMinutes*60000||ttl),updated:now};
       record.offered = false;
       q.set(key,JSON.stringify(record));
       return '已提交，等待 Mac 回读确认。';

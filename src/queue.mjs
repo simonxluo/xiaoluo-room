@@ -29,6 +29,7 @@ const outcomes = {
 export class Queue {
   constructor(path, clock = Date.now) {
     this.now = clock;
+    this.options=()=>({maxJobs:12,jobsPerMinute:6,extendMinutes:10,taskHistory:16});
     if (path !== ':memory:') {
       const dir = statSync(dirname(path));
       requireThat(dir.isDirectory() && !(dir.mode & 0o077) && dir.uid === process.getuid(), 'private database directory required');
@@ -53,6 +54,7 @@ export class Queue {
   }
   #migrate() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS file_windows (id TEXT PRIMARY KEY, days INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, goal TEXT NOT NULL,
         target TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +124,7 @@ export class Queue {
     this.run('DELETE FROM seen WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM worker_contact WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM step_reports WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM file_windows WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM job_limits WHERE id NOT IN (SELECT id FROM jobs)');
   }
   // Only the single server host calls this at startup. A submitted action may have succeeded.
@@ -134,7 +137,7 @@ export class Queue {
       requireThat(!this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state IN ${active}`, target),
         'diagnostic pending');
     } else {
-      requireThat(this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n < 12, 'queue full');
+      requireThat(this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n < this.options().maxJobs, 'queue full');
     }
   }
   // The owner view and claims use the same fence, independently of the history window.
@@ -155,7 +158,7 @@ export class Queue {
   }
   create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4 }, {rejectUnresolved=false}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
-    requireThat([10, 60, 180].includes(minutes) && typeof diagnostic === 'boolean');
+    requireThat(Number.isSafeInteger(minutes) && minutes>=10 && minutes<=720 && typeof diagnostic === 'boolean');
     requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
     // The host sets the budget. A replay across upgrades retains the original grant.
     const origin = hash(JSON.stringify([target, goal, minutes, diagnostic]));
@@ -177,7 +180,7 @@ export class Queue {
         }
       }
       this.#capacity(target, diagnostic);
-      requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < 6, 'rate limited');
+      requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < this.options().jobsPerMinute, 'rate limited');
       this.run('INSERT INTO roots VALUES (?,?)', id, origin);
       if (handoffs < 4) this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
       this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
@@ -301,7 +304,7 @@ export class Queue {
         const remaining = limit ? Math.min(limit.handoffs,j.left_count) - Number(j.state === 'paused') : 4;
         requireThat(remaining >= 0,'handoff limit reached');
         this.run(`UPDATE jobs SET state=?,target=?,step=step+1,left_count=?,progress='',
-          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, remaining, this.now()+600000, this.now(), id);
+          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, remaining, this.now()+this.options().extendMinutes*60000, this.now(), id);
       }
     });
   }
@@ -317,13 +320,14 @@ export class Queue {
     requireThat(this.run("UPDATE jobs SET state=?,receipt=?,updated=? WHERE id=? AND state='sending'",
       receipt ? 'done' : 'unknown', receipt || null, this.now(), id) === 1);
   }
+  fileDays(id) { return this.one('SELECT days FROM file_windows WHERE id=?',id)?.days??7; }
   recent() {
     // Reserve space for each device's latest probe, without pinning old probes
     // above newer results. Do lookups only for the selected display window.
     return this.db.prepare(`WITH visible AS (
       SELECT rowid AS slot FROM jobs ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)
         OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 GROUP BY target)) DESC,
-        state IN ${pending} DESC,updated DESC,rowid DESC LIMIT 16
+        state IN ${pending} DESC,updated DESC,rowid DESC LIMIT ?
       )
       SELECT id,step,target,goal,state,progress,expires,updated,diagnostic,result,note,left_count,
       (SELECT at FROM worker_contact WHERE id=j.id AND step=j.step) AS heartbeatAt,
@@ -331,7 +335,7 @@ export class Queue {
       (SELECT outcome FROM step_reports WHERE id=j.id AND step=j.step) AS outcome,
       (SELECT handoffs FROM job_limits WHERE id=j.id) AS budget
       FROM jobs j WHERE rowid IN (SELECT slot FROM visible)
-      ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,updated DESC,rowid DESC`).all()
+      ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,updated DESC,rowid DESC`).all(this.options().taskHistory)
       .map(({note, left_count, budget, ...j}) => ({
         ...j,
         deliveryUnknown:j.state === 'unknown' && j.result !== null,

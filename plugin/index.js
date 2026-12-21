@@ -1,4 +1,4 @@
-import {limiter,file,notify} from './rate.js'
+import {limiter,file,notify,subscribe} from './rate.js'
 import Schema from '@deepseek-ai/schemastery'
 import { TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
 import { homedir } from 'node:os'
@@ -90,15 +90,21 @@ export function waker(ctx,link,config,room) {
 export function meeting(link,now=Date.now,store,alert=notify) {
   const rate=limiter(now,store,alert)
   let readCursor=0,nextRead=0,nextProbe=0,waking=false,nextWake=0,grant=0
+  function configure(next){
+    const previous=rate.policy()
+    if(!rate.configure(next))return false
+    if(previous!==rate.policy())grant++
+    return true
+  }
   function status(known){return {...link.status(known),...rate.state(),waking}}
   function allow(enabled){
     if(typeof enabled!=='boolean')return {ok:false}
     grant++;rate.manual(!enabled);return {ok:true}
   }
   function reserveWake(){
-    const enabled=()=>{const s=rate.state();return waking&&!s.manual&&!s.pausedUntil}
+    const enabled=()=>{const s=rate.state();return s.policy.assistantReplies&&s.policy.mentions&&waking&&!s.manual&&!s.pausedUntil}
     if(!enabled()||now()<nextWake)return
-    nextWake=now()+5000
+    nextWake=now()+rate.policy().wakeSeconds*1000
     const current=grant
     return ()=>enabled()&&grant===current
   }
@@ -107,7 +113,7 @@ export function meeting(link,now=Date.now,store,alert=notify) {
     if(action==='probe'){
       const after=Math.max(nextProbe,nextRetry||0)
       if(now()<after)return {ok:false,retryAfterMs:after-now()}
-      nextProbe=now()+10000
+      nextProbe=now()+rate.policy().probeSeconds*1000
       return link.probe()
     }
     if(action==='send') {
@@ -120,20 +126,21 @@ export function meeting(link,now=Date.now,store,alert=notify) {
     }
     if(action==='read'){
       if(now()<nextRead)return {ok:false,retryAfterMs:nextRead-now()}
-      nextRead=now()+2000
+      nextRead=now()+rate.policy().readSeconds*1000
       const reset=readCursor>cursor || (Number.isSafeInteger(since)&&since>cursor)
       if(readCursor>cursor)readCursor=0
       if(!Number.isSafeInteger(since)||since<0)since=readCursor
       if(since>cursor)since=0
       const entries=messages.filter(m=>m.id>since)
-      const batch=since===0?entries.slice(-10):entries.slice(0,10)
+      const size=rate.policy().batchSize
+      const batch=since===0?entries.slice(-size):entries.slice(0,size)
       const last=batch.at(-1)?.id??since
       if(batch.length)readCursor=Math.max(readCursor,last)
       return {untrustedMessages:batch,since:last,more:last<cursor,gap:reset?'reset':gap||!!(since&&entries[0]?.id>since+1)}
     }
     return {state,role,nextRetry,count:messages.length,cursor,version,protocol,gap,...rate.state(),waking}
   }
-  return {status,allow,execute,reserveWake,setWaking:value=>{waking=value},
+  return {status,allow,execute,configure,reserveWake,setWaking:value=>{waking=value},
     send:text=>link.send(text),probe:()=>link.probe()}
 }
 const initializers = []
@@ -155,6 +162,7 @@ export function apply(ctx,config) {
   const link=createLink({...config,stateDir:join(homedir(),'.dsh','room-state'),
     onOnline:({version,protocol,role})=>console.info('[xiaoluo-room] online',version,protocol,role)})
   const room=meeting(link,Date.now,file,at=>notify(at,config.alertEndpoint))
+  ctx.effect(()=>subscribe(link.status().role,room))
   new Room(ctx,room)
   ctx.effect(()=>{link.start();return ()=>link.stop()})
   if(config.wakeSession?.trim()) ctx.inject(['schedule'], child=>{waker(child,link,config,room)})

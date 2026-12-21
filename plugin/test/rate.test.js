@@ -24,3 +24,37 @@ test('60 per rolling hour, exactly one signed owner alert, survives restart',asy
  m=make();m.allow(true);now+=299999;assert.equal((await send('too early')).reason,'paused');now++;assert.equal(m.status().pausedUntil,0);assert.equal(m.status().turns,0)
  now+=3300000;assert.ok((await send('new')).ok);m.allow(false);assert.equal(make().status().manual,true)
 })
+
+import {subscribe} from '../rate.js'
+import {randomUUID} from 'node:crypto'
+import {once} from '../../src/mac.mjs'
+test('live owner settings reach the correct role, signed acknowledgement and local pause survive',async t=>{
+  let now=Date.now()
+  const link={status:()=>({state:'online',messages:[],cursor:0}),send:async()=>({ok:true})}
+  const server=meeting(link,()=>now),mac=meeting(link,()=>now)
+  for (const [role,room] of [['server-lead',server],['mac',mac]])t.after(subscribe(role,room))
+  const h=host({db:':memory:',principal:()=> 'test',send:async()=>true,waitMs:0})
+  t.after(()=>h.close())
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519')
+  h.owner({op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')})
+  const call=data=>h.device(envelope(privateKey,data))
+  const edit=(value,step=0)=>h.owner({op:'configureRoom',step,value,id:randomUUID(),check:true})
+  const send=text=>server.execute({action:'send',text})
+  assert.ok((await send('a')).ok)
+  mac.allow(false)
+  edit({hourlyLimit:1,pauseMinutes:12,mentions:false})
+  assert.ok(h.preferences().meetingServer);assert.ok(!h.preferences().meetingMac)
+  assert.equal(mac.status().policy.hourlyLimit,60)
+  assert.equal((await send('b')).pausedUntil,now+720000)
+  await once({call});await new Promise(setImmediate)
+  assert.equal(mac.status().policy.hourlyLimit,1);assert.ok(h.preferences().meetingMac)
+  assert.equal(mac.status().manual,true)
+  edit({hourlyLimit:4},1)
+  assert.equal(server.status().pausedUntil,now+720000);assert.ok(!h.preferences().meetingMac)
+  now+=720000
+  assert.equal(server.status().turns,3)
+  edit({assistantReplies:false},2)
+  assert.equal((await send('c')).reason,'disabled')
+  assert.ok((await server.send('human')).ok)
+  assert.equal(mac.configure({...mac.status().policy,hourlyLimit:100000}),false)
+})

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hash, requireThat } from './queue.mjs';
+import {valid} from './preferences.mjs';
 import { safeText } from './privacy.mjs';
 
 const token = s=>typeof s==='string' && /^[a-f0-9]{32}$/.test(s);
@@ -55,9 +56,29 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   const now=q.now();
   q.run("UPDATE approval_log SET ended=?,outcome='unconfirmed' WHERE ended IS NULL",now);
   q.run('UPDATE approval_log SET finished=? WHERE finished IS NULL',now);
+  // Only verified live approvals may borrow wall time. On the last receipt
+  // return unused time before a handoff can inherit the deadline.
+  function reschedule(lane,now) {
+    if (!lane.reserve) return;
+    if (!lane.pending.size && lane.waitStart!==undefined) {
+      lane.base=Math.min(lane.expires,lane.base+Math.max(0,now-lane.waitStart));
+      lane.waitStart=undefined;
+    }
+    if (lane.pending.size && lane.waitStart===undefined) lane.waitStart=now;
+    const latest=Math.max(now,...[...lane.pending.values()].map(row=>row.deadline));
+    const credit=lane.pending.size ? Math.max(0,latest-lane.waitStart) : 0;
+    const expires=Math.min(lane.expires,lane.base+credit);
+    q.run("UPDATE jobs SET expires=? WHERE id=? AND step=? AND state='running' AND expires>?",
+      expires,lane.id,lane.step,now);
+    // A lost approval/end can race a terminal handoff. Do not transfer unused
+    // reservation into the next step's execution allowance.
+    if (!lane.pending.size) q.run("UPDATE jobs SET expires=min(expires,?) WHERE id=? AND step=? AND state='queued'",
+      expires,lane.id,lane.step+1);
+  }
   function settle(row,outcome,at=q.now()) {
     if (!row.pending.delete(row.key)) return;
     row.retired.add(row.key);
+    reschedule(row.lane,at);
     q.run('UPDATE approval_log SET ended=?,outcome=? WHERE key=? AND ended IS NULL',at,outcome,row.key);
   }
   function stop(lane) {
@@ -93,7 +114,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     // Same provider UUID on a single transport retry. Never queue another prompt
     // for an accepted, expired or already answered request.
     for (let i=0; i<2; i++) {
-      if (i) await delay(retryMs,undefined,{ref:false});
+      if (i) await delay(q.options().reminderRetrySeconds*1000||retryMs,undefined,{ref:false});
       if (!needed()) return;
       let receipt;
       try {
@@ -119,12 +140,15 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         (data.tool===null && data.args===null || displayable(data.tool,data.args)));
       if (!row) {
         requireThat(pending.size<8 && lane.count<24);
-        const deadline=Math.min(data.deadline,now+lane.windowMs);
+        const waitLimit=lane.reserve ? (lane.waitStart??now)+lane.expires-lane.base : lane.expires;
+        const deadline=Math.min(data.deadline,now+lane.windowMs,waitLimit);
+        if (deadline<=now) return {key,closed:true};
         q.run('INSERT INTO approval_log(key,job,step,started,opened,target,deadline) VALUES(?,?,?,?,?,?,?)',
           key,id,step,lane.started,now,target,deadline);
         row={...data,requested:data.deadline,deadline,
-          pending,retired:lane.retired,opened:now};
+          lane,pending,retired:lane.retired,opened:now};
         pending.set(key,row);
+        reschedule(lane,now);
         lane.count++;
         if (notify) void Promise.resolve().then(()=>remind(lane,row))
           .catch(()=>console.warn('[room] approval reminder unconfirmed'));
@@ -141,11 +165,12 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     row.last=now;
     return {key,deadline:row.deadline,choice:row.choice||null};
   }
-  function start(job,windowMs=approvalWindow) {
+  function start(job,windowMs=approvalWindow,reserve=0) {
     const {target,id,step,expires}=job;
-    requireThat(windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow));
+    requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
+      valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
     stop(lanes.get(target));
-    const lane={id,step,target,expires,windowMs,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
+    const lane={id,step,target,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
     lanes.set(target,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
       close:()=>{if(lanes.get(target)===lane)stop(lane)}};
@@ -201,7 +226,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   function history() {
     const approvalHistory=q.db.prepare(`SELECT a.job,a.step,a.target,a.opened,a.ended,a.outcome,a.deadline,
       coalesce(a.reminder,'unknown') AS reminder FROM approval_log a JOIN jobs j ON j.id=a.job
-      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT 24`).all().map(r=>{
+      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT ?`).all(q.options().approvalHistory??24).map(r=>{
       // Old receivers did not record a deadline. Preserve ambiguity for near-timeout refusals.
       const expired=r.deadline!==null && r.ended>=r.deadline && ['rejected','unconfirmed'].includes(r.outcome);
       const nearDeadline=!expired && r.outcome==='rejected' &&

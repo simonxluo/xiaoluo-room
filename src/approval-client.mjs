@@ -4,12 +4,13 @@ import { approvalWindow, displayable } from './approval-hub.mjs';
 
 // An approval remains bound to the original in-process DSH callback. Never
 // construct an executable operation from a room message, progress or model output.
-export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs=approvalWindow}) {
+export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
   let closed=false;
   function done(r,outcome) {
     if (pending.get(r.id)!==r) return;
     pending.delete(r.id);
+    if (!pending.size) clock?.waiting(false);
     clearTimeout(r.timer);
     r.stop.abort();
     if (!['allowed-once','rejected','cancelled','unavailable'].includes(outcome)) outcome='unconfirmed';
@@ -97,6 +98,7 @@ export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs
       return;
     }
     seen.add(id);
+    if (pending.size===1) clock?.waiting(true);
     arm(r);
     void run(r).catch(()=>respond(r,'rejected'));
   }

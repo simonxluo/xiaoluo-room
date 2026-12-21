@@ -46,8 +46,8 @@ export async function verified(root, id, f) {
     return h;
   } catch (err) { await h.close(); throw err; }
 }
-export async function download(root, job, res, method = 'GET') {
-  requireThat(job?.state === 'done' && job.result && job.updated > Date.now() - 7 * 86400000);
+export async function download(root, job, res, method = 'GET', days=7) {
+  requireThat(job?.state === 'done' && job.result && job.updated > Date.now() - days * 86400000);
   const f = validate(JSON.parse(job.result).artifact).original;
   const h = await verified(root, job.id, f);
   try {

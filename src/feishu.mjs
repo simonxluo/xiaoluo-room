@@ -51,7 +51,7 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
     return sent.data.message_id;
   };
 }
-export async function deliver(job, { root, link, send }) {
+export async function deliver(job, { root, link, send, days=7 }) {
   const { text, artifact } = JSON.parse(job.result);
   const id = job.id;
   permittedText(text);
@@ -64,7 +64,7 @@ export async function deliver(job, { root, link, send }) {
     const h = await verified(root,id,original);
     await h.close();
   }
-  if (f.size > limit(f.ext)) return send({id,msg_type:'text',content:{text:text+'\n下载原件（仅本人，7 天内有效） '+href.href}});
+  if (f.size > limit(f.ext)) return send({id,msg_type:'text',content:{text:text+'\n下载原件（仅本人，'+days+' 天内有效） '+href.href}});
   const h = await verified(root,id,f);
   try {
     const image = limit(f.ext) < 10000000;
@@ -73,7 +73,7 @@ export async function deliver(job, { root, link, send }) {
     const content = (_, key) => {
       if (!key) return message;
       const rows = [[{tag:'text',text}], [image ? {tag:'img',image_key:key} : {tag:'media',file_key:key}]];
-      if (preview) rows.push([{tag:'a',text:'下载原件 · 仅本人，7 天内有效',href:href.href}]);
+      if (preview) rows.push([{tag:'a',text:'下载原件 · 仅本人，'+days+' 天内有效',href:href.href}]);
       message = post ? {zh_cn:{title:'',content:rows}} : {file_key:key};
     };
     return await send({id, msg_type:post?'post':'file',content,

@@ -1,3 +1,4 @@
+import {channel} from 'node:diagnostics_channel'
 import {mkdirSync,readFileSync,writeFileSync,renameSync,lstatSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {homedir} from 'node:os'
@@ -16,6 +17,26 @@ export async function notify(at,endpoint){
     signal:AbortSignal.timeout(40000),body:JSON.stringify({time,nonce,body,sig})})
   return res.ok && (await res.json()).notified===true
 }
+const limits={assistantReplies:true,mentions:true,groupNotices:true,hourlyLimit:60,pauseMinutes:5,
+  wakeSeconds:5,duplicateSeconds:60,readSeconds:2,batchSize:10,probeSeconds:10}
+const ranges={hourlyLimit:[1,120],pauseMinutes:[1,120],wakeSeconds:[5,120],duplicateSeconds:[30,600],
+  readSeconds:[1,30],batchSize:[1,30],probeSeconds:[5,120]}
+function valid(p){
+  return p && Object.keys(p).length===Object.keys(limits).length && Object.keys(limits).every(k=>{
+    const range=ranges[k]
+    return range?Number.isInteger(p[k]) && p[k]>=range[0] && p[k]<=range[1]:typeof p[k]==='boolean'
+  })
+}
+export function subscribe(role,room){
+  const bus=channel('xiaoluo-room.meeting.v1')
+  function sync(event){
+    if(event.role!==(role==='mac'?'mac':'server'))return
+    try{if(room.configure(event.policy))event.applied=true}
+    catch{console.warn('[room] policy unavailable')}
+  }
+  bus.subscribe(sync)
+  return ()=>bus.unsubscribe(sync)
+}
 export function limiter(now,store,alert){
   let s={times:[],paused:0,manual:false,last:0,notice:'',seen:[]}
   if(store){
@@ -24,22 +45,33 @@ export function limiter(now,store,alert){
     if(!Array.isArray(s.times)||!Array.isArray(s.seen)||!s.times.every(Number.isSafeInteger)||!Number.isSafeInteger(s.paused)||typeof s.manual!=='boolean')throw Error('invalid rate history')
   }
   const save=()=>{if(store){const tmp=store+'.'+randomUUID();writeFileSync(tmp,JSON.stringify(s),{flag:'wx',mode:0o600});renameSync(tmp,store)}}
+  let policy=Object.freeze(valid(s.policy)?s.policy:limits)
+  function configure(next){
+    if(!valid(next))return false
+    if(Object.keys(limits).every(k=>policy[k]===next[k]))return true
+    const previous=s.policy
+    s.policy=Object.freeze({...next})
+    try{save()}catch(e){s.policy=previous;throw e}
+    policy=s.policy
+    return true
+  }
   function state(){
-    const t=now();s.times=s.times.filter(v=>v>t-3600000);s.seen=s.seen.filter(([_,v])=>v>t-60000)
+    const t=now();s.times=s.times.filter(v=>v>t-3600000);s.seen=s.seen.filter(([_,v])=>v>t-policy.duplicateSeconds*1000)
     const pausedUntil=s.paused>t?s.paused:0
-    return {manual:s.manual,pausedUntil,used:s.times.length,turns:pausedUntil||s.manual?0:60-s.times.length,lastAlert:s.last,notification:s.notice}
+    return {policy,manual:s.manual,pausedUntil,used:s.times.length,turns:pausedUntil||s.manual||!policy.assistantReplies?0:Math.max(0,policy.hourlyLimit-s.times.length),lastAlert:s.last,notification:s.notice}
   }
   function reserve(key){
     const st=state(), t=now()
+    if(!policy.assistantReplies)return {ok:false,reason:"disabled"}
     if(st.manual||st.pausedUntil)return {ok:false,reason:st.manual?'manual':'paused',pausedUntil:st.pausedUntil}
     if(s.seen.some(([k])=>k===key))return {ok:false,reason:'duplicate'}
     if(!st.turns){
-      s.paused=t+300000;s.last=t;s.notice='pending';save()
+      s.paused=t+policy.pauseMinutes*60000;s.last=t;s.notice='pending';save()
       Promise.resolve().then(()=>alert(t)).catch(()=>false).then(ok=>{if(s.last===t){s.notice=ok?'sent':'unconfirmed';save()}}).catch(()=>console.warn('[room] alert state unavailable'))
       return {ok:false,reason:'hourlyLimit',pausedUntil:s.paused}
     }
     // Reserve before I/O. An unknown delivery may have reached the relay.
     s.times.push(t);s.seen.push([key,t]);save();return null
   }
-  return {state,reserve,manual(value){s.manual=value;save()}}
+  return {state,reserve,configure,policy:()=>policy,manual(value){s.manual=value;save()}}
 }
