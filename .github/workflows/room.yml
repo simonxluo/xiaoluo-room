@@ -39,7 +39,7 @@ jobs:
       - name: Package tracked plugin files only
         run: |
           git archive --format=tar.gz -o room-plugin.tar.gz HEAD:plugin -- \
-            LICENSE README.md client.js cordis.patch.yml icon.svg index.js \
+            LICENSE README.md client.js cordis.patch.yml icon.svg index.js rate.js \
             link.js legacy.js session.js locale/en.json locale/zh.json package.json package-lock.json
       - name: Package paired worker separately
         run: git archive --format=tar.gz --prefix=xiaoluo-room/ -o room-worker.tar.gz HEAD -- src scripts/mac-worker.mjs MAC-WORKER.md

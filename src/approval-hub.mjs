@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { hash, requireThat } from './queue.mjs';
 import { safeText } from './privacy.mjs';
 
@@ -8,6 +9,7 @@ const exact = (obj,keys)=>obj && typeof obj==='object' && !Array.isArray(obj) &&
 const outcomes = ['allowed-once','rejected','cancelled','unavailable','unconfirmed'];
 const hidden = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u;
 export const approvalWindow = 300000;
+export const extendedApprovalWindow = 900000;
 export const approvalVersion = 1;
 
 // Display the entire operation or withhold it. Never authorize a shortened preview.
@@ -31,14 +33,25 @@ export function displayable(tool,args) {
   } catch { return false; }
 }
 
-// One volatile channel per running step. Only timing and outcomes survive restart.
+// One volatile channel per running step. Only non-executable metadata survives restart.
 // No tool data, RPC identifiers or executable permission is written to the database.
-export function approvalHub(q,{notify,ready}) {
+export function approvalHub(q,{notify,ready,retryMs=1200}) {
   const lanes=new Map();
+  let closed=false;
   q.db.exec(`CREATE TABLE IF NOT EXISTS approval_log (
     key TEXT PRIMARY KEY, job TEXT NOT NULL, step INTEGER NOT NULL, started INTEGER NOT NULL,
     opened INTEGER NOT NULL, ended INTEGER, outcome TEXT, finished INTEGER);
-    CREATE INDEX IF NOT EXISTS approvals_step ON approval_log(job,step,opened);`);
+    CREATE INDEX IF NOT EXISTS approvals_step ON approval_log(job,step,opened);
+    CREATE INDEX IF NOT EXISTS approvals_recent ON approval_log(ended);`);
+  // Nullable additions keep a rollback to an older host readable and writable.
+  q.tx(()=>{
+    const names=new Set(q.db.prepare('PRAGMA table_info(approval_log)').all().map(c=>c.name));
+    for (const [name,type] of [['target','TEXT'],['deadline','INTEGER'],['reminder','TEXT']])
+      if (!names.has(name)) q.db.exec('ALTER TABLE approval_log ADD COLUMN '+name+' '+type);
+    // Never infer an old device from the current owner of a transferred step.
+    q.run(`UPDATE approval_log SET target=(SELECT target FROM jobs WHERE id=job AND jobs.step=approval_log.step)
+      WHERE target IS NULL`);
+  });
   const now=q.now();
   q.run("UPDATE approval_log SET ended=?,outcome='unconfirmed' WHERE ended IS NULL",now);
   q.run('UPDATE approval_log SET finished=? WHERE finished IS NULL',now);
@@ -72,6 +85,28 @@ export function approvalHub(q,{notify,ready}) {
     }
     q.run('DELETE FROM approval_log WHERE job NOT IN (SELECT id FROM jobs)');
   }
+  async function remind(lane,row) {
+    const {id:job,target,pending}=lane;
+    const {key,deadline}=row;
+    const id=hash('approval:'+key).slice(0,32);
+    const needed=()=>!closed && pending.has(key) && !row.choice && ready() && live(lane) && q.now()<deadline;
+    // Same provider UUID on a single transport retry. Never queue another prompt
+    // for an accepted, expired or already answered request.
+    for (let i=0; i<2; i++) {
+      if (i) await delay(retryMs,undefined,{ref:false});
+      if (!needed()) return;
+      let receipt;
+      try {
+        receipt=await notify({id,target,job,deadline,needed,
+          signal:AbortSignal.timeout(Math.max(1,Math.min(9000,deadline-q.now())))});
+      } catch { /* a transport failure does not prove that the message was lost */ }
+      if (closed) return;
+      row.reminder=receipt?'sent':'failed';
+      q.run('UPDATE approval_log SET reminder=? WHERE key=?',row.reminder,key);
+      if (receipt) return;
+    }
+    console.warn('[room] approval reminder unconfirmed');
+  }
   function exchange(lane,data) {
     requireThat(ready() && live(lane) && token(data?.key));
     const {key,kind}=data, now=q.now(), {pending,id,step,target}=lane;
@@ -80,20 +115,19 @@ export function approvalHub(q,{notify,ready}) {
     if (kind==='open') {
       requireThat(exact(data,['kind','key','deadline','tool','args']) &&
         Number.isSafeInteger(data.deadline) && data.deadline<=lane.expires &&
-        data.deadline<=now+approvalWindow+60000 && data.deadline>now &&
+        data.deadline<=now+lane.windowMs+60000 && data.deadline>now &&
         (data.tool===null && data.args===null || displayable(data.tool,data.args)));
       if (!row) {
         requireThat(pending.size<8 && lane.count<24);
-        q.run('INSERT INTO approval_log(key,job,step,started,opened) VALUES(?,?,?,?,?)',key,id,step,lane.started,now);
-        row={...data,requested:data.deadline,deadline:Math.min(data.deadline,now+approvalWindow),
+        const deadline=Math.min(data.deadline,now+lane.windowMs);
+        q.run('INSERT INTO approval_log(key,job,step,started,opened,target,deadline) VALUES(?,?,?,?,?,?,?)',
+          key,id,step,lane.started,now,target,deadline);
+        row={...data,requested:data.deadline,deadline,
           pending,retired:lane.retired,opened:now};
         pending.set(key,row);
         lane.count++;
-        // A single generic reminder. Neither the arguments nor a decision link enter IM.
-        if (notify) void Promise.resolve().then(()=>{
-          if (pending.has(key) && ready() && live(lane) && q.now()<row.deadline)
-            return notify({id:hash('approval:'+key).slice(0,32),target,job:id});
-        }).catch(()=>console.warn('[room] approval reminder unconfirmed'));
+        if (notify) void Promise.resolve().then(()=>remind(lane,row))
+          .catch(()=>console.warn('[room] approval reminder unconfirmed'));
       }
       requireThat(row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
     } else if (kind==='end') {
@@ -107,10 +141,11 @@ export function approvalHub(q,{notify,ready}) {
     row.last=now;
     return {key,deadline:row.deadline,choice:row.choice||null};
   }
-  function start(job) {
+  function start(job,windowMs=approvalWindow) {
     const {target,id,step,expires}=job;
+    requireThat(windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow));
     stop(lanes.get(target));
-    const lane={id,step,target,expires,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
+    const lane={id,step,target,expires,windowMs,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
     lanes.set(target,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
       close:()=>{if(lanes.get(target)===lane)stop(lane)}};
@@ -134,14 +169,15 @@ export function approvalHub(q,{notify,ready}) {
     row.choice=choice;
     return '决定已提交，等待原设备确认。';
   }
-  function state(jobs) {
+  function state(jobs=[]) {
     const approvals=[], now=q.now();
     for (const lane of lanes.values()) if (live(lane)) {
       for (const r of lane.pending.values()) {
         refresh(r,now);
         if (!lane.pending.has(r.key)) continue;
         approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,
-          deadline:r.deadline,choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000});
+          deadline:r.deadline,choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000,
+          reminder:r.reminder||'unknown'});
       }
     }
     // Only the bounded history window. Overlapping approvals suspend a single clock.
@@ -162,5 +198,20 @@ export function approvalHub(q,{notify,ready}) {
     }
     return approvals;
   }
-  return {start,device,decide,state,sweep,close:()=>{for(const l of lanes.values())stop(l)}};
+  function history() {
+    const approvalHistory=q.db.prepare(`SELECT a.job,a.step,a.target,a.opened,a.ended,a.outcome,a.deadline,
+      coalesce(a.reminder,'unknown') AS reminder FROM approval_log a JOIN jobs j ON j.id=a.job
+      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT 24`).all().map(r=>{
+      // Old receivers did not record a deadline. Preserve ambiguity for near-timeout refusals.
+      const expired=r.deadline!==null && r.ended>=r.deadline && ['rejected','unconfirmed'].includes(r.outcome);
+      const nearDeadline=!expired && r.outcome==='rejected' &&
+        Math.abs(r.ended-(r.deadline??(r.opened+approvalWindow)))<=2000;
+      return {...r,expired,nearDeadline};
+    });
+    const blockedApprovals=q.db.prepare(`SELECT j.id AS job,j.step,j.target,j.updated
+      FROM jobs j JOIN step_reports s ON j.id=s.id AND j.step=s.step
+      WHERE j.state='paused' AND s.outcome='needs_approval' ORDER BY j.updated DESC LIMIT 16`).all();
+    return {approvalHistory,blockedApprovals};
+  }
+  return {start,device,decide,state,history,sweep,close:()=>{closed=true;for(const l of lanes.values())stop(l)}};
 }

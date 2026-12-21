@@ -5,7 +5,14 @@ import { createCapacity } from './capacity.mjs';
 import { protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
 import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
-import { approvalHub, approvalVersion } from './approval-hub.mjs';
+import { approvalHub, approvalVersion, approvalWindow, extendedApprovalWindow } from './approval-hub.mjs';
+
+function approvalPage(link) {
+  if (!link) return '';
+  const url=new URL('?page=approvals',link);
+  requireThat(url.protocol==='https:' && !url.username && !url.password);
+  return '\n'+url.href;
+}
 
 const idle = '请先在控制台配对 Mac。';
 export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs = 25000, capacity = createCapacity(), handoffs = 1 }) {
@@ -29,9 +36,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
     q.recover();
   } catch (err) { q.close(); throw err; }
   const settings = deviceSettings(q);
-  const approvals = approvalHub(q,{ready,notify:({id,target,job})=>send({id,msg_type:'text',content:{
-    text:(target==='mac'?'Mac':'服务器')+' 任务 '+job.slice(0,8)+' 需要审批。请在小罗控制台核对本次操作。'+(link||'')
-  }})});
+  const approvals = approvalHub(q,{ready,notify:({id,target,job,deadline,needed,signal})=>{
+    const time=new Date(deadline).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
+    return send({id,msg_type:'text',needed,signal,content:{
+      text:(target==='mac'?'Mac':'服务器')+' 任务 '+job.slice(0,8)+' 需要审批。请在北京时间 '+time+
+        ' 前打开审批页核对操作。'+approvalPage(link)
+    }});
+  }});
   let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < 75000;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
@@ -177,8 +188,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
     if (v3 && lane==='work' && approvalCapable(worker)) {
-      const channel=approvals.start(q.get(data.id));
-      return {state,protocol,approvalVersion,approvalLease:channel.lease};
+      // 2.3.0 owns a five-minute local timer. Only a newer interactive
+      // receiver may negotiate the extended budget during the original claim.
+      const [,minor,patch]=worker.version.split('.').map(Number);
+      const longer=minor>3 || patch>=1;
+      const channel=approvals.start(q.get(data.id),longer?extendedApprovalWindow:approvalWindow);
+      return {state,protocol,approvalVersion,approvalLease:channel.lease,
+        ...(longer?{approvalWindowMs:extendedApprovalWindow}:{})};
     }
     if (terminal.includes(data.op)) approvals.sweep();
     return v3 ? {state,protocol} : {state};
@@ -212,8 +228,14 @@ export function host({ db, root, link, server, send, principal, ready: connected
     signal();
     return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 10 分钟。';
   }
+  function approvalState(jobs) {
+    requireThat(ready());
+    const key=q.setting('mac'), contact=online();
+    return {now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
+      worker:contact?worker||{protocol:2}:null,approvals:approvals.state(jobs),...approvals.history()};
+  }
   return {
-    owner,device,create,
+    owner,device,create,approvalState:()=>approvalState(),
     download:(id,res,method)=>{
       requireThat(ready());
       return download(root,q.get(id),res,method);
@@ -232,8 +254,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < 7*86400000};
       });
-      return {paired:key ? hash(key).slice(0,12) : '',online:contact,lastContact:lastPoll,macSettings:settings.state(worker),
-        worker:contact ? worker || {protocol:2} : null,capacity:resources,dispatch,jobs,approvals:approvals.state(jobs)};
+      return {...approvalState(jobs),macSettings:settings.state(worker),capacity:resources,dispatch,jobs};
     },
     close() {
       closed=true; clearInterval(timer); wake?.(); approvals.close(); q.close();

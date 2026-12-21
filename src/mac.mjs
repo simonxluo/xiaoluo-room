@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './queue.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
+import { extendedApprovalWindow } from './approval-hub.mjs';
 import { macSettings } from './mac-settings.mjs';
 import { hello, runUntil, workerVersion } from './protocol.mjs';
 import { checked, report, flushReports, reconcile, save } from './reports.mjs';
@@ -84,6 +85,10 @@ async function execute(opts,job,modern) {
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
     (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
+  // Only an explicit offer on this claim can extend the local timer. A 2.3.0
+  // host rejects approval/open requests with deadlines beyond its 5 min window.
+  const approvalWindowMs=approval && claimed.approvalWindowMs===extendedApprovalWindow
+    ? extendedApprovalWindow : undefined;
   const cancel=new AbortController();
   const until=runUntil(job.expires);
   const timeout=AbortSignal.timeout(Math.max(1,until-Date.now()));
@@ -156,7 +161,7 @@ async function execute(opts,job,modern) {
         if (kind==='approval') progress('等待 Mac 本机审批');
         else if (kind==='resumed') progress('本机审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
-      },opts.settings?.prepare(),approval);
+      },opts.settings?.prepare(),approval,approvalWindowMs);
       active.throwIfAborted();
       if (result.filename) {
         requireThat(result.op==='finish');
@@ -200,8 +205,9 @@ function localHarness(config,connection) {
       await harness.ensureRunning({signal});
       return true;
     },
-    ask(job,out,signal,update,prepare,approval) {
-      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,approval})(job,out);
+    ask(job,out,signal,update,prepare,approval,approvalWindowMs) {
+      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,
+        approval,approvalWindowMs})(job,out);
     }
   };
 }

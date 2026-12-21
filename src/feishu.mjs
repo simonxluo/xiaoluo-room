@@ -14,13 +14,14 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
     requireThat(data.code === 0, 'provider rejected request');
     return data;
   };
-  const json = (endpoint, payload, headers) => api(endpoint, {
+  const json = (endpoint, payload, headers, signal) => api(endpoint, {
+    ...(signal?{signal}:{}),
     headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(payload)
   });
-  return async ({ id, content, msg_type, upload }) => {
+  return async ({ id, content, msg_type, upload, signal, needed }) => {
     const chat = recipient();
     requireThat(/^oc_[a-z0-9]+$/i.test(chat));
-    const auth = await json('auth/v3/tenant_access_token/internal',{app_id:appId,app_secret:secret()});
+    const auth = await json('auth/v3/tenant_access_token/internal',{app_id:appId,app_secret:secret()},undefined,signal);
     requireThat(!!auth.tenant_access_token);
     const headers = { Authorization:'Bearer ' + auth.tenant_access_token };
     if (upload) {
@@ -42,10 +43,10 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
       requireThat(!!res.data?.[key]);
       content(upload, res.data[key]);
     }
-    requireThat(recipient() === chat);
+    requireThat(recipient() === chat && (!needed || needed()));
     const sent = await json('im/v1/messages?receive_id_type=chat_id',{
       receive_id:chat, msg_type, content:JSON.stringify(typeof content === 'function' ? content() : content), uuid:id
-    },headers);
+    },headers,signal);
     requireThat(!!sent.data?.message_id);
     return sent.data.message_id;
   };

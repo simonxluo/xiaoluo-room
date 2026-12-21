@@ -2,6 +2,8 @@
 
 手机单次审批需要 2.3 或更高版本的交互式接收器和支持该功能的服务器。请使用原 Host 插件或受支持的本机 HarnessClient，保留原有身份和权限。本页的 headless 模式不提供交互式审批。不要为升级启动第二个接收器，先核对未决任务。
 
+2.3.1 的交互式接收器在领取普通 Mac 协作任务时，与新版服务器协商每次审批最多等待 15 分钟。2.3.0 接收器或未协商时仍为 5 分钟。接近任务截止时会为执行和回执预留时间，以控制台显示的截止时间为准。审批不会延长任务期限，超时后不能补批。
+
 适用于已与服务器配对、Mac 只能主动发起 HTTPS 连接的设备。接收器常驻，收到需要模型的任务才启动一次 DSH headless。Desktop 退出后可以继续工作。系统睡眠、断网或用户注销期间，服务器需要等设备恢复。登录时启动的服务没有唤醒睡眠设备的能力。[Apple 的 LaunchAgent 说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
 
 ## 切换前

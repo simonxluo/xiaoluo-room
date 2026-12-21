@@ -42,6 +42,11 @@ export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs
       done(r,result?.accepted===true?outcome:'unconfirmed');
     } catch { done(r,'unconfirmed'); } // Lost receipt: never repeat a positive answer.
   }
+  function arm(r) {
+    clearTimeout(r.timer);
+    r.timer=setTimeout(()=>void respond(r,'rejected'),Math.max(1,r.deadline-Date.now()));
+    r.timer.unref();
+  }
   async function run(r) {
     const {key,stop,tool,args}=r;
     const open={kind:'open',key,deadline:r.deadline,tool,args};
@@ -56,7 +61,11 @@ export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs
         if (reply?.key!==key || reply.closed || !Number.isSafeInteger(reply.deadline) ||
           reply.deadline>open.deadline) return respond(r,'rejected');
         registered=true;
-        r.deadline=Math.min(r.deadline,reply.deadline);
+        if (reply.deadline<r.deadline) {
+          // Keep a shortened deadline even if all subsequent polls are lost.
+          r.deadline=reply.deadline;
+          arm(r);
+        }
         if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice);
       } catch (e) {
         if (e?.status===403 || e?.status===401) return respond(r,'rejected');
@@ -88,8 +97,7 @@ export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs
       return;
     }
     seen.add(id);
-    r.timer=setTimeout(()=>void respond(r,'rejected'),deadline-Date.now());
-    r.timer.unref();
+    arm(r);
     void run(r).catch(()=>respond(r,'rejected'));
   }
   function close() {
