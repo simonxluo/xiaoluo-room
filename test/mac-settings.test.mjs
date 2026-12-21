@@ -181,9 +181,9 @@ test('slow progress preserves approval order, retries after reconnect and cannot
     if (data.op==='status') { heartbeats++; return {protocol:3,active:true}; }
     if (data.op==='progress') {
       if (data.text==='已启动本机任务') await start.promise;
-      if (data.text==='等待 Mac 本机审批' && !attempts++) throw Error('lost notice');
+      if (data.text==='等待 Mac 工具审批' && !attempts++) throw Error('lost notice');
       progress.push(data.text);
-      if (data.text==='本机审批已结束，等待 DSH') await finish.promise;
+      if (data.text==='审批已结束，等待 DSH') await finish.promise;
       return {protocol:3,state:'running'};
     }
     return {protocol:3,state:data.op==='claim'?'running':'done'};
@@ -195,12 +195,12 @@ test('slow progress preserves approval order, retries after reconnect and cannot
   await until(()=>heartbeats>=2);
   assert.equal(attempts,0);
   start.resolve();
-  await until(()=>progress.includes('等待 Mac 本机审批'));
-  assert.deepEqual(progress,['已启动本机任务','等待 Mac 本机审批']);
+  await until(()=>progress.includes('等待 Mac 工具审批'));
+  assert.deepEqual(progress,['已启动本机任务','等待 Mac 工具审批']);
   assert.equal(attempts,2);
   resume.resolve();
   assert.equal(await work,true);
-  assert.equal(progress.at(-1),'本机审批已结束，等待 DSH');
+  assert.equal(progress.at(-1),'审批已结束，等待 DSH');
   finish.resolve();
 });
 
@@ -255,15 +255,15 @@ test('signed changes during a local approval reach only the next session. No app
   const first=room.create({target:'mac',goal:'first',id:'first'});
   const work=once(mac);
   const progress=()=>room.state().jobs.find(j=>j.id===first.id).progress;
-  await until(()=>progress()==='等待 Mac 本机审批');
+  await until(()=>progress()==='等待 Mac 工具审批');
   room.owner({op:'configureMac',id:'a'.repeat(32),step:0,check:true,value:{selection:choice}});
   await until(()=>snapshot().change?.state==='applied');
-  assert.equal(progress(),'等待 Mac 本机审批');
+  assert.equal(progress(),'等待 Mac 工具审批');
   assert.deepEqual(snapshot().current,defaults);
   assert.equal(snapshot().currentRevision,0);
   assert.deepEqual(service.events,[['open','session-1'],['read','session-1']]);
   notify('session-1','approval/decided','private-b');
-  await until(()=>progress()==='本机审批已结束，等待 DSH');
+  await until(()=>progress()==='审批已结束，等待 DSH');
   release.resolve();await work;
   assert.equal(disposed,1);
   room.create({target:'mac',goal:'second',id:'second'});

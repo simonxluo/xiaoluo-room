@@ -3,7 +3,7 @@ import { requireThat } from './queue.mjs';
 import { approvalsFor } from './approval-client.mjs';
 
 // DSH tools keep the device's existing permissions. Only this adapter can request a handoff.
-export function instruction(job, out) {
+export function instruction(job, out, review = false) {
   const task = permittedText(JSON.stringify({goal:job.goal,previous:job.note}));
   return [
     '你是小罗的' + (job.target === 'mac' ? ' Mac ' : '服务器') + '端。仅完成当前授权目标。',
@@ -11,6 +11,11 @@ export function instruction(job, out) {
     '只在确实需要另一台设备的资源时移交，写清已完成的工作和缺少的步骤。还可移交 '+job.left_count+' 次。',
     '最终只输出一行 JSON，完成时用 {"op":"finish","text":"给用户的结果"}，移交时用 {"op":"handoff","text":"下一步和必要资料"}。',
     '缺少具体信息时返回 {"op":"needs_input","text":"需要用户补充什么"}，遇到未获批准的操作时用 needs_approval。确认失败且没有未决操作时用 failed。不得把疑问、失败或等待批准说成已经完成。',
+    ...(review ? [
+      '当前协作会话的工具调用由 DSH 逐次申请审批。仅在任务范围内使用实际工具并等候结果，不要用聊天询问授权或预先返回 needs_approval。',
+      '文件增删改查、进程启停分别只提交一个明确操作，列明路径、作业编号或进程目标。不要合并命令、改用其他工具规避拒绝、委托执行、提权或修改权限。',
+      '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
+    ] : []),
     out ? '需要发文件时把一个最终文件保存到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
     task
   ].join('\n');
@@ -57,7 +62,27 @@ function observeApprovals(scope,sessionId,signal,update) {
   }
   return {close,notify:()=>{ if (!closed && !pending.size) update?.(); }};
 }
-export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approval,approvalWindowMs}={}) {
+// Narrow the native decision only for this paired Host session. The DSH
+// pipeline binds ask to the immutable call, applies its own policy and guards,
+// and dispatches the original tool. The room never replays a command.
+function requireReview(scope, session, signal) {
+  if (!scope || typeof scope.on!=='function') return;
+  try {
+    const dispose=scope.on('tools/pre-execute',async (exec,next)=>{
+      if ((exec?.agent?.session?.id ?? exec?.agent?.id)!==session) return next();
+      const decision=await next();
+      if (decision?.kind!=='allow') return decision;
+      if (signal.aborted || exec.signal?.aborted) return {kind:'cancel'};
+      if (!exec.callId || !exec.name) return {kind:'deny',reason:'无法核对工具调用，请停止操作。'};
+      if (exec.name==='ask_user') return {kind:'deny',reason:'请在最终结果中使用 needs_input 说明需要补充的信息。'};
+      // Include commands and third-party tools, even when their names don't
+      // indicate whether they read, write, delete or control a process.
+      return {kind:'ask',reason:'小罗协作任务，请核对这一次工具操作。'};
+    },{global:true,prepend:true});
+    if (typeof dispose==='function') return dispose;
+  } catch { /* Unsupported Host. Do not start a turn without its gate. */ }
+}
+export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approval,approvalWindowMs,requireToolApproval=false}={}) {
   return async (job, out) => {
     const ms = (job.clock?.ceiling??job.expires)-Date.now();
     requireThat(ms > 0);
@@ -70,7 +95,10 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
       return {op:'failed',text:'Mac 无法确认所选模型或推理强度，未向模型发送任务。请检查本机设置。'};
     }
     signal.throwIfAborted();
-    const prompt = instruction(job,out);
+    const prompt = instruction(job,out,requireToolApproval);
+    const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal);
+    if (requireToolApproval && !release)
+      return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
     const observer=observeApprovals(scope,session,signal,onUpdate);
     const approvals=approval && approvalsFor({session,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
@@ -82,6 +110,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
         : await harness.ask(session,prompt,opts);
       return answer(result);
     } finally {
+      try { if (release) release(); } catch { /* Host already disposed */ }
       observer.close();
       approvals?.close();
       await approvals?.drain();

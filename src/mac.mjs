@@ -182,8 +182,8 @@ async function execute(opts,job,modern) {
       await journal('started');
       progress('已启动本机任务');
       result=await ask({...job,expires:until,clock,approvalWindowMs},out,active,kind=>{
-        if (kind==='approval') progress('等待 Mac 本机审批');
-        else if (kind==='resumed') progress('本机审批已结束，等待 DSH');
+        if (kind==='approval') progress('等待 Mac 工具审批');
+        else if (kind==='resumed') progress('审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
       },opts.settings?.prepare(),approval,approvalWindowMs);
       active.throwIfAborted();
@@ -230,7 +230,7 @@ function localHarness(config,connection) {
       return true;
     },
     ask(job,out,signal,update,prepare,approval,approvalWindowMs) {
-      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,
+      return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,requireToolApproval:!!connection,
         approval,approvalWindowMs})(job,out);
     }
   };

@@ -22,7 +22,7 @@ export class DispatchHeld extends Error {
 }
 const outcomes = {
   needs_input:'还需补充信息，请关闭后带上完整要求重新提交',
-  needs_approval:'需要本机授权，请先核对设备，再关闭并重新提交',
+  needs_approval:'权限受限，步骤已停止。请核对已完成的操作，不能补批',
   failed:'执行失败，请核对原因后关闭任务'
 };
 
