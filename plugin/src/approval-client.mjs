@@ -140,6 +140,8 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     const p=e.payload,id=e.interactionId;
     if (e.kind!=='approval' || !id || typeof id!=='string' || !e.rpcId ||
         p?.type!=='approval/requested' || p.sessionId!==session || p.approvalId!==id || seen.has(id)) return;
+    // Reserve valid IDs even when the first callback is immediately rejected.
+    seen.add(id);
     const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
     const raw=operation(p,e.toolCall,calls);
     const captured=calls?.get(p.callId);
@@ -163,7 +165,6 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
       void respond(r,'rejected');
       return;
     }
-    seen.add(id);
     if (pending.size===1) clock?.waiting(true);
     arm(r);
     void run(r).catch(()=>respond(r,'rejected'));

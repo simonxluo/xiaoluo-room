@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {answer} from '../src/agent.mjs';
 import {Queue,hash} from '../src/queue.mjs';
-import {reviewRequired} from '../src/results.mjs';
+import {acceptParent} from '../src/dependencies.mjs';
+import {reviewRequired,resultState} from '../src/results.mjs';
 import {jobSection,mayExtend} from '../src/console-view.mjs';
 import {describe} from '../src/control.mjs';
 import {host} from '../src/host.mjs';
@@ -218,4 +219,86 @@ test('legacy mixed handoff never dispatches the embedded intervention on the oth
     assert.equal(q.offer('server','work'),null);
     assert.throws(()=>q.control(id,step,'extend'));
   }
+});
+
+test('acceptance survives closing uncertain delivery and restart without a resend',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'room-accept-')),db=join(dir,'queue.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const q=new Queue(db),id='d'.repeat(32),child='e'.repeat(32);
+  q.set('principal',hash('owner'));
+  q.create({id,target:'mac',goal:'report'});
+  q.create({id:child,target:'server',goal:'build',after:id});
+  q.transition('mac',{id,step:0,op:'claim'});
+  q.submit('mac',{id,step:0,op:'finish',text:'accepted report'});
+  q.reserveDelivery();
+  q.settle(id,null);
+  const d=q.recent().find(j=>j.id===child).dependency;
+  acceptParent(q,{op:'accept',id:randomUUID(),step:d.step,check:true,value:{job:id,digest:d.digest}});
+  q.control(id,0,'cancel');
+  q.run('UPDATE jobs SET updated=0 WHERE id=?',child);
+  assert.equal(q.offer('server','work').id,child);
+  // Simulate an old database with no stage information.
+  q.db.exec('DROP TABLE delivery_failures');
+  q.close();
+  let attempts=0;
+  const room=host({db,principal:()=>'owner',capacity:()=>({pauseBackground:true}),send:()=>{attempts++}});
+  try {
+    await new Promise(setImmediate);
+    const snapshot=room.state(),row=snapshot.jobs.find(j=>j.id===id);
+    assert.equal(row.execution,'reported');
+    assert.equal(row.accepted,true);
+    assert.equal(row.delivery,'unknown');
+    assert.equal(row.deliveryUnknown,true);
+    assert.equal(row.state,'cancelled');
+    assert.equal(snapshot.jobs.find(j=>j.id===child).dependency.accepted,true);
+    for(const value of [room.inspect(id),describe(snapshot)]){
+      for(const label of ['已验收','投递待核对','已关闭'])assert.ok(value.includes(label),value);
+    }
+    assert.equal(attempts,0);
+  } finally {room.close()}
+});
+
+test('known non-delivery survives closing and restart and expires with the task',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'room-unsent-')),db=join(dir,'queue.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const q=new Queue(db);
+  for(const [id,issue] of [['a'.repeat(32),'missing'],['b'.repeat(32),'stopped']]){
+    q.create({id,target:'mac',goal:'deliver'});
+    q.transition('mac',{id,step:0,op:'claim'});
+    q.submit('mac',{id,step:0,op:'finish',text:'done'});
+    if(issue!=='stopped'){
+      q.reserveDelivery();
+      q.settle(id,null,issue);
+      assert.throws(()=>q.control(id,0,'extend'));
+    }
+    q.control(id,0,'cancel');
+  }
+  q.close();
+  const again=new Queue(db);
+  t.after(()=>again.close());
+  again.recover();
+  assert.equal(again.reserveDelivery(),undefined);
+  const jobs=again.recent();
+  assert.deepEqual(jobs.map(j=>j.deliveryIssue).sort(),['missing','stopped']);
+  for(const j of jobs){
+    assert.equal(j.delivery,'unsent');
+    assert.equal(j.deliveryUnknown,false);
+    assert.equal(j.state,'cancelled');
+    assert.equal(j.canExtend,false);
+  }
+  again.run('UPDATE jobs SET updated=0');
+  again.sweep();
+  assert.equal(again.one('SELECT COUNT(*) AS n FROM delivery_failures').n,0);
+});
+
+test('legacy done projections omit receipts, explicit missing receipts stay uncertain',t=>{
+  const {q,id,step,row}=start(t);
+  q.submit('mac',{id,step,op:'finish',text:'done'});
+  q.reserveDelivery();q.settle(id,'private-receipt-id');
+  assert.equal(row().delivery,'sent');
+  assert.equal(Object.hasOwn(row(),'receipt'),false);
+  assert.equal(resultState({state:'done',result:q.get(id).result}).delivery,'sent');
+  q.run('UPDATE jobs SET receipt=NULL WHERE id=?',id);
+  assert.equal(row().deliveryUnknown,true);
+  assert.equal(q.reserveDelivery(),undefined);
 });

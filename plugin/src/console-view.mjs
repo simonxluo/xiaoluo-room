@@ -66,8 +66,20 @@ export function jobSection(job, lane, approval) {
   if (['done', 'cancelled'].includes(job.state)) return 'past';
   if (job.execution === 'needs_review' || job.state === 'unknown' || (lane?.status === 'review' && lane.blockerId === job.id) ||
       (job.state === 'running' && ['review', 'rejectOnly'].includes(approval))) return 'review';
-  if (['paused', 'expired'].includes(job.state)) return 'paused';
+  if (job.dependency?.blocked || ['paused', 'expired'].includes(job.state)) return 'paused';
   return 'active';
+}
+
+export function deliveryLabel(job) {
+  const failure = {
+    missing:'共享目录缺少文件', preflight:'发送前检查失败', prepare:'飞书发送准备失败',
+    upload:'附件上传失败', rejected:'飞书拒绝发送', stopped:''
+  }[job.deliveryIssue];
+  const delivery = {
+    ready:'待投递', sending:'投递中', sent:'已投递', expired:'投递已到期',
+    unknown:'投递待核对', unsent:failure?'未发送（'+failure+'）':'未发送'
+  }[job.delivery] || (job.deliveryUnknown?'投递待核对':'');
+  return [job.accepted && '已验收', delivery, job.state==='cancelled' && '已关闭'].filter(Boolean).join(' · ');
 }
 
 export function mayExtend(job) {
@@ -80,6 +92,7 @@ export function policySummary(row) {
   if (!row) return '';
   const reason = {
     'before-mode':'创建时未启用当前 Full Access', changed:'设备模式已更改',
+    'receipt-timeout':'设备回执超时，后续自动批准已停止',
     expired:'审批已过期', unconfirmed:'设备回执未确认', conflict:'设备回执冲突，请核对',
     rejected:'操作被拒绝', cancelled:'操作已取消', unavailable:'审批通道不可用', revoked:'后续授权已撤销'
   }[row.reason];
@@ -92,14 +105,17 @@ export function policySummary(row) {
 
 export function dependencyLabel(job) {
   const parent = job.dependency;
-  if (!parent || parent.accepted || job.state !== 'queued') return '';
+  if (!parent || parent.accepted) return '';
+  if (parent.blocked) return '前项无法验收';
+  if (job.state !== 'queued') return '';
   if (parent.canAccept) return '待验收前项';
   if (['expired', 'paused', 'cancelled', 'unknown'].includes(parent.state)) return '前项待核对';
   return '等待前项验收';
 }
 
 export function canSelectParent(job) {
-  return ordinaryJob(job) && job.verifiable!==false && !job.accepted && !['cancelled','unknown'].includes(job.state) &&
+  return ordinaryJob(job) && !job.dependency?.blocked &&
+    (!['paused','expired'].includes(job.state)||job.canExtend!==false||job.execution==='reported') && job.verifiable!==false && !job.accepted && !['cancelled','unknown'].includes(job.state) &&
     !['needs_review','failed','needs_approval','needs_input'].includes(job.execution);
 }
 
@@ -110,8 +126,10 @@ function cancellation(row) {
 }
 
 export function receiptTone(row) {
-  if (row.conflictAt != null || row.expired || row.nearDeadline || row.reminder === 'failed') return 'warn';
+  if (row.conflictAt != null || row.expired || row.nearDeadline || ['failed','unconfirmed'].includes(row.reminder)) return 'warn';
   if (cancellation(row) === 'cancelled-before-decision') return 'neutral';
+  if (['step','task'].includes(row.decision) && row.outcome === 'allowed-once' && row.grantActivated !== true)
+    return row.grantActivated === false ? 'warn' : 'neutral';
   return row.outcome === 'allowed-once' && row.decision !== 'reject' ? 'ok' : 'warn';
 }
 
@@ -120,11 +138,15 @@ export function receiptStatus(row) {
   if (cancellation(row) === 'cancelled-before-decision') return '任务已取消 · 本次申请未审批，无需处理';
   if (cancellation(row) === 'cancelled-legacy') return '任务已取消，无需补批 · 旧记录无法确认是否授权';
   const {outcome, decision} = row;
-  const timing = row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '';
-  const source = {full:'Full Access 自动批准', auto:'已自动允许', task:'已授权常规编辑',
-    step:'已授权本步', once:'已提交单次允许', reject:'已提交拒绝'}[decision];
+  const timing = (row.receiptExpired ? '设备回执超时 · ' : row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '') +
+    (row.lateAt != null ? '迟到回执 · ' : '');
+  const scope = {step:'本步授权', task:'常规编辑授权'}[decision];
+  const source = scope ? scope + (row.grantActivated === true ? '曾生效' :
+    row.grantActivated === false ? '未生效' : '是否生效未知') :
+    {full:'Full Access 自动批准', auto:'已自动允许', once:'已提交单次允许', reject:'已提交拒绝'}[decision];
   if (outcome === 'allowed-once') {
-    if (decision === 'reject') return '已提交拒绝，但设备报告允许，请核对执行结果';
+    if (decision === 'reject') return timing + '已提交拒绝，但设备报告允许，请核对执行结果';
+    if (scope) return timing + '已允许一次 · ' + source + (row.receiptExpired ? '，请核对执行结果' : '');
     return timing + (decision === 'once' || !source ? '已允许一次' : source);
   }
   const result = {rejected:'已拒绝', cancelled:'审批已撤销', unavailable:'审批不可用'}[outcome];

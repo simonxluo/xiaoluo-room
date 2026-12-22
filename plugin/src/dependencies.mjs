@@ -24,14 +24,34 @@ export const dependencyReady=`NOT EXISTS (
     AND NOT EXISTS (SELECT 1 FROM job_acceptance a WHERE a.job=d.parent)
 )`;
 
-export function addDependency(q,job,parent){
+// Walk only outstanding dependencies. An accepted ancestor may legitimately
+// have been closed or pruned after acceptance.
+function impossible(q,parent){
+  const visited=new Set();
+  while(parent){
+    if(visited.has(parent))return true;
+    visited.add(parent);
+    if(q.one('SELECT 1 FROM job_acceptance WHERE job=?',parent))return false;
+    const j=q.get(parent);
+    if(!j||j.state==='cancelled')return true;
+    if(j.result)return !receipt(q,j);
+    if(j.state==='unknown'||(['expired','paused'].includes(j.state)&&!q.canExtend(j)))return true;
+    parent=q.one('SELECT parent FROM job_dependencies WHERE job=?',parent)?.parent;
+  }
+  return false;
+}
+export function blockedByParent(q,id){
+  return impossible(q,q.one('SELECT parent FROM job_dependencies WHERE job=?',id)?.parent);
+}
+
+export function checkDependency(q,job,parent){
   const j=q.get(parent);
   requireThat(j && parent!==job && !j.diagnostic && !q.quick(parent) && j.state!=='cancelled' &&
     !q.one('SELECT 1 FROM step_reports WHERE id=? AND step=? AND outcome IS NOT NULL',parent,j.step),
     'invalid prerequisite');
   // Legacy deliveries and mixed outputs may lack a usable execution receipt.
   if(j.result)requireThat(receipt(q,j),'no verifiable result');
-  q.run('INSERT INTO job_dependencies(job,parent) VALUES (?,?)',job,parent);
+  requireThat(!q.one('SELECT 1 FROM job_acceptance WHERE job=?',parent)&&!impossible(q,parent),'invalid prerequisite');
 }
 
 function receipt(q,j){
@@ -73,9 +93,11 @@ export function dependencyView(q,parent,verified,job){
   if(parent){
     const j=q.get(parent);
     const accepted=!!q.one('SELECT 1 FROM job_acceptance WHERE job=?',parent);
+    const blocked=!accepted && ['queued','expired'].includes(job.state) && impossible(q,parent);
+    if(blocked)job.canExtend=false;
     const report=!accepted && ['queued','expired'].includes(job.state) && !job.result && receipt(q,j);
     job.dependency={id:parent,step:j?.step,state:j?.state??'archived',goal:j?.goal??'',
-      accepted,canAccept:!!report,...(report||{})};
+      accepted,blocked,canAccept:!!report,...(report||{})};
   }
   return job;
 }

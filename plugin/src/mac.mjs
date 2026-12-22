@@ -13,7 +13,7 @@ import {approvalClock} from './approval-clock.mjs';
 import { extendedApprovalWindow } from './approval-hub.mjs';
 import { macSettings } from './mac-settings.mjs';
 import { hello, runUntil, workerVersion, receiverApprovals } from './protocol.mjs';
-import { checked, report, flushReports, reconcile, save } from './reports.mjs';
+import { checked, report, flushReports, reconcile, requireNoReport, save } from './reports.mjs';
 import { prepare } from './media.mjs';
 
 async function privateKey(dir) {
@@ -142,6 +142,7 @@ async function execute(opts,job,modern,accepted) {
   const journal=phase=>save(path,{id,step,phase,expires:job.expires});
   const wrap=data=>({...data,id,step,...(modern?{protocol:3}:{})});
   const event=data=>call(wrap(data));
+  await requireNoReport(state,job);
   await journal('offered');
   const claimed=await event({op:'claim',...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
@@ -303,32 +304,42 @@ export async function listen(config,signal,connection,onReady) {
   } finally { lock.close(); }
 }
 async function receive(config,signal,connection,key,onReady) {
-  const {state,endpoint,baseUrl,output,root}=config;
+  const {state,endpoint,baseUrl}=config;
   const mode=config.runner==='headless'?'headless':connection?'host':'local';
   if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
   const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
+  await pollReceiver(config,signal,{mode,runner,call,settings,onReady});
+}
+
+export async function pollReceiver(config,signal,{mode,runner,call,settings,onReady}) {
+  const {state,output,root}=config;
   const pool=executionPool();
-  let backoff=1000,flushAt=0,recovering=false,reviewAt=0;
+  let backoff=1000,lastFlush=-Infinity,flushing,reviewAt=0,reviewing;
+  // Retry within the usual 45 s result reserve, even during a long poll,
+  // connection backoff or a serial worker's model turn. Only replay reports.
+  const interval=15000;
+  function retryReports() {
+    const now=Date.now();
+    if (signal?.aborted || flushing || (now>=lastFlush && now-lastFlush<interval)) return;
+    lastFlush=now;
+    flushing=flushReports(state,call).catch(()=>{}).finally(()=>{flushing=undefined});
+  }
+  const timer=setInterval(retryReports,interval);
+  timer.unref();
   while (!signal?.aborted) {
     try {
-      // Even when all work slots are busy the single poll remains open for
-      // a foreground question or probe. The server enforces the work cap.
-      if (signal?.aborted) break;
-      if (pool.idle && !recovering && Date.now()>=flushAt) {
-        recovering=true;
-        flushAt=Date.now()+60000;
-        void flushReports(state,call).then(async()=>{
-          if (Date.now()>=reviewAt) {
-            reviewAt=Date.now()+15*60000;
-            await reconcile(state,call);
-          }
-        }).catch(()=>{}).finally(()=>{recovering=false});
+      retryReports();
+      if (pool.idle && !reviewing && Date.now()>=reviewAt) {
+        reviewAt=Date.now()+15*60000;
+        reviewing=reconcile(state,call).catch(()=>{}).finally(()=>{reviewing=undefined});
       }
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
       const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
       if (signal?.aborted) break;
+      // Even when all work slots are busy the single poll remains open for
+      // a foreground question or probe. The server enforces the work cap.
       await once({pool,call,state,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
@@ -338,6 +349,8 @@ async function receive(config,signal,connection,key,onReady) {
       backoff=Math.min(60000,backoff*2);
     }
   }
+  clearInterval(timer);
+  await Promise.all([flushing,reviewing]);
   await pool.drain();
   await settings.drain();
 }

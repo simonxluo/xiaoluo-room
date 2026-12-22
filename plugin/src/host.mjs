@@ -10,9 +10,9 @@ import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
 import {accessPolicy} from './access.mjs';
 import {acceptParent, dependencyView, matchedReceipt} from './dependencies.mjs';
-import {dependencyLabel} from './console-view.mjs';
+import {dependencyLabel,deliveryLabel} from './console-view.mjs';
 import { approvalHub, approvalVersion } from './approval-hub.mjs';
-import { reviewRequired } from './results.mjs';
+import { resultState } from './results.mjs';
 
 function approvalPage(link) {
   if (!link) return '';
@@ -21,7 +21,6 @@ function approvalPage(link) {
   return '\n'+url.href;
 }
 
-const idle = '请先在控制台配对 Mac。';
 export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
@@ -32,6 +31,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   const bound = identity();
   const ready = () => connected() && identity() === bound;
   const q = new Queue(db);
+  q.macPaired=()=>!!q.setting('mac');
   try {
     q.tx(() => {
       const previous = q.setting('principal');
@@ -95,11 +95,22 @@ export function host({ db, root, link, server, send, principal, ready: connected
         const job = q.reserveDelivery();
         if (job) {
           delivery = true;
+          let stage='preflight';
+          const dispatch=message=>{
+            requireThat(typeof send==='function');
+            // Opaque senders may already have submitted the message on error.
+            stage='message';
+            return send({...message,onStage:next=>{stage=next}});
+          };
           try {
             if (JSON.parse(job.result).artifact) q.run('INSERT OR IGNORE INTO file_windows VALUES (?,?)',job.id,options().downloadDays);
-            const receipt = await deliver(job,{root,link,send,days:q.fileDays(job.id)});
+            const receipt = await deliver(job,{root,link,send:dispatch,days:q.fileDays(job.id)});
             q.settle(job.id,receipt);
-          } catch { q.settle(job.id,null); }
+          } catch (err) {
+            const issue=stage==='message'?(err?.providerRejected?'rejected':null):
+              stage==='preflight' && err?.code==='ENOENT'?'missing':stage;
+            q.settle(job.id,null,issue);
+          }
           finally { delivery = false; signal(); }
         }
       }
@@ -115,13 +126,12 @@ export function host({ db, root, link, server, send, principal, ready: connected
 
   function create({id, target, goal, minutes, diagnostic, quick=false, after}) {
     requireThat(ready());
-    requireThat(q.setting('mac') || target === 'server',idle);
-    if (quick) requireThat(online() && poolCapable(worker) && worker.executorReady && target==='mac','quick unavailable');
     const key=hash(id).slice(0,32);
     const first=!q.one('SELECT 1 FROM roots WHERE id=?',key);
+    if(!first && minutes==null)minutes=q.one('SELECT minutes FROM submissions WHERE id=?',key)?.minutes;
     const job = q.create({id:key, target, goal,after,
       quick,minutes:diagnostic||quick?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:quick?0:options().handoffs},
-      {rejectUnresolved:true});
+      {rejectUnresolved:true,quickAvailable:!quick || (online() && poolCapable(worker) && worker.executorReady)});
     if (job.state==='archived') return job;
     signal();
     return {...job,first};
@@ -147,7 +157,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const policy=prefs.state(worker);
       const limit=policy.meetingMac?options().hourlyLimit:60;
       const pause=policy.meetingMac?options().pauseMinutes:5;
-      if (last&&at-last<pause*60000) return {notified:false};
+      if (last&&at-last<pause*60000) return {notified:false,suppressed:true};
       q.set(key,String(at));
       const receipt=await send({id:hash('mac-room-limit:'+at).slice(0,32),msg_type:'text',content:{text:'⚠️ Mac 房间助手：过去一小时已尝试发言 '+limit+' 次，第 '+(limit+1)+' 次被拦截。已暂停自动发言和点名唤醒 '+pause+' 分钟。手动聊天和签名任务不受影响。'}});
       return {notified:!!receipt};
@@ -275,8 +285,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
     }
     if (op === 'pair' || op === 'unpair') {
       q.tx(()=>{
-        requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
-        q.set('mac',op==='pair' ? (publicKey(value),value) : '');
+        requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"),
+          '请先完成或关闭未结束的任务，再变更 Mac 配对。');
+        const next=op==='pair' ? (publicKey(value),value) : '';
+        if(q.setting('mac')!==next){
+          q.run("INSERT OR IGNORE INTO retired_probes SELECT id FROM jobs WHERE diagnostic=1 AND target='mac'");
+        }
+        q.set('mac',next);
         settings.clear(); prefs.clear(); access.reset();
       });
       lastPoll=0; worker=undefined; signal();
@@ -293,7 +308,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
       requireThat(op==='newAfter'?typeof data.after==='string':data.after===undefined);
       const diagnostic = op === 'probe';
       const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic,quick:data.quick,after:data.after});
-      requireThat(job.state!=='archived','request already handled');
+      if(job.state==='archived'){
+        const record=q.one('SELECT accepted FROM submissions WHERE id=?',job.id);
+        requireThat(record?.accepted===1,'request refused or unknown');
+        return '原提交已受理，任务已归档。';
+      }
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
     q.control(value,step,op);
@@ -310,6 +329,10 @@ export function host({ db, root, link, server, send, principal, ready: connected
   }
   return {
     owner,device,create,options,
+    requestMinutes(id,target){
+      requireThat(ready());
+      return q.one('SELECT minutes FROM submissions WHERE id=?',hash(id).slice(0,32))?.minutes??options()[target+'Minutes'];
+    },
     preferences(){
       requireThat(ready());
       return {...prefs.state(online()?worker:null),online:online(),paired:!!q.setting('mac'),
@@ -320,6 +343,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const matches=q.db.prepare("SELECT * FROM jobs WHERE diagnostic=0 AND id LIKE ? LIMIT 2").all(prefix+'%');
       if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
       const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
+      const issue=q.pairingIssue(j);
+      if (issue) return head+' · '+issue+'。';
       if (j.state==='queued') {
         const parent=q.one('SELECT parent FROM job_dependencies WHERE job=?',j.id)?.parent;
         const waiting=dependencyLabel(dependencyView(q,parent,false,j));
@@ -328,23 +353,31 @@ export function host({ db, root, link, server, send, principal, ready: connected
       if (!j.result) return head+' · '+({running:j.progress||'执行中',queued:'等待领取',cancelled:'已关闭',
         paused:j.progress||'已暂停',expired:'已到期',unknown:'执行结果待核对'}[j.state]||'暂无结果')+'，尚无可校验的结果。';
       const {text}=JSON.parse(j.result);
-      if (!q.quick(j.id) && reviewRequired(text))
-        return head+' · 结果待核对，'+(j.state==='done'&&j.receipt?'已投递':'投递未确认')+
+      const deliveryIssue=q.one('SELECT reason FROM delivery_failures WHERE id=?',j.id)?.reason;
+      const result=resultState({...j,quick:q.quick(j.id),deliveryIssue});
+      const delivery=deliveryLabel({...result,state:j.state,deliveryIssue});
+      if (result.execution==='needs_review')
+        return head+' · 结果待核对，'+delivery+
           '。请核对原设备记录，未自动重跑。\n'+text.slice(0,400);
       const step=matchedReceipt(q,j);
       if (!step)
-        return head+' · 缺少匹配的执行回执，无法校验。';
+        return head+' · 缺少匹配的执行回执，无法校验。'+delivery+'。';
       const accepted=q.one('SELECT 1 FROM job_acceptance WHERE job=? AND step=? AND digest=?',j.id,step.step,step.digest);
-      return head+' · 结果与执行回执一致，'+(j.state==='done'&&j.receipt?'已投递':'投递未确认')+
-        (accepted?'。前项已验收。\n':'。仅核对回执，内容正确性仍需核对。\n')+text.slice(0,400)+(text.length>400?'…':'');
+      const detail=accepted?'前项已验收。':result.delivery==='unsent'?'系统不会自动重发。':'仅核对回执，内容正确性仍需核对。';
+      return head+' · 结果与执行回执一致，'+delivery+'。'+detail+'\n'+text.slice(0,400)+(text.length>400?'…':'');
     },
     approvalState:()=>approvalState(),
+    approvalHistoryFor(query){
+      requireThat(ready());
+      return approvals.historyFor(query);
+    },
     download:(id,res,method)=>{
       requireThat(ready());
       return download(root,q.get(id),res,method,q.fileDays(id));
     },
-    state() {
+    state(pin=null) {
       requireThat(ready());
+      requireThat(pin===null||typeof pin==='string'&&/^[a-f0-9]{32}$/.test(pin));
       const key = q.setting('mac');
       const contact = online(), resources = capacity();
       const dispatch = {
@@ -352,7 +385,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
           worker.executorReady?'ready':'waiting'),
         server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
       };
-      const jobs=q.recent().map(({result,...j})=>{
+      const jobs=q.recent(pin).map(({result,...j})=>{
         const output = result && JSON.parse(result);
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};

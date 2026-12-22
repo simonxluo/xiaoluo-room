@@ -22,8 +22,15 @@ export function resultState(job) {
   if (result) {
     const {text}=JSON.parse(result);
     execution=!quick && !diagnostic && reviewRequired(text)?'needs_review':'reported';
-    if (!diagnostic) delivery=state==='done'?'sent':state;
+    if (!diagnostic) {
+      // Closing a task does not settle an earlier message attempt. With no
+      // record of a definite failure, legacy closed results stay uncertain.
+      // Legacy owner projections omit receipt entirely. A full database row
+      // with an explicitly empty receipt does not prove delivery.
+      if (state==='done') delivery=job.receipt===undefined || job.receipt?'sent':'unknown';
+      else delivery=job.deliveryIssue?'unsent':state==='cancelled'?'unknown':state;
+    }
     if (!diagnostic && !quick && execution==='reported') verification='pending';
   }
-  return {execution,delivery,verification};
+  return {execution,delivery,verification,deliveryUnknown:delivery==='unknown'};
 }

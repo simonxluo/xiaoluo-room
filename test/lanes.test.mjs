@@ -318,3 +318,13 @@ test('delivery uncertainty and active diagnostics do not gate a fresh direct req
   assert.equal(q.offer('mac','work').id,id(3));
   assert.equal(q.reserveDelivery(),undefined);
 });
+
+test('newer failed probe and previous self-check survive a full active window',t=>{
+  const {q,clock}=memory(t);
+  const options=q.options();q.options=()=>({...options,taskHistory:1});
+  q.create(probe(1));q.transition('mac',claim(1,'diagnostic'));
+  q.submit('mac',finish(1));clock.now++;
+  q.create(probe(2));clock.now+=610000;q.sweep();
+  q.create(job(3));const jobs=q.recent().filter(j=>j.diagnostic);
+  assert.deepEqual(jobs.map(x=>x.state),['cancelled','done']);
+});

@@ -1,7 +1,7 @@
 import { safeText } from './privacy.mjs';
 import { reviewRequired, resultState } from './results.mjs';
 import {accessPolicy} from './access.mjs';
-import {dependencySchema,dependencyReady,addDependency,dependencyView} from './dependencies.mjs';
+import {dependencySchema,dependencyReady,checkDependency,dependencyView,blockedByParent} from './dependencies.mjs';
 import { chmodSync, openSync, closeSync, constants, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,15 @@ const day = 86400000;
 const active = "('queued','running','ready','sending')";
 const pending = "('queued','running','ready','sending','paused','expired','unknown')";
 const reviewReason='结果待核对，请检查设备记录，不会自动重跑';
+const unpairedReason='Mac 未配对，无法交接。请核对已完成的操作，关闭任务后配对并重新提交';
+const unpairedHandoff={error:unpairedReason,unpaired:true};
+const submissionHints=new Map([
+  ['queue full','任务队列已满，本次未排队。请等有空位后重新提交。'],
+  ['rate limited','已达到每分钟的任务上限，本次未排队。请稍后重新提交。'],
+  ['diagnostic pending','已有连接检查在进行，本次未排队。请查看原检查的进度。'],
+  ['quick unavailable','快问需要 Mac 接收器 2.6 以上在线且执行器就绪，本次未排队。'],
+  ['请先在控制台配对 Mac。','Mac 尚未配对，本次未排队。请先在控制台的双机协作中配对 Mac。']
+]);
 export class DispatchHeld extends Error {
   constructor(target, id) {
     super(`${target==='mac'?'Mac':'服务器'} 任务 ${id.slice(0,8)} 的执行结果待核对。本次请求未排队，请核对后再提交。`);
@@ -34,6 +43,7 @@ export class Queue {
   constructor(path, clock = Date.now) {
     this.now = clock;
     this.limit = () => 1;
+    this.macPaired = () => true;
     this.options=()=>({maxJobs:12,jobsPerMinute:6,extendMinutes:10,taskHistory:16});
     if (path !== ':memory:') {
       const dir = statSync(dirname(path));
@@ -60,7 +70,11 @@ export class Queue {
   #migrate() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS quick_jobs (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS retired_probes (id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS file_windows (id TEXT PRIMARY KEY, days INTEGER NOT NULL);
+      -- Only definitive failures. Older hosts and interrupted sends give us
+      -- no evidence that the provider did not receive a message.
+      CREATE TABLE IF NOT EXISTS delivery_failures (id TEXT PRIMARY KEY, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, goal TEXT NOT NULL,
         target TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,
@@ -73,6 +87,8 @@ export class Queue {
       CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, until_ms INTEGER);
       CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY,v TEXT);
       CREATE TABLE IF NOT EXISTS roots (id TEXT PRIMARY KEY, origin TEXT);
+      -- roots alone cannot distinguish a refused request from a pruned job.
+      CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, minutes INTEGER NOT NULL, accepted INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS job_limits (id TEXT PRIMARY KEY, handoffs INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS job_access (job TEXT PRIMARY KEY,device TEXT NOT NULL,
         revision INTEGER NOT NULL,eligible INTEGER NOT NULL);
@@ -151,7 +167,9 @@ export class Queue {
     this.run('DELETE FROM worker_contact WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM step_reports WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM quick_jobs WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM retired_probes WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM file_windows WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM delivery_failures WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM job_limits WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM job_access WHERE job NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM job_dependencies WHERE job NOT IN (SELECT id FROM jobs)');
@@ -162,13 +180,12 @@ export class Queue {
     this.run("UPDATE jobs SET state='unknown',updated=? WHERE state='sending' OR (target='server' AND state='running')", this.now());
     this.sweep();
   }
-  #capacity(target, diagnostic) {
+  #capacityIssue(target, diagnostic) {
     if (diagnostic) {
-      requireThat(!this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state IN ${active}`, target),
-        'diagnostic pending');
-    } else {
-      requireThat(this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n < this.options().maxJobs, 'queue full');
-    }
+      if (this.one(`SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state IN ${active}`,target))
+        return 'diagnostic pending';
+    } else if (this.one(`SELECT count(*) n FROM jobs WHERE diagnostic=0 AND state IN ${active}`).n >= this.options().maxJobs)
+      return 'queue full';
   }
   // The owner view and claims use the same fence, independently of the history window.
   quick(id) {return !!this.one('SELECT 1 FROM quick_jobs WHERE id=?',id)}
@@ -193,7 +210,7 @@ export class Queue {
     return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued,
       ...(this.limit(target)>1 || this.running(target)>1 ? {running:this.running(target),limit:this.limit(target)} : {})};
   }
-  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4, quick = false, after }, {rejectUnresolved=false}={}) {
+  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4, quick = false, after }, {rejectUnresolved=false,quickAvailable=true}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
     requireThat(Number.isSafeInteger(minutes) && minutes>=10 && minutes<=720 && typeof diagnostic === 'boolean');
     requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
@@ -210,19 +227,29 @@ export class Queue {
       }
       const now = this.now();
       this.sweep();
+      if (after) checkDependency(this,id,after);
+      // Only explicit host refusals commit a digest. Malformed requests and
+      // infrastructure failures still roll back, as do direct Queue errors.
+      const refuse=error=>{
+        if (!rejectUnresolved) throw error;
+        this.run('INSERT INTO roots VALUES (?,?)',id,origin);
+        this.run('INSERT INTO submissions VALUES (?,?,0)',id,minutes);
+        if (submissionHints.has(error.message)) error.submissionHint=submissionHints.get(error.message);
+        return error;
+      };
+      if (target==='mac' && !this.macPaired()) return refuse(Error('请先在控制台配对 Mac。'));
+      if (quick && !quickAvailable) return refuse(Error('quick unavailable'));
       if (rejectUnresolved && !diagnostic) {
         const blocker = this.blocker(target,now);
-        if (blocker?.status==='review') {
-          // Commit ONLY the deduplication digest. A delayed webhook replay after
-          // manual reconciliation must never turn a refusal into an execution.
-          this.run('INSERT INTO roots VALUES (?,?)', id, origin);
-          return new DispatchHeld(target,blocker.id);
-        }
+        if (blocker?.status==='review') return refuse(new DispatchHeld(target,blocker.id));
       }
-      this.#capacity(target, diagnostic);
-      requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < this.options().jobsPerMinute, 'rate limited');
+      const issue=this.#capacityIssue(target,diagnostic);
+      if (issue) return refuse(Error(issue));
+      if (this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n >= this.options().jobsPerMinute)
+        return refuse(Error('rate limited'));
       this.run('INSERT INTO roots VALUES (?,?)', id, origin);
-      if(after)addDependency(this,id,after);
+      this.run('INSERT INTO submissions VALUES (?,?,1)',id,minutes);
+      if(after)this.run('INSERT INTO job_dependencies(job,parent) VALUES (?,?)',id,after);
       if(!quick && !diagnostic){
         // Snapshot in the creation transaction, even when the first step is
         // on the server. Queue order, extension and handoff cannot amend it.
@@ -230,18 +257,20 @@ export class Queue {
         this.run('INSERT INTO job_access(job,device,revision,eligible) VALUES (?,?,?,?)',id,p.device,p.revision,+(p.mode==='full'));
       }
       if (quick) this.run('INSERT INTO quick_jobs VALUES (?)',id);
-      if (handoffs < 4) this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
+      // Only pre-upgrade jobs without a grant can reset their budget on renewal.
+      this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
       this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
         VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
       this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
       return this.get(id);
     });
-    if (result instanceof DispatchHeld) throw result;
+    if (result instanceof Error) throw result;
     return result;
   }
   // Peek does not consume a job. A worker persists the offer locally before claim.
   offer(target, lane = 'any') {
     requireThat(device(target) && ['any','work','diagnostic','quick'].includes(lane));
+    if (target === 'mac' && !this.macPaired()) return null;
     const now = this.now();
     // A completed result with an unknown delivery receipt is not a running operation.
     // Only an explicit diagnostic request can pass an unresolved execution.
@@ -293,7 +322,9 @@ export class Queue {
       // Legacy v2 finish also needs a record to prevent an unsafe extension.
       if (!quick && !j.diagnostic && (op==='finish'||op==='handoff'||op==='needs_input') && reviewRequired(text))
         outcome='needs_review';
-      if (record || outcome==='needs_review') {
+      // Keep the original target and step. A later pairing must never inherit this report.
+      if (!outcome && op==='handoff' && target==='server' && !this.macPaired()) outcome='unpaired';
+      if (record || outcome) {
         const digest = hash(JSON.stringify([target, op, text, artifact]));
         const prior = this.one('SELECT digest FROM step_reports WHERE id=? AND step=?', id, step);
         if (prior) {
@@ -318,7 +349,7 @@ export class Queue {
       } else {
         requireThat(j.state === 'running', 'not running');
         if (outcome) {
-          const reason=outcome==='needs_review'?reviewReason:outcomes[outcome];
+          const reason=outcome==='needs_review'?reviewReason:outcome==='unpaired'?unpairedReason:outcomes[outcome];
           this.run("UPDATE jobs SET state='paused',progress=?,note=?,updated=? WHERE id=?", reason, text, now, id);
         } else if (op === 'progress') {
           requireThat(validText(text, 160));
@@ -345,30 +376,51 @@ export class Queue {
       return this.get(id).state;
     });
   }
+  #renewal(j) {
+    if (!['expired','paused'].includes(j.state)) return {error:'invalid request'};
+    if (this.#mixedDelivery(j)) return {error:'result needs review'};
+    const outcome = j.outcome === undefined
+      ? this.one('SELECT outcome FROM step_reports WHERE id=? AND step=?',j.id,j.step)?.outcome : j.outcome;
+    if (outcome) return outcome==='unpaired' ? unpairedHandoff : {error:'close and resubmit'};
+    const paused = j.state === 'paused';
+    const target = paused ? (j.target === 'mac' ? 'server' : 'mac') : j.target;
+    // Renewing an existing result resumes delivery only. No device can claim it.
+    if (!j.result && target === 'mac' && !this.macPaired()) return unpairedHandoff;
+    const budget = j.budget === undefined
+      ? this.one('SELECT handoffs FROM job_limits WHERE id=?',j.id)?.handoffs ?? null : j.budget;
+    const legacy = budget === null;
+    const before = j.left_count;
+    const after = legacy ? 4 : Math.min(budget,before) - Number(paused);
+    if (after < 0) return {error:'handoff limit reached'};
+    return {target, renewal:{before,after,legacy}};
+  }
+  canExtend(j) { return !!this.#renewal(j).renewal; }
+  pairingIssue(j,plan=this.#renewal(j)) {
+    if (plan.unpaired || (!j.result && j.target==='mac' && j.state==='queued' && !this.macPaired()))
+      return unpairedReason;
+  }
   control(id, step, op) {
     return this.tx(() => {
       this.sweep();
       const j = this.get(id);
       requireThat(j && j.step === step && !['sending','done','cancelled'].includes(j.state));
       if (op === 'cancel') {
+        if (j.result && ['ready','expired'].includes(j.state))
+          this.run("INSERT INTO delivery_failures VALUES (?,'stopped')",id);
         this.run("UPDATE jobs SET state='cancelled',updated=? WHERE id=?", this.now(), id);
       } else {
         requireThat(op === 'extend' && ['expired','paused'].includes(j.state));
-        requireThat(!this.#mixedDelivery(j),'result needs review');
-        requireThat(!this.one('SELECT 1 FROM step_reports WHERE id=? AND step=? AND outcome IS NOT NULL',id,step),
-          'close and resubmit');
-        const target = j.state === 'expired' ? j.target : j.target === 'mac' ? 'server' : 'mac';
+        requireThat(!blockedByParent(this,id),'unavailable prerequisite');
+        const {target,renewal,error} = this.#renewal(j);
+        requireThat(renewal,error);
         if (!j.result && !j.diagnostic) {
           const blocker = this.blocker(target);
           if (blocker?.status==='review') throw new DispatchHeld(target,blocker.id);
         }
-        this.#capacity(target,j.diagnostic);
-        // Only legacy grants reset on extension. Resuming a paused handoff costs one transfer.
-        const limit = this.one('SELECT handoffs FROM job_limits WHERE id=?',id);
-        const remaining = limit ? Math.min(limit.handoffs,j.left_count) - Number(j.state === 'paused') : 4;
-        requireThat(remaining >= 0,'handoff limit reached');
+        const issue=this.#capacityIssue(target,j.diagnostic);
+        requireThat(!issue,issue);
         this.run(`UPDATE jobs SET state=?,target=?,step=step+1,left_count=?,progress='',
-          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, remaining, this.now()+this.options().extendMinutes*60000, this.now(), id);
+          expires=?,updated=? WHERE id=?`, j.result ? 'ready' : 'queued', target, renewal.after, this.now()+this.options().extendMinutes*60000, this.now(), id);
       }
     });
   }
@@ -393,36 +445,60 @@ export class Queue {
       return j;
     });
   }
-  settle(id, receipt) {
-    requireThat(this.run("UPDATE jobs SET state=?,receipt=?,updated=? WHERE id=? AND state='sending'",
-      receipt ? 'done' : 'unknown', receipt || null, this.now(), id) === 1);
+  settle(id, receipt, issue=null) {
+    this.tx(()=>{
+      requireThat(this.run("UPDATE jobs SET state=?,receipt=?,updated=? WHERE id=? AND state='sending'",
+        receipt ? 'done' : 'unknown', receipt || null, this.now(), id) === 1);
+      if (issue) {
+        requireThat(!receipt && ['missing','preflight','prepare','upload','rejected'].includes(issue));
+        this.run('INSERT INTO delivery_failures VALUES (?,?)',id,issue);
+      }
+    });
   }
   fileDays(id) { return this.one('SELECT days FROM file_windows WHERE id=?',id)?.days??7; }
-  recent() {
-    // Reserve space for each device's latest probe, without pinning old probes
-    // above newer results. Do lookups only for the selected display window.
+  recent(pin=null) {
+    // A pending handoff blocks pairing. Keep a close action reachable even when
+    // the ordinary window is full, including orphaned work from an older host.
+    const unpaired = !this.macPaired() && this.one(`SELECT id FROM jobs j
+      WHERE (target='mac' AND state IN ('queued','expired') AND result IS NULL)
+        OR (target='server' AND state='paused' AND EXISTS
+          (SELECT 1 FROM step_reports WHERE id=j.id AND step=j.step AND outcome='unpaired'))
+      ORDER BY updated,rowid LIMIT 1`);
+    // A previous device's self-check is not evidence about its replacement.
+    // Keep diagnostic rows out of the normal history budget.
     return this.db.prepare(`WITH visible AS (
-      SELECT rowid AS slot FROM jobs ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)
-        OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 GROUP BY target)) DESC,
+      SELECT rowid AS slot FROM jobs WHERE diagnostic=0 ORDER BY
+        (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,
         state IN ${pending} DESC,updated DESC,rowid DESC LIMIT ?
       )
       SELECT id,step,target,goal,state,progress,expires,updated,diagnostic,result,note,left_count,
-      id IN quick_jobs AS quick,
+      id IN quick_jobs AS quick,COALESCE(receipt<>'',0) AS receipt,
+      (SELECT reason FROM delivery_failures WHERE id=j.id) AS deliveryIssue,
       (SELECT at FROM worker_contact WHERE id=j.id AND step=j.step) AS heartbeatAt,
       (SELECT late_at FROM step_reports WHERE id=j.id AND step=j.step) AS lateEvidenceAt,
       (SELECT outcome FROM step_reports WHERE id=j.id AND step=j.step) AS outcome,
       (SELECT parent FROM job_dependencies WHERE job=j.id) AS predecessor,
       EXISTS (SELECT 1 FROM job_acceptance WHERE job=j.id) AS verified,
       (SELECT handoffs FROM job_limits WHERE id=j.id) AS budget
-      FROM jobs j WHERE rowid IN (SELECT slot FROM visible)
-      ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,updated DESC,rowid DESC`).all(this.options().taskHistory)
-      .map(({note, left_count, budget, predecessor, verified, ...j}) => dependencyView(this,predecessor,verified,{
-        ...j,
-        ...resultState(j),
-        deliveryUnknown:j.state === 'unknown' && j.result !== null,
-        outcomeNote:j.outcome ? note.slice(0,400) : null,
-        canExtend:(j.state === 'expired' && !this.#mixedDelivery(j)) ||
-          (j.state === 'paused' && !j.outcome && (budget === null || Math.min(budget,left_count)>0))
-      }));
+      FROM jobs j WHERE id NOT IN retired_probes AND (rowid IN (SELECT slot FROM visible) OR id IN (?,?,?,?)
+        OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 GROUP BY target)
+        OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 AND state='done' GROUP BY target)
+        OR rowid IN (SELECT max(rowid) FROM jobs WHERE diagnostic=1 AND state='done'
+          AND target='mac' AND instr(result,'自检通过')>0))
+      ORDER BY (state IN ${active} OR (state='unknown' AND result IS NULL)) DESC,updated DESC,rowid DESC`).all(this.options().taskHistory,
+        this.blocker('mac')?.id??null,this.blocker('server')?.id??null,unpaired?.id??null,pin)
+      .map(row => {
+        const {note, left_count, budget, predecessor, verified, receipt, ...j} = row;
+        const plan = this.#renewal(row);
+        const job = dependencyView(this,predecessor,verified,{
+          ...j,
+          ...resultState(row),
+          outcomeNote:j.outcome ? note.slice(0,400) : null,
+          canExtend:!!plan.renewal,
+          progress:this.pairingIssue(row,plan) || j.progress
+        });
+        if (job.canExtend) job.renewal=plan.renewal;
+        return job;
+      });
   }
 }

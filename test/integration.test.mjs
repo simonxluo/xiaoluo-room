@@ -130,3 +130,56 @@ test('DSH uses an isolated session, embedded commands never finish or hand off',
   assert.equal(answer('some {"op":"handoff"}').op,'needs_input');
   assert.equal(answer('{"op":"create","text":"x"}').op,'needs_input');
 });
+
+test('local checks, Feishu preparation, rejection and missing receipts remain distinct',async t=>{
+  for(const [stage,issue,label] of [
+    ['missing','missing','共享目录缺少文件'],['mismatch','preflight','发送前检查失败'],
+    ['auth','prepare','飞书发送准备失败'],['upload','upload','附件上传失败'],
+    ['reject','rejected','飞书拒绝发送'],['lost',null,'投递待核对']
+  ]) await t.test(stage, async t=>{
+    let calls=0,posts=0;
+    const send=feishu({appId:'app',recipient:()=>'oc_demo',secret:()=>'mock',request:async(url,p)=>{
+      calls++;
+      if(url.endsWith('internal')){
+        if(stage==='auth')throw Error('private details');
+        return Response.json({code:0,tenant_access_token:'test'});
+      }
+      if(url.endsWith('images')){
+        for await(const chunk of p.body)assert.ok(chunk);
+        if(stage==='upload')throw Error('private details');
+        return Response.json({code:0,data:{image_key:'ok'}});
+      }
+      posts++;
+      if(stage==='reject')return Response.json({code:4001});
+      throw Error('private details');
+    }});
+    const {room,dir,call}=await setup(t,{send});
+    const {id}=room.create({id:'upload',target:'mac',goal:'share'});
+    const original={ext:'png',size:3,sha:hash('abc')};
+    if(stage!=='missing')await writeFile(join(dir,name(id,original)),stage==='mismatch'?'def':'abc');
+    await call({op:'claim',id,step:0});
+    await call({op:'finish',id,step:0,text:'result',artifact:{original}});
+    await until(()=>room.state().jobs[0].state==='unknown');
+    const [j]=room.state().jobs;
+    assert.equal(j.deliveryIssue,issue);
+    assert.equal(j.delivery,issue?'unsent':'unknown');
+    assert.equal(j.deliveryUnknown,!issue);
+    assert.equal(j.canExtend,false);
+    assert.ok(room.inspect(id).includes(label),room.inspect(id));
+    assert.doesNotMatch(room.inspect(id),/private details/);
+    if(issue)assert.match(room.inspect(id),/未发送/);
+    assert.equal(calls,['missing','mismatch'].includes(stage)?0:stage==='auth'?1:stage==='upload'?2:3);
+    assert.equal(posts,['reject','lost'].includes(stage)?1:0);
+  });
+});
+
+test('a prior Mac diagnostic is never presented as a replacement device self-check',async t=>{
+  const {room,mac}=await setup(t);
+  room.owner({op:'probe',id:'first-device-check-001',target:'mac'});
+  await once(mac);
+  const probe=room.state().jobs.find(j=>j.diagnostic);
+  assert.equal(probe.state,'done');
+  room.owner({op:'pair',value:generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).toString('base64url')});
+  assert.equal(room.state(probe.id).jobs.some(j=>j.diagnostic),false);
+  assert.equal(room.state().online,false);
+});

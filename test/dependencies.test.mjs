@@ -222,3 +222,34 @@ test('same-tick Full Access applies only to newly created work on the actual Hos
     room.owner({op:'cancel',value:job.id,step:0});
   }
 });
+
+test('an impossible ancestor stops descendants and cannot attract new children or renewals',()=>{
+  let now=1000;
+  const q=new Queue(':memory:',()=>now);
+  try{
+    const parent=q.create(task({handoffs:0})),child=q.create(task({after:parent.id})),leaf=q.create(task({after:child.id}));
+    claim(q,parent);end(q,parent,'handoff','carry over');
+    for(const j of [parent,child,leaf])assert.throws(()=>q.create(task({after:j.id})),/prerequisite/);
+    assert.equal(dep(q,child).blocked,true);
+    q.control(parent.id,0,'cancel');
+    assert.equal(dep(q,leaf).blocked,true);
+    now+=610000;q.sweep();
+    assert.throws(()=>q.control(child.id,0,'extend'),/prerequisite/);
+    assert.equal(q.recent().find(r=>r.id===child.id).canExtend,false);
+    q.control(leaf.id,0,'cancel');q.control(child.id,0,'cancel');
+  }finally{q.close()}
+});
+
+test('both lane blockers remain reachable outside the history window',()=>{
+  const q=new Queue(':memory:');
+  try{
+    const opts=q.options();q.options=()=>({...opts,taskHistory:1});
+    for(const target of ['mac','server']){
+      const j=q.create(task({target}));
+      claim(q,j);q.submit(target,{op:'uncertain',step:0,id:j.id});
+    }
+    q.create(task());
+    const ids=q.recent().map(j=>j.id);
+    for(const target of ['mac','server'])assert.ok(ids.includes(q.dispatch(target,'offline').blockerId));
+  }finally{q.close()}
+});

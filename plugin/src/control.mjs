@@ -2,13 +2,22 @@
 import { checkRelease } from './release.mjs';
 import { workerVersion } from './protocol.mjs';
 import { DispatchHeld, hash } from './queue.mjs';
-import { dependencyLabel } from './console-view.mjs';
+import { dependencyLabel, deliveryLabel } from './console-view.mjs';
 // Only direct owner requests. Keep quoted text, advice and ambiguous chat in the normal conversation.
 export function macIntent(text) {
   const s = text.trim();
-  if (!s || s.length>2000 || /[\r\n`「『“”"]|mac\s*地址|^(?:不要|别|不用|如果|假如|为什么|怎么|如何)|(?:不要|不用|别让|别叫|别去|举例|翻译|转述|这句话)/iu.test(s)) return false;
-  return /^(?:请|麻烦|帮我|请帮我)?(?:让|叫|联系|问问|问|找|交给|转给)?(?:我的?)?(?:mac(?:端|上|上的)?(?:的)?(?:小罗)?|小罗[（(]mac[）)]|苹果电脑)(?=$|[\s，,:：。！？?]|帮|请|查|看看|在吗|在线|你|现在|能否|处理|打开|导出|生成|剪|把|发|回|跑|执行)/iu.test(s) ||
-    /^(?:请|麻烦)?(?:帮我|给我)?(?:看一下|看看|查一下|查查|检查|获取|读取|打开|导出|把|在|用|从|调取|统计|查看|找一下|发一下)(?:我[的这台]*|一下|下|这台|那台|本机|家里[的]?|公司[的]?|在|从|用|\s){0,8}(?:mac(?![a-z])|苹果电脑)/iu.test(s);
+  if (!s || s.length>2000 || /[\r\n`「『“”"'？?]|mac\s*地址|快问|如果|假如|举例|翻译|转述|这句话/iu.test(s)) return false;
+  if (/不|别|勿|暂停|暂缓|取消|停止|稍后|等等|先等|建议|解释|么|如何|何时|为何|怎样|啥|哪|多少|多久|多长|几(?:号|分|秒|时|小时|天|日|周|月|年|次|个)|是否|能否|可否|吗|嘛|呢|没有|(?:正常|异常|失败|成功|完成|了|没|出错|报错|进度|测试中|执行中|运行中|升级中|安装中)[。！!]*$/u.test(s)) return false;
+
+  // A device name alone is never a request. Require an action addressed to it
+  // or a direct action with the device as its object.
+  const body=s.replace(/^(?:请|麻烦)?\s*(?:帮我|给我|替我)?\s*/u,'');
+  const addressed=/^(?:让|叫|联系|找|交给|转给|在|用|从)?\s*(?:我的?)?\s*(?:mac(?![a-z0-9])(?:\s*(?:端|上))?(?:的?小罗)?|小罗[（(]mac[）)]|苹果电脑)\s*[，,:：]?\s*/iu.exec(body);
+  if (addressed) {
+    const action=body.slice(addressed[0].length).replace(/^(?:现在|直接|先)?\s*(?:请|麻烦)?\s*(?:帮我|给我|替我)?\s*/u,'');
+    return /^(?:检查|查看|查一下|查查|看看|看一下|看下|获取|读取|列出|打开|导出|生成|剪辑|转码|渲染|处理|整理|发送|发一下|运行|执行|测试|安装|更新|升级|备份|下载|统计|调取|找一下|把|跑|查)(?=.*[\p{L}\p{N}])/u.test(action);
+  }
+  return /^(?:看一下|看看|查一下|查查|检查|获取|读取|打开|导出|把|调取|统计|查看|找一下|发一下)(?:我[的这台]*|一下|下|这台|那台|本机|家里[的]?|公司[的]?|在|从|用|\s){0,8}(?:mac(?![a-z0-9])|苹果电脑)/iu.test(body);
 }
 // Only an explicit auto request delegates placement. Never migrate data to the
 // other environment because its peer is offline, slow, or under memory pressure.
@@ -31,26 +40,37 @@ export function describe(state, resources=false) {
   };
   const lines=[mac+' · '+lane(dispatch.mac),
     '服务器 · '+lane(dispatch.server)+(resources&&c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':'')];
-  if (state.approvals?.length) {
-    const pending=state.approvals.filter(a=>!a.choice);
-    const ids=[...new Set(state.approvals.map(a=>(a.target==='mac'?'Mac ':'服务器 ')+a.job.slice(0,8)))];
-    lines.push(ids.join('、')+' · '+(pending.length?'待审批 '+pending.length+' 项，请打开小罗控制台':'审批决定等待设备确认'));
+  const approvals=state.approvals||[];
+  const phase=a=>a.expired||a.deadline<=(state.now??Date.now())?'审批已超时':
+    a.choice?'审批决定等待设备确认':a.connected===false?'审批等待设备重连':'待审批';
+  const summary=rows=>{
+    const counts=new Map();
+    for(const row of rows)counts.set(phase(row),(counts.get(phase(row))||0)+1);
+    return [...counts].map(([key,n])=>key+' '+n+' 项').join('，');
+  };
+  const requests=item=>approvals.filter(a=>a.job===item.id&&a.target===item.target&&
+    (a.step==null||a.step===item.step));
+  if (approvals.length) {
+    const ids=[...new Set(approvals.map(a=>(a.target==='mac'?'Mac ':'服务器 ')+a.job.slice(0,8)))];
+    lines.push(ids.join('、')+' · '+summary(approvals)+(approvals.some(a=>phase(a)==='待审批')?'，请打开小罗控制台':''));
   }
   if (!resources) {
     for (const item of list.filter(j=>j.state==='running'||j.state==='queued').slice(0,8)) {
       const waiting=dependencyLabel(item);
       const progress=waiting?waiting+' '+item.dependency.id.slice(0,8):
-        state.approvals?.some(a=>a.job===item.id)?'等待审批':item.progress||label[item.state];
+        requests(item).length?summary(requests(item)):item.progress||label[item.state];
       lines.push(item.id.slice(0,8)+' · '+(item.target==='mac'?'Mac':'服务器')+' · '+progress);
     }
     const j=list[0];
     if (!j) lines.push('暂无任务。');
     else if (!['running','queued'].includes(j.state) && (dispatch[j.target].status!=='review' || j.id!==dispatch[j.target].blockerId)) {
-      const progress=state.approvals?.some(a=>a.job===j.id)?'审批处理中':
+      const progress=requests(j).length?summary(requests(j)):
         j.state==='running'||j.state==='paused' ? j.progress : '';
+      const delivery=deliveryLabel(j);
+      const result=j.execution==='needs_review'?'结果待核对':
+        !j.accepted && (j.deliveryUnknown || j.delivery==='unsent')?'已回报':'';
       lines.push('最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
-        (j.execution==='needs_review'?'结果待核对'+(j.delivery==='sent'?'，已投递':''):
-          j.deliveryUnknown?'已回报，投递待核对':(progress||label[j.state]))+'。');
+        ([result,delivery].filter(Boolean).join('，')||progress||label[j.state])+'。');
     }
   }
   return lines.join('\n');
@@ -62,11 +82,12 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   try {text=JSON.parse(m.content).text;} catch {return false;}
   if (typeof text!=='string') return false;
   const explicit=/^\/协作(?:\s|$)/.test(text);
-  const quick=/^(?:\/协作\s+|mac\s*)快问\s+([\s\S]+)$/i.exec(text.trim());
+  const question=/^(?:\/协作\s+|mac\s*)快问(?:\s*[:：]|\s)([\s\S]*)$/iu.exec(text.trim());
+  const quick=question && /[\p{L}\p{N}\p{S}]/u.test(question[1]) ? question[1].trim() : '';
   const inspect=/^\/协作\s+(?:进度|校验)\s+([0-9a-f]{8,32})\s*$/i.exec(text);
   const info=/^\/协作\s+(状态|资源)\s*$/.exec(text);
-  const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:在吗|在线吗|是否在线|状态|任务进度|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
-  const route=!explicit && natural===true && room?.options?.().naturalMac!==false && !m.parent_id && !m.root_id && (status || quick || macIntent(text));
+  const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:现在|目前)?\s*(?:在吗|(?:是否|是不是)\s*在线吗?|在线吗|状态|任务进度(?:怎么样了?)?|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
+  const route=!explicit && natural===true && room?.options?.().naturalMac!==false && !m.parent_id && !m.root_id && !m.thread_id && (status || quick || macIntent(text));
   if (!explicit && !route) return false;
   if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)
     || !m.create_time || !(Math.abs(Date.now()-Number(m.create_time))<300000)) return true;
@@ -87,22 +108,26 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       } else tell('version',devices);
     }
     else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase()));
-    else if (quick) room.create({id,target:'mac',goal:quick[1].trim(),quick:true});
+    else if (quick) room.create({id,target:'mac',goal:quick,quick:true});
     else if (info || status) tell('status',describe(room.state(),info?.[1]==='资源'));
     else if (!match) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
     else {
       const goal=match[3].trim();
       const target=match[1]==='自动'?placement(goal):match[1].toLowerCase()==='mac'?'mac':'server';
-      if (target==='mac' && !room.state().paired) tell('error','请先在控制台的双机协作中配对 Mac。');
-      else {
-        const job=room.create({id,target,minutes:Number(match[2]||room.options?.()[target+'Minutes']||(target==='mac'?180:10)),goal});
-        if (target==='mac' && job?.first && report) {
-          const lane=room.state().dispatch.mac;
-          const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位'}[lane.status];
-          tell('accepted','Mac 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。');
-        }
+      const minutes=Number(match[2]||room.requestMinutes?.(id,target)||room.options?.()[target+'Minutes']||(target==='mac'?180:10));
+      const job=room.create({id,target,minutes,goal});
+      if (target==='mac' && job?.first && report) {
+        const lane=room.state().dispatch.mac;
+        const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位'}[lane.status];
+        tell('accepted','Mac 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。');
       }
     }
-  } catch (e) { tell('error',e.message==='quick unavailable'?'快问需要 Mac 接收器 2.6 以上在线。':e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。'); }
+  } catch (e) {
+    // Older hosts do not attach a submission hint.
+    if (e.submissionHint) tell('error',e.submissionHint);
+    else if (e.message==='请先在控制台配对 Mac。') tell('error','请先在控制台的双机协作中配对 Mac。');
+    else if (e.message==='quick unavailable') tell('error','快问需要 Mac 接收器 2.6 以上在线。');
+    else tell('error',e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。');
+  }
   return true;
 }

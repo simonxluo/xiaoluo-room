@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
       zh: {
         build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'连接需检查，身份或凭据不匹配。',
         grant:'恢复助手', revoke:'暂停助手', budget:'近一小时已用', alert:'发言超限，自动暂停至 ', last:'最近超限：',sent:'飞书已受理',pending:'飞书发送中',unconfirmed:'飞书未确认',
+        local:'仅本机提示，未配置飞书提醒',suppressed:'已限频，未重复提醒',alertUnavailable:'提醒配置不可用，未发送',
         policy:'点名提醒未开启。', invitations:'点名提醒已开启。',groups:'接收群消息。',disabled:'房间设置已暂停助手。',pause:'达到上限后暂停', unit:'分钟',
         queue:'聊天室只用于会议。请在飞书私聊小罗查询接单情况。', statusHelp:'查任务进度', resourcesHelp:'查设备能力',
         meetingError:'未确认会议授权，请检查本端剩余次数。',legacyOver:'旧房间最多支持 4000 个字符。',
@@ -23,6 +24,7 @@ window.__ModuleLoader__.load({
       en: {
         build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check connection, role and credentials.',
         grant:'Resume assistant', revoke:'Pause assistant', budget:'Last hour',alert:'Paused until ',last:'Last limit: ',sent:'Feishu accepted',pending:'Feishu pending',unconfirmed:'Feishu unconfirmed',
+        local:'Local notice only. Feishu alerts are not configured.',suppressed:'Duplicate alert suppressed',alertUnavailable:'Alert configuration unavailable. No alert sent.',
         policy:'Mentions off.', invitations:'Mentions on.',groups:'Group notifications on.',disabled:'Assistant paused by room settings.',pause:'Pause on excess',unit:'min',
         queue:'This room is for meetings. Message Xiaoluo privately in Feishu to check jobs.', statusHelp:'Job status', resourcesHelp:'Device capabilities',
         meetingError:'Meeting change unconfirmed. Check the remaining replies.',legacyOver:'Legacy rooms accept 4,000 characters.',
@@ -156,6 +158,7 @@ window.__ModuleLoader__.load({
             if (tab.visible && pinned.current) log.current.scrollTop = log.current.scrollHeight
           }, [messages.at(-1)?.id, tab.visible])
           const online = data?.state === 'online' && !stale
+          const wakeEnabled = online && data?.waking && !data.manual && !data.pausedUntil
           const text = draft.trim()
           const tooLong=data?.protocol==='sse/1' && text.length>4000
           const over = tooLong || new TextEncoder().encode(text).length > 8192
@@ -205,7 +208,7 @@ window.__ModuleLoader__.load({
                 h('button',{type:'button',disabled:!!busy||!data||stale,onClick:()=>run('allow')},t(data?.manual?'grant':'revoke'))),
               data?.pausedUntil>0 && h('p',{role:'alert',className:'xlr-error'},t('alert')+clock(data.pausedUntil)),
               data?.lastAlert>0 && h('small',null,t('last')+new Date(data.lastAlert).toLocaleString()+' · '+t(data.notification)),
-              h('small', null, data?.policy?.assistantReplies===false?t('disabled'):[t(data?.waking&&!data?.manual&&data?.policy?.mentions!==false?'invitations':'policy'),data?.groupWake&&data?.waking&&data?.policy?.groupNotices&&!data?.manual?t('groups'):'',t('pause'),data?.policy?.pauseMinutes??5,t('unit')].join(' ')),
+              h('small', null, data?.policy?.assistantReplies===false?t('disabled'):[t(wakeEnabled&&data?.policy?.mentions!==false?'invitations':'policy'),data?.groupWake&&wakeEnabled&&data?.policy?.groupNotices?t('groups'):'',t('pause'),data?.policy?.pauseMinutes??5,t('unit')].join(' ')),
               stale && h('p', { role: 'alert', className: 'xlr-error' }, t('unavailable')),
               notice && notice !== 'error' && h('p', { role: 'status', className: notice !== 'success' ? 'xlr-error' : '' }, t(notice)),
               (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') })),

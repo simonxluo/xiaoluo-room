@@ -49,7 +49,7 @@ export function waker(ctx,link,config,room) {
   const same = t => t?.target?.kind==='session' && t.target.sessionId===sessionId &&
     t.title===reminder.title && t.prompt===reminder.prompt &&
     t.kind==='at' && t.scheduledAt===reminder.timing.at
-  let taskId, owned=false, stopped=false, pending
+  let taskId, owned=false, stopped=false, paused=false, pending
   const ready=(async()=>{
     const {items,total}=await schedule.list({limit:500})
     if(stopped) return
@@ -59,30 +59,52 @@ export function waker(ctx,link,config,room) {
       task=await schedule.create({...reminder,target:{kind:'session',sessionId}})
       owned=true
     }
-    if(same(task) && task.status==='active') {
+    if(same(task)) {
       taskId=task.id
-      if(!stopped) room.setWaking(true)
+      paused=task.status==='paused'
+      if(!stopped) room.setWaking(task.status==='active')
     }
   })().catch(()=>console.warn('[xiaoluo-room] meeting reminder unavailable'))
   const queue=[]
-  let timer
+  let timer,watch,sending,recheck=false
+  function refresh(){
+    recheck=true
+    pump()
+  }
+  function unavailable(){
+    room.setWaking(false)
+    queue.length=0
+  }
   function pump(){
-    if(stopped || pending || timer || !taskId || !queue.length)return
-    const item=queue[0]
+    if(stopped || pending || !taskId || (!recheck && (timer || !queue.length)))return
+    recheck=false
     const later=()=>{if(!stopped){timer=setTimeout(()=>{timer=null;pump()},1000);timer.unref()}}
     pending=(async()=>{
-      if(Date.now()>=item.until || !item.valid())return queue.shift()
       const task=await schedule.view({id:taskId})
-      if(stopped || !item.valid() || !same(task) || task.status!=='active')return queue.shift()
+      if(stopped)return
+      if(task?.id===taskId && task?.status==='paused')paused=true
+      if(!same(task) || task.id!==taskId || task.status!=='active')return unavailable()
+      if(recheck)return // A change during view may have invalidated this snapshot.
+      paused=false
+      room.setWaking(true)
+      if(timer)return // Check pause events immediately without accelerating busy retries.
+      // Select after view: an invitation may have arrived during the lookup.
+      const item=queue.find(entry=>entry.direct)??queue[0]
+      if(!item)return
+      const remove=()=>queue.splice(queue.indexOf(item),1)
+      if(Date.now()>=item.until || !item.valid())return remove()
       if(task.executionActive)return later()
+      sending=item
       try { await schedule.submit(taskId,{text:item.text}) }
       catch(e){
         // Only BUSY proves the observation was not accepted by the inbox.
-        if(e.code==='SOURCE_TASK_BUSY')return later()
-        throw e
-      }
-      queue.shift()
-    })().catch(()=>{queue.shift();console.warn('[xiaoluo-room] meeting reminder unconfirmed')})
+        if(e?.code==='SOURCE_TASK_BUSY')return later()
+        if(['SOURCE_TASK_INACTIVE','SOURCE_TASK_UNAVAILABLE','SOURCE_TASK_RECEIVER_UNAVAILABLE','SOURCE_CLOSED'].includes(e?.code))
+          return unavailable()
+        console.warn('[xiaoluo-room] meeting reminder unconfirmed')
+      } finally {sending=null}
+      remove()
+    })().catch(()=>{if(!stopped)unavailable();console.warn('[xiaoluo-room] meeting reminder unavailable')})
       .finally(()=>{pending=null;pump()})
   }
   const enqueue=m=>{
@@ -90,22 +112,37 @@ export function waker(ctx,link,config,room) {
     const direct=m.who!==role && m.who!=='other' && invited(m.text)
     if(!direct && !config.groupWake)return
     if(direct && (role==='mac' ? !['server','server-lead'].includes(m.who) : m.who!=='mac'))return
-    if(queue.length>=16)return
+    // A known pause excludes all notices at arrival, even if view resolves after resume.
+    // Recheck for missed resume events without queuing or spending the cooldown.
+    if(paused)return refresh()
+    const full=queue.length>=16
+    const replace=full && direct ? queue.findIndex(item=>!item.direct && item!==sending) : -1
+    if(full && replace<0)return
     const valid=room.reserveWake(true,direct)
     if(!valid)return
-    queue.push({valid,until:Date.now()+60000,text:`会议消息 #${m.id} ${m.who} ${direct?'指名找你':'仅通知'}。以 since=${m.id-1} 读取，只处理该编号。`})
+    if(full)queue.splice(replace,1)
+    queue.push({direct,valid,until:Date.now()+60000,text:`会议消息 #${m.id} ${m.who} ${direct?'指名找你':'仅通知'}。以 since=${m.id-1} 读取，只处理该编号。`})
     pump()
   }
   const off=link.onMessage(enqueue)
+  const unwatch=ctx.on?.('schedule/changed',refresh)
   if(config.groupWake)room.onPanel(enqueue)
   ready.then(()=>{
-    if(taskId)return pump()
+    if(stopped)return
+    if(taskId){
+      // Recover from missed change events or a failed view without a busy loop.
+      watch=setInterval(refresh,60000)
+      watch.unref()
+      return pump()
+    }
     off();queue.length=0
-    if(!stopped)room.onPanel(null)
+    room.onPanel(null)
   })
   ctx.effect(()=>async()=>{
     stopped=true
     clearTimeout(timer)
+    clearInterval(watch)
+    unwatch?.()
     room.onPanel(null)
     off()
     room.setWaking(false)
@@ -121,7 +158,7 @@ export function waker(ctx,link,config,room) {
   return ready
 }
 
-export function meeting(link,now=Date.now,store,alert=notify) {
+export function meeting(link,now=Date.now,store,alert) {
   const rate=limiter(now,store,alert)
   let readCursor=0,nextRead=0,nextProbe=0,waking=false,panel,nextWake=0,grant=0
   function configure(next){
@@ -200,7 +237,7 @@ export function apply(ctx,config) {
   startRuntime(ctx,config)
   const link=createLink({...config,stateDir:join(homedir(),'.dsh','room-state'),
     onOnline:({version,protocol,role})=>console.info('[xiaoluo-room] online',version,protocol,role)})
-  const room=meeting(link,Date.now,file,at=>notify(at,config.alertEndpoint))
+  const room=meeting(link,Date.now,file,config.alertEndpoint?.trim()?at=>notify(at,config.alertEndpoint):null)
   ctx.effect(()=>subscribe(link.status().role,room))
   new Room(ctx,{...room,status:known=>({...room.status(known),groupWake:!!config.groupWake})})
   ctx.effect(()=>{link.start();return ()=>link.stop()})

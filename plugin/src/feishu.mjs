@@ -11,20 +11,24 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
     });
     requireThat(r.ok, 'provider transport');
     const data = await r.json();
-    requireThat(data.code === 0, 'provider rejected request');
+    if (data?.code !== 0) throw Object.assign(new Error('provider rejected request'), {
+      providerRejected:Number.isInteger(data?.code)
+    });
     return data;
   };
   const json = (endpoint, payload, headers, signal) => api(endpoint, {
     ...(signal?{signal}:{}),
     headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(payload)
   });
-  return async ({ id, content, msg_type, upload, signal, needed }) => {
+  return async ({ id, content, msg_type, upload, signal, needed, onStage }) => {
+    onStage?.('prepare');
     const chat = recipient();
     requireThat(/^oc_[a-z0-9]+$/i.test(chat));
     const auth = await json('auth/v3/tenant_access_token/internal',{app_id:appId,app_secret:secret()},undefined,signal);
     requireThat(!!auth.tenant_access_token);
     const headers = { Authorization:'Bearer ' + auth.tenant_access_token };
     if (upload) {
+      onStage?.('upload');
       const {f,stream,image} = upload;
       const boundary = 'room-' + randomUUID();
       const fields = image ? {image_type:'message'} :
@@ -42,13 +46,22 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
       const key = image ? 'image_key' : 'file_key';
       requireThat(!!res.data?.[key]);
       content(upload, res.data[key]);
+      onStage?.('prepare');
     }
-    requireThat(recipient() === chat && (!needed || needed()));
-    const sent = await json('im/v1/messages?receive_id_type=chat_id',{
-      receive_id:chat, msg_type, content:JSON.stringify(typeof content === 'function' ? content() : content), uuid:id
-    },headers,signal);
-    requireThat(!!sent.data?.message_id);
-    return sent.data.message_id;
+    if (needed && !needed()) throw Object.assign(new Error('reminder no longer needed'),{reminder:'skipped'});
+    requireThat(recipient() === chat);
+    const message={receive_id:chat, msg_type,
+      content:JSON.stringify(typeof content === 'function' ? content() : content), uuid:id};
+    try {
+      onStage?.('message');
+      const sent = await json('im/v1/messages?receive_id_type=chat_id',message,headers,signal);
+      requireThat(!!sent.data?.message_id);
+      return sent.data.message_id;
+    } catch (cause) {
+      // Once the message POST starts, a missing acknowledgement is ambiguous.
+      if (!needed || cause?.providerRejected) throw cause;
+      throw Object.assign(new Error('reminder unconfirmed',{cause}),{reminder:'unconfirmed'});
+    }
   };
 }
 export async function deliver(job, { root, link, send, days=7 }) {

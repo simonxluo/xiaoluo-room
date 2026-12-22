@@ -58,3 +58,20 @@ test('live owner settings reach the correct role, signed acknowledgement and loc
   assert.ok((await server.send('human')).ok)
   assert.equal(mac.configure({...mac.status().policy,hourlyLimit:100000}),false)
 })
+
+test('a local rate notice never claims a Feishu attempt',async()=>{
+  const link={status:()=>({state:'online',messages:[],cursor:0}),send:async()=>({ok:true})}
+  for(const [alert,expected] of [
+    [undefined,'local'],[async()=>false,'unconfirmed'],[async()=>true,'sent'],
+    [async()=>'suppressed','suppressed'],[async()=>{throw Error('setup')},'alertUnavailable']
+  ]){
+    const room=meeting(link,Date.now,undefined,alert)
+    room.configure({...room.status().policy,hourlyLimit:1})
+    assert.ok((await room.execute({action:'send',text:'first'})).ok)
+    assert.equal((await room.execute({action:'send',text:'second'})).reason,'hourlyLimit')
+    if(!alert)assert.equal(room.status().notification,'local')
+    await new Promise(setImmediate)
+    assert.equal(room.status().notification,expected)
+    assert.equal((await room.execute({action:'send',text:'third'})).reason,'paused')
+  }
+})
