@@ -19,7 +19,7 @@ function fixture(ask) {
 }
 test('paired Mac Host requires one native ask per tool, without replacing existing restrictions',async()=>{
   const {run,installed}=fixture(async(gate,id,prompt)=>{
-    assert.match(prompt,/逐次申请审批/);
+    assert.match(prompt,/按控制台当前授权模式/);
     const call={agent:{session:{id}},callId:'first',signal:new AbortController().signal};
     for(const name of ['read','read_image','glob','grep','write','edit','str_replace_editor','apply_patch',
       'bash','pwsh','job_list','job_output','job_kill','external.extension']){
@@ -59,7 +59,7 @@ test('listeners are retired on turn failures and optional for non-Host clients',
   assert.equal(installed(),false);
   const client=fixture(async(gate,id,prompt)=>{
     assert.equal(gate,undefined);
-    assert.doesNotMatch(prompt,/逐次申请审批/);
+    assert.doesNotMatch(prompt,/按控制台当前授权模式/);
     return 'done';
   });
   assert.equal((await client.run({requireToolApproval:false})).op,'finish');

@@ -16,8 +16,8 @@ export function instruction(job, out, review = false) {
     ...(review && job.tiered ? [
       '优先用 read、grep 读取工作区内明确的普通文件，用 job_list 查看任务状态。遵循工具的实际权限决定。普通文件新建和局部编辑可由本人按任务授权。命令、批量修改、安装及越界操作需单独确认。遇到拒绝请停止并说明，禁止改用其他途径重试。'
     ] : review ? [
-      '当前协作会话的工具调用由 DSH 逐次申请审批。仅在任务范围内使用实际工具并等候结果，不要用聊天询问授权或预先返回 needs_approval。',
-      '文件增删改查、进程启停分别只提交一个明确操作，列明路径、作业编号或进程目标。不要合并命令、改用其他工具规避拒绝、委托执行、提权或修改权限。',
+      '按控制台当前授权模式使用工具。工具需要确认时由 DSH 发起申请，等候结果，不要在聊天中重复索要授权。',
+      '列明操作目标，不绕过拒绝或擅自扩大权限。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
     ] : []),
     out ? '需要发文件时把一个最终文件保存到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
@@ -150,7 +150,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     }
     signal.throwIfAborted();
     if (job.quick) return question(scope,session,job,signal);
-    const tiered=requireToolApproval && job.reviewPolicy===1 && !job.goal?.trimStart().startsWith('【逐项审批】');
+    const tiered=requireToolApproval && job.reviewPolicy===1;
     const prompt = instruction({...job,tiered},out,requireToolApproval);
     const calls=new Map();
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered);

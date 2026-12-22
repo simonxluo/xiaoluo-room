@@ -7,6 +7,7 @@ import { preferences, effectiveMinutes, mediaKeys, pick } from './preferences.mj
 import { approvalClock } from './approval-clock.mjs';
 import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
+import {accessPolicy} from './access.mjs';
 import { approvalHub, approvalVersion } from './approval-hub.mjs';
 
 function approvalPage(link) {
@@ -37,6 +38,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     });
     q.recover();
   } catch (err) { q.close(); throw err; }
+  const access=accessPolicy(q);
   const prefs=preferences(q,handoffs);
   const options=q.options=prefs.values;
   capacity??=createCapacity({policy:options});
@@ -216,8 +218,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
       // Never advertise extra execution time to a receiver with a fixed clock.
       const minutes=effectiveMinutes(worker,options().approvalMinutes);
       const windowMs=minutes*60000, reserve=minutes>=30?options().waitWindows*windowMs:0;
-      const tiered=poolCapable(worker) && Number(worker.version.split('.')[1])>=8;
-      const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered);
+      const policy=access.state();
+      const tiered=policy.mode!=='ask' && poolCapable(worker) && Number(worker.version.split('.')[1])>=8;
+      const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered,policy);
       return {state,protocol,approvalVersion,approvalLease:channel.lease,
         ...(poolCapable(worker)?{approvalDetails:1}:{}),
         ...(tiered?{reviewPolicy:1}:{}),
@@ -235,6 +238,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
       signal();
       return message;
     }
+    if (op==='configureAccess') {
+      const next=access.configure(data);
+      approvals.changeMode();
+      return next.mode==='full'?'Full Access 已开启，仅用于此后创建的 Mac 任务。':'已保存 Mac 协作权限。';
+    }
     if (op==='decide') return approvals.decide(data);
     if (op==='configureMac') {
       const message = settings.configure(data,worker);
@@ -245,7 +253,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       q.tx(()=>{
         requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"));
         q.set('mac',op==='pair' ? (publicKey(value),value) : '');
-        settings.clear(); prefs.clear();
+        settings.clear(); prefs.clear(); access.reset();
       });
       lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
@@ -264,7 +272,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function approvalState(jobs) {
     requireThat(ready());
     const key=q.setting('mac'), contact=online();
-    return {reviewPolicy:1,now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
+    return {access:access.state(),reviewPolicy:1,now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
       approvalMinutes:{server:options().approvalMinutes,mac:contact?effectiveMinutes(worker,options().approvalMinutes):null},
       worker:contact?worker||{protocol:2}:null,approvals:approvals.state(jobs),...approvals.history()};
   }

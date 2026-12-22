@@ -87,7 +87,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     // Never repeat a positive automatic answer after withdrawal. An answer
     // that the device already received cannot be recalled.
     for (const row of lane.pending.values())
-      if (row.decision==='auto') row.choice='rejected';
+      if (row.decision==='auto'||row.decision==='full') row.choice='rejected';
   }
   function settle(row,outcome,at=q.now()) {
     if (!row.pending.delete(row.key)) return;
@@ -100,7 +100,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         // before the receiver even fetched the owner's decision.
         if (row.delivered) grant.active=true;
         else revoke(lane);
-      } else if (row.decision==='auto' && row.grantKey===grant.key) grant.confirmed++;
+      } else if (['auto','full'].includes(row.decision) && row.grantKey===grant.key) grant.confirmed++;
     }
     reschedule(row.lane,at);
     q.run('UPDATE approval_log SET ended=?,outcome=?,decision=? WHERE key=? AND ended IS NULL',at,outcome,row.decision??null,row.key);
@@ -242,21 +242,28 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     } else requireThat(kind==='poll' && exact(data,['kind','key']));
     if (!row) return {key,closed:true};
     refresh(row,now);
-    if (!row.choice && row.tool && row.editRoot && lane.grant?.active && row.editRoot===lane.grant.editRoot) {
+    if (!row.choice && row.tool && lane.grant?.active &&
+        (lane.grant.scope==='step' || lane.grant.scope==='full' ||
+          row.editRoot && row.editRoot===lane.grant.editRoot)) {
       row.choice='allowed-once';
-      row.decision='auto';
+      row.decision=lane.grant.scope==='full'?'full':'auto';
       row.grantKey=lane.grant.key;
     }
     if (row.choice==='allowed-once') row.delivered=true;
     row.last=now;
     return {key,deadline:row.deadline,choice:row.choice||null};
   }
-  function start(job,windowMs=approvalWindow,reserve=0,tiered=false) {
+  function start(job,windowMs=approvalWindow,reserve=0,tiered=false,policy=null) {
     const {target,id,step,expires}=job;
     requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
       valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
     stop(lanes.get(id));
-    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Set(),tiered:tiered===true&&target==='mac'&&!job.goal?.trimStart().startsWith('【逐项审批】'),lease:randomUUID().replaceAll('-','')};
+    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Set(),tiered:tiered===true&&target==='mac',lease:randomUUID().replaceAll('-','')};
+    // An owner opt-in never promotes a queued or running job retroactively.
+    if (target==='mac' && policy?.mode==='full' && policy.device &&
+        policy.since>0 && job.created>policy.since && job.goal) {
+      lane.grant={scope:'full',key:randomUUID().replaceAll('-',''),active:true,confirmed:0};
+    }
     lanes.set(id,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
       close:()=>{if(lanes.get(id)===lane)stop(lane)}};
@@ -281,11 +288,12 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     }
     const row=lane.pending.get(key), now=q.now();
     requireThat(row && !row.choice && now<row.deadline && now-row.last<15000 &&
-      (choice==='rejected' || (['allowed-once','allow-task'].includes(choice) && row.tool!==null)));
-    if (choice==='allow-task') {
-      requireThat(row.editRoot && !lane.grant && lane.goal && ![...lane.pending.values()].some(r=>r.choice==='rejected'));
-      lane.grant={key:randomUUID().replaceAll('-',''),origin:key,editRoot:row.editRoot,active:false,confirmed:0};
-      row.decision='task';
+      (choice==='rejected' || (['allowed-once','allow-task','allow-step'].includes(choice) && row.tool!==null)));
+    if (choice==='allow-task'||choice==='allow-step') {
+      const edits=choice==='allow-task';
+      requireThat((!edits||row.editRoot) && !lane.grant && lane.goal && ![...lane.pending.values()].some(r=>r.choice==='rejected'));
+      lane.grant={key:randomUUID().replaceAll('-',''),origin:key,scope:edits?'edits':'step',editRoot:edits?row.editRoot:undefined,active:false,confirmed:0};
+      row.decision=edits?'task':'step';
       row.choice='allowed-once';
       return '已提交，正在等待原设备确认。';
     }
@@ -302,8 +310,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,...(r.reason?{reason:r.reason}:{}),
           deadline:r.deadline,choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000,
           ...(r.editRoot?{editRoot:r.editRoot}:{}),
-          ...(r.editRoot && r.tool && !r.choice && !lane.grant && lane.goal &&
-            ![...lane.pending.values()].some(x=>x.choice==='rejected') ? {taskGoal:lane.goal}:{}),
+          ...(r.tool && !r.choice && !lane.grant && lane.goal &&
+            ![...lane.pending.values()].some(x=>x.choice==='rejected') ? {stepGoal:lane.goal,...(r.editRoot?{taskGoal:lane.goal}:{})}:{}),
           decision:r.decision??null,reminder:r.reminder||'unknown'});
       }
     }
@@ -341,9 +349,14 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     const taskGrants=[];
     for (const lane of lanes.values()) if (lane.grant && live(lane)) {
       const {key,active,confirmed}=lane.grant;
-      taskGrants.push({job:lane.id,step:lane.step,target:lane.target,goal:lane.goal,editRoot:lane.grant.editRoot,key,active,confirmed});
+      taskGrants.push({job:lane.id,step:lane.step,target:lane.target,goal:lane.goal,scope:lane.grant.scope,editRoot:lane.grant.editRoot,key,active,confirmed});
     }
     return {approvalHistory,blockedApprovals,taskGrants};
   }
-  return {start,device,decide,state,history,sweep,close:()=>{closed=true;for(const l of lanes.values())stop(l)}};
+  function changeMode(){
+    // Removing full access takes effect before the next request. Explicit
+    // one-task grants have their own lifetime and revocation control.
+    for(const lane of lanes.values())if(lane.grant?.scope==='full')revoke(lane);
+  }
+  return {start,device,decide,state,history,sweep,changeMode,close:()=>{closed=true;for(const l of lanes.values())stop(l)}};
 }

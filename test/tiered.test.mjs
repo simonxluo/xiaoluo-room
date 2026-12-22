@@ -102,10 +102,15 @@ test('one grant, 40 native receipts including chunked requests, no implicit shel
     assert.equal(hub.history().taskGrants[0].confirmed,39);
   });
 });
-test('strict tasks and a legacy host do not opt in',async t=>{
-  for(const opts of [{goal:'【逐项审批】maintenance'},{reviewPolicy:0}])
+test('goal text cannot select a permission mode',async t=>{
+  await run(t,async({execute})=>{
+    assert.equal((await execute('job_list',{})).kind,'allow');
+  },{goal:'【逐项审批】maintenance'});
+});
+test('an explicit request policy and a legacy host do not opt in',async t=>{
+  for(const opts of [{reviewPolicy:0},{reviewPolicy:undefined}])
     await run(t,async({execute,prompt,approve,hub})=>{
-      assert.match(prompt,/逐次申请审批/);
+      assert.match(prompt,/按控制台当前授权模式/);
       assert.equal((await execute('job_list',{})).kind,'ask');
       await approve(await execute('write',{file_path:'a.md',content:'test'}));
       assert.equal(hub.history().taskGrants.length,0);

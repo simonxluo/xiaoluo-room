@@ -145,3 +145,88 @@ test('a reminder resolved during provider authentication is not sent',async()=>{
   await assert.rejects(send({id:token(),signal,needed:()=>false,msg_type:'text',content:{text:'notice'}}));
   assert.equal(calls,1);
 });
+
+const accessCommand=({device,revision},mode)=>({id:randomUUID(),op:'configureAccess',step:revision,check:true,
+  value:{mode,device,confirm:mode==='full'?'grant-future-mac-approvals':'change-mode'}});
+
+test('approval mode is owner-only, versioned and bound to the paired device',async t=>{
+  const {room,claim}=fixture(t,'2.8.0');
+  const prior=room.approvalState().access;
+  assert.equal(prior.mode,'auto');
+  const full=accessCommand(prior,'full');
+  for(const patch of [{check:false},{value:{...full.value,confirm:'change-mode'}},
+    {value:{...full.value,mode:'other'}},{value:{...full.value,device:'other'}},{extra:true}]){
+    assert.throws(()=>room.owner({...full,...patch}));
+  }
+  room.owner(accessCommand(prior,'ask'));
+  assert.throws(()=>room.owner(full));
+  assert.equal(room.approvalState().access.mode,'ask');
+  assert.equal((await claim()).claim.reviewPolicy,undefined);
+});
+
+test('Full Access excludes existing jobs and existing callbacks on switch',async t=>{
+  const {room,claim}=fixture(t,'2.8.0');
+  room.owner(accessCommand(room.approvalState().access,'full'));
+  const {exchange}=await claim();
+  const r=open(Date.now()+60000);
+  assert.equal((await exchange(r)).choice,null);
+  assert.equal(room.approvalState().taskGrants.length,0);
+  for (const mode of ['auto','full'])room.owner(accessCommand(room.approvalState().access,mode));
+  assert.equal((await exchange({kind:'poll',key:r.key})).choice,null);
+});
+
+test('2.5 Mac can receive an explicit task grant without a new receiver or scope marker',async t=>{
+  const {room,id,claim}=fixture(t,'2.5.0');
+  const {exchange}=await claim();
+  const r=open(Date.now()+60000);
+  await exchange(r);
+  const item=room.approvalState().approvals[0];
+  assert.equal(item.stepGoal,'private task');
+  assert.equal(item.taskGoal,undefined);
+  room.owner({id:randomUUID(),op:'decide',step:0,check:true,value:{job:id,key:r.key,choice:'allow-step'}});
+  assert.equal((await exchange({kind:'poll',key:r.key})).choice,'allowed-once');
+  const shell={...open(Date.now()+60000),tool:'bash',args:'{"command":"pwd"}'};
+  assert.equal((await exchange(shell)).choice,null);
+  await exchange({kind:'end',key:r.key,outcome:'allowed-once'});
+  assert.equal((await exchange({kind:'poll',key:shell.key})).choice,'allowed-once');
+  const grant=room.approvalState().taskGrants[0];
+  assert.equal(grant.scope,'step');
+  room.owner({id:randomUUID(),op:'decide',step:0,check:true,value:{job:id,key:grant.key,choice:'revoke-task'}});
+  assert.equal((await exchange({kind:'poll',key:shell.key})).choice,'rejected');
+});
+
+test('Full Access survives restart for same owner and pair, stops on downgrade or re-pair',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const dir=mkdtempSync(tmpdir()+'/room-modes-');
+  const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+  const make=()=>host({db:dir+'/queue.sqlite',principal:()=>'owner',waitMs:0,capacity:()=>({pauseBackground:true}),send:async()=> 'ok'});
+  let room=make();
+  t.after(()=>{room.close();rmSync(dir,{recursive:true,force:true})});
+  const pair={op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')};
+  room.owner(pair);
+  const command=accessCommand(room.approvalState().access,'full');
+  const call=data=>room.device(envelope(privateKey,{protocol:3,...data}));
+  await assert.rejects(call(command));
+  room.owner(command);room.close();room=make();
+  assert.equal(room.approvalState().access.mode,'full');
+  await delay(10);
+  const {id}=room.create({id:randomUUID(),target:'mac',goal:'【逐项审批】text cannot set policy'});
+  await call({op:'poll',text:'xl3/2.5.0/host/ready'});
+  const {approvalLease:lease}=await call({op:'claim',id,step:0});
+  const exchange=request=>call({op:'approval',id,step:0,lease,request});
+  const req={...open(Date.now()+60000),tool:'job_kill',args:'{"job_id":"demo"}'};
+  assert.equal((await exchange(req)).choice,'allowed-once');
+  await exchange({kind:'end',key:req.key,outcome:'allowed-once'});
+  assert.equal(room.approvalState().approvalHistory[0].decision,'full');
+  const hidden={...open(Date.now()+60000),tool:null,args:null};
+  assert.equal((await exchange(hidden)).choice,null);
+  room.owner(accessCommand(room.approvalState().access,'ask'));
+  assert.equal(room.approvalState().taskGrants.length,0);
+  assert.equal((await exchange(open(Date.now()+60000))).choice,null);
+  room.owner({op:'cancel',value:id,step:0,check:true});
+  room.owner(accessCommand(room.approvalState().access,'full'));
+  room.owner({op:'unpair'});room.owner(pair);
+  assert.equal(room.approvalState().access.mode,'auto');
+  assert.throws(()=>room.owner(command));
+});
