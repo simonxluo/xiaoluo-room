@@ -24,6 +24,19 @@
       },
       "versions": [
         {
+          "version": "2.10.1",
+          "publishTimestamp": 1797938734,
+          "engines": {
+            "dsh": ">=0.3.0-rc.1"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/simonxluo/xiaoluo-room",
+            "commit": "4511af38e32c40081e151dfca44e25e517c196d7",
+            "path": "plugin"
+          }
+        },
+        {
           "version": "2.10.0",
           "publishTimestamp": 1797933332,
           "engines": {
