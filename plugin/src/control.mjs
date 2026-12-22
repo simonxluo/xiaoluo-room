@@ -1,4 +1,6 @@
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
+import { checkRelease } from './release.mjs';
+import { workerVersion } from './protocol.mjs';
 import { DispatchHeld, hash } from './queue.mjs';
 // Only direct owner requests. Keep quoted text, advice and ambiguous chat in the normal conversation.
 export function macIntent(text) {
@@ -71,6 +73,15 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   try {
     if (!m.chat_id || chat()!==m.chat_id) return true;
     if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
+    else if (/^\/协作\s+(?:版本|检查更新)\s*$/.test(text)) {
+      const {online,worker}=room.state();
+      const devices='服务器 '+workerVersion+' · Mac '+(online?worker?.version||'版本未知':'离线');
+      if(text.trim().endsWith('检查更新')) {
+        void checkRelease().then(({version})=>tell('version',devices+'\n项目索引 '+version+
+          ' · 在 DSH 插件 → 发现中核对并更新。先验证 Mac 回执，再更新服务器。'),
+          ()=>tell('version',devices+'\n暂时无法核验项目索引。'));
+      } else tell('version',devices);
+    }
     else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase()));
     else if (quick) room.create({id,target:'mac',goal:quick[1].trim(),quick:true});
     else if (info || status) tell('status',describe(room.state(),info?.[1]==='资源'));

@@ -1,7 +1,11 @@
 {
   "name": "xiaoluo-room",
-  "version": "2.6.0",
   "private": true,
-  "engines": { "node": ">=24.13" },
-  "scripts": { "test": "node --test test/*.test.mjs" }
+  "engines": {
+    "node": ">=24.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "bash scripts/check-room.sh"
+  }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Xiaoluo’s room",
-    "description": "Configure the meeting connection in DSH plugin settings. Choose Room next to the session title to open chat. Message Xiaoluo privately in Feishu with /协作 状态 or /协作 资源 to check jobs and resources."
+    "title": "Xiaoluo Room",
+    "description": "Meetings, paired Mac execution, server scheduling, approvals and file delivery in one bundle. Defaults to meeting only. Execution requires local pairing or an authenticated server bridge."
   }
 }

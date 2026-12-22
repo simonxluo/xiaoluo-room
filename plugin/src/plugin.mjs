@@ -10,8 +10,10 @@ export async function apply(ctx, config) {
   const {harnessConnection} = await import(pathToFileURL(adapter));
   const connection = harnessConnection(ctx);
   const abort = new AbortController();
-  ctx.effect(()=>()=>abort.abort(), 'xiaoluo-room: stop receiver');
-  void listen(config,abort.signal,connection).catch(()=>{
-    if (!abort.signal.aborted) console.warn('[room] listener stopped; check local profile');
-  });
+  ctx.effect(()=>{
+    const stopped=listen(config,abort.signal,connection).catch(()=>{
+      if (!abort.signal.aborted) console.warn('[room] listener stopped; check local profile and duplicate receivers');
+    });
+    return async()=>{ abort.abort(); await stopped; };
+  }, 'xiaoluo-room: stop receiver');
 }

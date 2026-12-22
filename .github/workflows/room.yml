@@ -40,9 +40,14 @@ jobs:
         run: |
           git archive --format=tar.gz -o room-plugin.tar.gz HEAD:plugin -- \
             LICENSE README.md client.js cordis.patch.yml icon.svg index.js rate.js \
-            link.js legacy.js session.js locale/en.json locale/zh.json package.json package-lock.json
+            link.js legacy.js session.js runtime.js update-room.mjs src locale/en.json locale/zh.json package.json package-lock.json
       - name: Package paired worker separately
-        run: git archive --format=tar.gz --prefix=xiaoluo-room/ -o room-worker.tar.gz HEAD -- src scripts/mac-worker.mjs MAC-WORKER.md
+        run: |
+          mkdir -p dist/xiaoluo-room/scripts
+          cp -R plugin/src dist/xiaoluo-room/
+          cp scripts/mac-worker.mjs dist/xiaoluo-room/scripts/
+          cp MAC-WORKER.md dist/xiaoluo-room/
+          tar -czf room-worker.tar.gz -C dist xiaoluo-room
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |

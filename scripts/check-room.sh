@@ -13,11 +13,11 @@ node --test test/*.test.mjs
 (
   cd plugin
   npm ci --ignore-scripts --no-audit --no-fund
-  for source in *.js; do node --check "$source"; done
+  for source in *.js *.mjs src/*.mjs; do node --check "$source"; done
   TEST_RELAY="$scratch/relay" node --test test/*.test.js
   npm pack --ignore-scripts --pack-destination "$scratch" --silent
   tar -tzf "$scratch"/dsh-xiaoluo-room-*.tgz >"$scratch/files"
-  for file in index.js client.js legacy.js rate.js link.js session.js cordis.patch.yml; do
+  for file in index.js client.js legacy.js rate.js link.js session.js cordis.patch.yml runtime.js update-room.mjs src/{host,agent,mac,plugin,control,release,protocol}.mjs; do
     grep -Fxq "package/$file" "$scratch/files"
   done
 )

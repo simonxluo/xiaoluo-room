@@ -138,3 +138,18 @@ test('preserve old duty tasks, reused reminders and reminders modified by their 
   await first.dispose()
   assert.deepEqual([...schedule.tasks.values()],[legacy,owned])
 })
+
+test('opt-in group notices retry busy inboxes without forwarding the body or duplicating a notice',async t=>{
+  const schedule=fakeSchedule(),submit=schedule.submit
+  let count=0
+  schedule.submit=async(...args)=>{
+    if(!count++)throw Object.assign(Error('busy'),{code:'SOURCE_TASK_BUSY'})
+    return submit(...args)
+  }
+  const {post}=await setup(t,{config:{groupWake:true},schedule})
+  await post('group text')
+  await until(()=>schedule.submits.length===1)
+  assert.equal(count,2)
+  assert.match(schedule.submits[0].text,/仅通知/)
+  assert.doesNotMatch(schedule.submits[0].text,/group text/)
+})

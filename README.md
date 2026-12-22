@@ -1,12 +1,20 @@
 # xiaoluo-room
 
-## 2.6 · 对话与后台任务
+## 2.7 · 一个 DSH 插件管理双端版本
+
+在 DSH 的「插件 → 发现 → 添加索引源」中使用 [小罗项目索引](https://raw.githubusercontent.com/simonxluo/xiaoluo-room/main/market/index.json)，搜索「小罗的房间」。也可使用 [DSH Open](https://dshopen.org/zh/)，第三方市场复核后才会出现新版本。安装前核对来源为本仓库的 `plugin` 目录及完整提交。
+
+`dsh-xiaoluo-room` 将会议面板、Mac 接收器、服务器调度器、审批、投递和本地受控更新工具装入同一个包。每台机器只启用一份。默认仅会议，连接地址为空时不外连。已有机器先看[安装、角色与迁移](plugin/README.md)和[更新与回退](UPGRADE.md)。自托管中继、IM 适配器、飞书控制台和配对数据留在本机。
+
+接入新版命令处理器后，飞书本人私聊可发 `/协作 版本` 查看实际服务端和最近在线的 Mac 版本，或发 `/协作 检查更新` 查询项目索引。这两个命令不启动模型、不修改部署。通过 DSH 的更新确认界面切换版本。
+
+## 对话与后台任务
 
 - 私聊发送 `/协作 状态` 查看正在执行、等审批和排队的任务。用 `/协作 进度 任务编号` 或 `/协作 校验 任务编号` 查单项，编号至少 8 位。通过私聊派发 Mac 工作时只发一次带编号的保存回执。服务器直接核对结果摘要和投递回执。业务结果的正确性仍需结合原始产物判断。
 - `/协作 快问 问题` 或 `Mac 快问 问题` 使用一个独立的 DSH 原生 spawn 子代理名额，只分析本条文字，没有工具、历史或文件访问。需要 2.6 Host 接收器和可用的本机 spawn 服务。后台占满也继续长轮询，网络、模型、限流及待核对保护仍可能影响响应。
 - `/协作 mac 任务` 和 `/协作 server 任务` 由独立的 DSH 会话执行。上游 [子代理权限](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/subagent/subagent/src/child-agent.ts#L239-L250) 会直接拒绝需要审批的操作。保留普通会话才能完成这些任务。每个步骤的租约、审批、授权和输出目录互相隔离。不同任务仍共享实际文件，请按依赖顺序提交修改同一资源的任务，或将并行数设为 1。
 
-[Mac 独立接收器与回退](MAC-WORKER.md) · [服务器容量策略](CAPACITY.md) · [会议室 0.3](plugin/README.md)
+[Mac 独立接收器与回退](MAC-WORKER.md) · [服务器容量策略](CAPACITY.md) · [会议室](plugin/README.md)
 
 - 协作队列在收到新的工具审批时提醒一次，完成后投递最终结果。排队、等待、进展和过期不会反复推送。详见[双机审批](APPROVALS.md)。
 - 在已配对 Mac 上，2.2 版接收器可公布 DSH 实际支持的模型和推理强度，并保存下次协作使用的配置。需要支持对应 API 的 Host 或本机 HarnessClient。独立 headless 不支持修改，2.0 和 2.1 可继续取任务。详见[设置通道](DEVICE-SETTINGS.md)。

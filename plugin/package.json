@@ -1,9 +1,9 @@
 {
   "name": "dsh-xiaoluo-room",
-  "version": "0.5.0",
+  "version": "2.7.0",
   "type": "module",
   "license": "MIT",
-  "description": "Two-device live room with authenticated WebSocket relay for DeepSeek Harness",
+  "description": "Xiaoluo Room for DSH: meetings, paired Mac execution, server scheduling, approvals and delivery",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/simonxluo/xiaoluo-room.git",
@@ -17,7 +17,15 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./host": "./src/host.mjs",
+    "./agent": "./src/agent.mjs",
+    "./control": "./src/control.mjs",
+    "./feishu": "./src/feishu.mjs",
+    "./mac": "./src/mac.mjs",
+    "./protocol": "./src/protocol.mjs",
+    "./console-view": "./src/console-view.mjs",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -28,7 +36,10 @@
     "icon.svg",
     "cordis.patch.yml",
     "session.js",
-    "legacy.js"
+    "legacy.js",
+    "runtime.js",
+    "src/*.mjs",
+    "update-room.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -51,5 +62,13 @@
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.3",
     "@deepseek-ai/schemastery": "3.20.1",
     "ws": "8.23.3"
-  }
+  },
+  "author": "simonxluo",
+  "homepage": "https://github.com/simonxluo/xiaoluo-room",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "xiaoluo-room"
+  ],
+  "icon": "./icon.svg"
 }

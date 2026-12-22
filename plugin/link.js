@@ -197,26 +197,27 @@ export function createLink(config) {
     }
     return active?.readyResult||Promise.resolve({ok:false})
   }
-  async function send(text){
+  async function send(text,onConfirmed){
     if(state!=='online'||typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>8192||
        (legacy&&text.trim().length>4000)||pending.size>=4) return {ok:false}
     text=text.trim()
     return new Promise(resolve=>{
       const nonce=randomUUID(), ctx=active
       let child
-      const finish=ok=>{
+      const finish=(ok,m)=>{
         if(!pending.delete(nonce))return
         clearTimeout(timer);child?.kill();resolve({ok})
+        if(ok && m)onConfirmed?.(m)
       }
       const timer=setTimeout(()=>finish(false),15000)
-      pending.set(nonce,{finish,ack:m=>finish(m.text===text)})
+      pending.set(nonce,{finish,ack:m=>finish(m.text===text,m)})
       try{
         if(legacy){
           child=request(url,'messages',JSON.stringify({who:role,text}))
           let buf=''
           child.stdout.setEncoding('utf8').on('data',d=>{if(buf.length<65536)buf+=d})
           child.on('error',()=>finish(false)).on('close',code=>{
-            try{const m=message(JSON.parse(buf));finish(ctx===active&&code===0&&m?.who===role&&m.text===text)}
+            try{const m=message(JSON.parse(buf));finish(ctx===active&&code===0&&m?.who===role&&m.text===text,m)}
             catch{finish(false)}
           })
         }else ctx.socket.send(JSON.stringify({type:'send',nonce,text}),err=>{if(err)finish(false)})
