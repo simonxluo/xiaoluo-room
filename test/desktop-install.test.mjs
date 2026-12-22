@@ -34,12 +34,12 @@ function fixture(t){
   const run=opts=>switchWhenIdle({profile,state,backup,entry,job,quiet:2,idleChecks:6,healthChecks:3,wait:async()=>{},...opts})
   return {profile,meeting,dir,file,state,backup,entry,original,source,job,journal,run,config}
 }
-test('upgrade migrates a single scalar with identical effective settings and preserves JSON or YAML',t=>{
+test('upgrade rotates the live entry with identical effective settings and preserves JSON or YAML',t=>{
   const f=fixture(t), change=migrate(f.source,f.entry)
-  assert.equal(change.updated,f.source.replace(f.original,JSON.stringify(f.entry)))
+  assert.equal(change.updated,f.source.replace(f.original,JSON.stringify(f.entry)).replace('id: xiaoluo-room','id: "xiaoluo-room-next"'))
   assert.deepEqual(change.config,f.config)
   const json=JSON.stringify([{insert:[{id:'xiaoluo-room',name:f.original,config:f.config}]}])
-  assert.equal(migrate(json,f.entry).updated,json.replace(f.original,f.entry))
+  assert.equal(migrate(json,f.entry).updated,json.replace(f.original,f.entry).replace('xiaoluo-room','xiaoluo-room-next'))
   for(const bad of [f.source+f.source,f.source+'- id: xiaoluo-room\n  disabled: true\n','[]',f.source.replace('plugin.mjs','unknown')])
     assert.throws(()=>migrate(bad,f.entry))
 })
@@ -125,4 +125,36 @@ test('fresh Git install targets the pinned plugin only and refuses existing inst
   write(f.file,'[]')
   assert.throws(()=>freshTarget(f.profile,'main'))
   assert.equal(freshTarget(f.profile,sha),'git+https://github.com/simonxluo/xiaoluo-room.git#'+sha+'&path:/plugin')
+})
+
+test('real Cordis keeps an old fiber on path-only writes, remounts on upgrade and rollback',async t=>{
+  const {createRequire}=await import('node:module')
+  const {pathToFileURL}=await import('node:url')
+  const local=createRequire(new URL('../installer/package.json',import.meta.url))
+  const {Context}=await import(pathToFileURL(local.resolve('@deepseek-ai/cordis')))
+  const {Loader}=await import(pathToFileURL(local.resolve('@deepseek-ai/cordis-plugin-loader')))
+  const f=fixture(t),events=[]
+  const loader=new Loader(new Context(),{baseUrl:import.meta.url})
+  loader.import=async name=>({name:'xiaoluo-room',apply(ctx){
+    events.push(['start',name])
+    ctx.effect(()=>()=>events.push(['stop',name]))
+  }})
+  const {parse}=local('yaml')
+  const set=async text=>{
+    const [row]=parse(text,{logLevel:'silent'})[1].insert
+    await loader.root.update([row])
+    await loader.store[row.id].fiber.await()
+  }
+  await new Promise(resolve=>setTimeout(resolve,50))
+  await set(f.source)
+  await set(f.source.replace(f.original,f.entry))
+  assert.deepEqual(events,[['start',f.original]])
+  const {updated}=migrate(f.source,f.entry)
+  await set(updated)
+  assert.deepEqual(events.slice(1),[['stop',f.original],['start',f.entry]])
+  await set(f.source)
+  assert.deepEqual(events.slice(3),[['stop',f.entry],['start',f.original]])
+  await loader.root.update([])
+  assert.throws(()=>migrate(f.source+'- id: xiaoluo-room-next\n  disabled: true\n',f.entry))
+  assert.equal(parse(migrate(updated,f.original).updated,{logLevel:'silent'})[1].insert[0].id,'xiaoluo-room')
 })

@@ -4,5 +4,10 @@
   "type": "module",
   "dependencies": {
     "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/cordis-plugin-loader": "1.2.1",
+    "node-addon-require-builtin": "0.1.10"
   }
 }

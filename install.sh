@@ -5,7 +5,7 @@ install_xiaoluo_desktop() (
   umask 077
   [[ "$(uname -s)" = Darwin && "$(id -u)" != 0 ]] || { echo 'Run as the macOS Desktop user' >&2; exit 1; }
   node -e 'if(+process.versions.node.split(".")[0]<24) process.exit(1)' || { echo 'Node 24+ required' >&2; exit 1; }
-  local tag='v2.10.1' expected='BUILD_SHA256'
+  local tag='v2.10.2' expected='BUILD_SHA256'
   local base="https://github.com/simonxluo/xiaoluo-room/releases/download/$tag"
   local home="${DSH_HOME:-$HOME/.dsh}"
   [[ -d "$home/profiles/desktop" && ! -L "$home" && "$home" = /* ]] || { echo 'Desktop profile required' >&2; exit 1; }
@@ -24,7 +24,13 @@ install_xiaoluo_desktop() (
     expected="$(awk '$2=="room-desktop.tar.gz"{print $1}' SHA256SUMS)"
   fi
   [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || exit 1
-  fetch_room_release room-desktop.tar.gz
+  if [[ "${1:-}" == --archive ]]; then
+    [[ "${2:-}" = /* && -f "$2" && ! -L "$2" ]] || exit 1
+    cp "$2" room-desktop.tar.gz
+    shift 2
+  else
+    fetch_room_release room-desktop.tar.gz
+  fi
   printf '%s  room-desktop.tar.gz\n' "$expected" | shasum -a 256 -c -
   tar -xzf room-desktop.tar.gz
   node --input-type=module -e 'import {workerVersion} from "./plugin/src/protocol.mjs"; if ("v"+workerVersion!==process.argv[1])process.exit(1)' "$tag"

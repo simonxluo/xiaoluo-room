@@ -9,11 +9,16 @@ import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createRequire} from 'node:module'
+import {pathToFileURL} from 'node:url'
+import {DatabaseSync} from 'node:sqlite'
 import {init} from '../plugin/src/mac.mjs'
 import {workerVersion} from '../plugin/src/protocol.mjs'
 import {host} from '../plugin/src/host.mjs'
 
-const {parse}=createRequire(new URL('../installer/package.json',import.meta.url))('yaml')
+const local=createRequire(new URL('../installer/package.json',import.meta.url))
+const {parse}=local('yaml')
+const {Loader}=await import(pathToFileURL(local.resolve('@deepseek-ai/cordis-plugin-loader')))
+const {Context}=await import(pathToFileURL(local.resolve('@deepseek-ai/cordis')))
 assert.equal(process.platform,'darwin')
 const home=realpathSync(mkdtempSync(join(tmpdir(),'test Desktop ')))
 const profile=join(home,'.dsh/profiles/desktop'),state=join(home,'Library/Application Support/XiaoluoRoom')
@@ -48,17 +53,33 @@ try{
     assert.equal(url.href,config.endpoint+'device')
     return Response.json(await room.device(body))
   }
-  assert.match(cmd('--after-job',job),/Backup verified/)
+  const loader=new Loader(new Context(),{baseUrl:import.meta.url})
+  let released=false
+  loader.import=async name=>{
+    if(name===old)return {name:'xiaoluo-room',apply(ctx){
+      const db=new DatabaseSync(join(state,'receiver.sqlite'))
+      db.exec('BEGIN IMMEDIATE')
+      ctx.effect(()=>()=>{setTimeout(()=>{db.close();released=true},400)})
+    }}
+    const {apply}=await import(name)
+    return {name:'xiaoluo-room',apply}
+  }
+  await wait(100)
+  await loader.root.update(parse(initial)[0].insert)
+  await loader.store['xiaoluo-room'].fiber.await()
+  stop=async()=>{await loader.root.update([]);await wait(250)}
+  assert.match(cmd('--archive',resolve('dist/room-desktop.tar.gz'),'--after-job',job),/Backup verified/)
   await wait(1100)
   assert.equal(read(overlay),initial)
   unlinkSync(journal)
   await until(()=>read(overlay)!==initial)
   const entry=parse(read(overlay))[0].insert[0]
   assert.deepEqual(entry.config,config)
-  const {apply}=await import(entry.name)
-  await apply({effect:start=>{stop=start()}},entry.config)
+  await loader.root.update([entry])
+  await loader.store[entry.id].fiber.await()
   const folder=join(releases,readdirSync(releases)[0])
   await until(()=>read(join(folder,'upgrade.log')).includes('verified'))
+  assert(released)
   assert.equal(room.approvalState().worker.version,workerVersion)
   const {id:probe}=room.create({id:id(),target:'mac',goal:'check',diagnostic:true})
   await until(()=>room.state().jobs.some(j=>j.id===probe&&j.state==='done'))

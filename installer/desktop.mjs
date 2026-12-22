@@ -28,18 +28,22 @@ function yaml(text) {
   check(isSeq(doc.contents)&&!doc.errors.length,'invalid profile YAML')
   return doc
 }
+// Cordis reconciles live entries by id. Changing only the module path
+// retains the old fiber. Swap ids in the SAME row so removal precedes
+// activation, including on rollback. Configuration and pairing are stable.
+const slots=['xiaoluo-room','xiaoluo-room-next']
 function receiver(doc) {
   const rows=[]
   for(const patch of doc.contents.items){
-    if(patch?.get?.('id')==='xiaoluo-room')throw Object.assign(Error('ambiguous receiver override'),{safe:true})
+    check(!slots.includes(patch?.get?.('id')),'ambiguous receiver override')
     const inserts=patch?.get?.('insert')
     if(isSeq(inserts)) for(const row of inserts.items)
-      if(row?.get?.('id')==='xiaoluo-room')rows.push(row)
+      if(slots.includes(row?.get?.('id')))rows.push(row)
   }
   check(rows.length===1 && !rows[0].get('disabled'),'expected one enabled standalone Desktop receiver')
   return rows[0]
 }
-// Only replace the name scalar. Preserve comments, !!js expressions, permissions,
+// Only replace the id and name scalars. Preserve comments, !!js expressions, permissions,
 // the actual active IM adapter and all private settings, even on JSON profiles.
 export function migrate(text,entry) {
   const doc=yaml(text), row=receiver(doc), name=row.get('name',true)
@@ -48,12 +52,19 @@ export function migrate(text,entry) {
   const config=row.get('config')?.toJSON()
   check(config && ['state','root','workspace','output','client'].every(k=>typeof config[k]==='string' && isAbsolute(config[k])) &&
     typeof config.endpoint==='string' && config.endpoint.startsWith('https://'),'incomplete receiver settings')
-  const [start,end]=name.range
-  const updated=text.slice(0,start)+JSON.stringify(entry)+text.slice(end)
+  const id=row.get('id',true), original=name.value
+  check(isScalar(id) && !id.anchor && !name.anchor &&
+    ['PLAIN','QUOTE_DOUBLE','QUOTE_SINGLE'].includes(id.type),'ambiguous receiver id')
+  const next=slots.find(slot=>slot!==id.value)
+  let updated=text
+  const fields=[[id,next],[name,entry]].sort(([a],[b])=>b.range[0]-a.range[0])
+  for(const [field,value] of fields){
+    const [start,end]=field.range
+    updated=updated.slice(0,start)+JSON.stringify(value)+updated.slice(end)
+    field.value=value
+  }
   const after=yaml(updated)
-  const original=name.value
-  name.value=entry
-  check(receiver(after).get('name')===entry && isDeepStrictEqual(doc.toJS(),after.toJS()),'unrelated profile changes')
+  check(receiver(after).get('id')===next && receiver(after).get('name')===entry && isDeepStrictEqual(doc.toJS(),after.toJS()),'unrelated profile changes')
   return {updated,original,config}
 }
 

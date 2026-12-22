@@ -8,7 +8,7 @@ mkdir -p "$stage/installer" "$stage/plugin"
 cp installer/{desktop.mjs,package.json,package-lock.json} "$stage/installer/"
 tar -xzf room-plugin.tar.gz -C "$stage/plugin"
 for dir in installer plugin; do
-  (cd "$stage/$dir" && npm ci --no-bin-links --ignore-scripts --no-audit --no-fund)
+  (cd "$stage/$dir" && npm ci --omit=dev --no-bin-links --ignore-scripts --no-audit --no-fund)
 done
 tag="v$(node -p 'require("./plugin/package.json").version')"
 grep -Fq "tag='$tag'" install.sh
