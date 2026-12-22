@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoluo-room",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "type": "module",
   "license": "MIT",
   "description": "Xiaoluo Room for DSH: meetings, paired Mac execution, server scheduling, approvals and delivery",

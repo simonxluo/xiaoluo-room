@@ -21,6 +21,28 @@ function operation(p,c,calls) {
     return actual;
   } catch { return; }
 }
+// Only retransmit an immutable observation, never the native response. Keep
+// draining a finished turn within the old 3.5s reporting budget.
+async function reportEnd(exchange,receipt,deadline,signal) {
+  const until=Math.min(deadline,Date.now()+3500);
+  for (const backoff of [0,100,250]) {
+    if (backoff) {
+      if (signal.aborted || Date.now()+backoff>=until) return;
+      await delay(backoff,undefined,{signal});
+      if (signal.aborted || Date.now()>=until) return;
+    }
+    // A local timeout or cancellation still gets one terminal report.
+    const remaining=until-Date.now();
+    const timeout=AbortSignal.timeout(remaining>0?Math.min(1000,remaining):1000);
+    try {
+      const ack=await exchange(receipt,timeout);
+      if (ack?.key===receipt.key && ack.closed===true) return;
+      if (ack!=null) return; // A protocol mismatch is not a transport error.
+    } catch (err) {
+      if (err?.status && err.status<500) return;
+    }
+  }
+}
 export function approvalsFor({session,calls,job,signal,exchange,details=false,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
   let closed=false;
@@ -32,7 +54,8 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     r.stop.abort();
     if (!['allowed-once','rejected','cancelled','unavailable'].includes(outcome)) outcome='unconfirmed';
     if (!r.opened) return;
-    const end=Promise.resolve().then(()=>exchange({kind:'end',key:r.key,outcome},AbortSignal.timeout(3500)))
+    const receipt=Object.freeze({kind:'end',key:r.key,outcome});
+    const end=Promise.resolve().then(()=>reportEnd(exchange,receipt,r.deadline,signal))
       .catch(()=>{}).finally(()=>reports.delete(end));
     reports.add(end);
   }

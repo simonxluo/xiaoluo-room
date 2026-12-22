@@ -16,10 +16,10 @@ function interaction(respond) {
 const harness={
   createSession:async()=>'local',
   async ask(id,prompt,opts) {
-    if (!opts.onInteraction) return 'No approval channel';
+    if (!opts.onInteraction) return '{"op":"finish","text":"No approval channel"}';
     const answer=Promise.withResolvers();
     opts.onInteraction(interaction(r=>{
-      answer.resolve(r.value.outcome);
+      answer.resolve(JSON.stringify({op:'finish',text:r.value.outcome}));
       return {accepted:true};
     }));
     return answer.promise;

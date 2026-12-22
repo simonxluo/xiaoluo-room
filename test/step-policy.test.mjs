@@ -1,0 +1,161 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {generateKeyPairSync,randomUUID} from 'node:crypto';
+import {mkdtemp,realpath,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {host} from '../src/host.mjs';
+import {envelope} from '../src/auth.mjs';
+import {hello,receiverApprovals} from '../src/protocol.mjs';
+import {once} from '../src/mac.mjs';
+import {instruction} from '../src/agent.mjs';
+
+const key=()=>randomUUID().replaceAll('-','');
+function fixture(t){
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+  const room=host({db:':memory:',principal:()=> 'owner',waitMs:0,send:async()=> 'receipt',
+    capacity:()=>({pauseBackground:true})});
+  t.after(()=>room.close());
+  room.owner({op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')});
+  const state=()=>room.approvalState();
+  const create=()=>room.create({id:key(),target:'mac',goal:'test'});
+  const call=data=>room.device(envelope(privateKey,data));
+  const set=mode=>{
+    const {revision,device}=state().access;
+    return room.owner({id:key(),op:'configureAccess',step:revision,check:true,
+      value:{device,mode,confirm:mode==='full'?'grant-future-mac-approvals':'change-mode'}});
+  };
+  const poll=(text=hello('host',true))=>call({op:'poll',text});
+  const claim=(id,capabilities)=>call({op:'claim',protocol:3,id,step:0,capabilities});
+  return {state,create,call,set,poll,claim,room};
+}
+async function tmp(t){
+  const root=await realpath(await mkdtemp(join(tmpdir(),'step-policies-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  return {root,state:root,output:root};
+}
+
+test('idle receiver reports local policy once per negotiated change, never sets owner access',async t=>{
+  const f=fixture(t),ops=[];
+  const call=d=>{ops.push(d.op);return f.call(d)};
+  const opts={call,approvalMode:'strict'};
+  assert.equal(await once(opts),false);
+  await once(opts);
+  assert.deepEqual(ops,['poll','approvalCapabilities','poll']);
+  assert.deepEqual(f.state().worker.approvalCapabilities,{policy:'strict',maxPending:8,maxTotal:null,detailsBytes:98304});
+  await once({...opts,approvalMode:'tiered'});
+  assert.equal(f.state().worker.approvalCapabilities.policy,'tiered');
+  assert.equal(f.state().access.mode,'auto');
+  await f.poll(hello('local',true));
+  assert.equal(f.state().worker.approvalCapabilities,undefined);
+  await once({call,mode:'local'});
+  assert.deepEqual(f.state().worker.approvalCapabilities,{policy:'native',maxPending:8,maxTotal:null,detailsBytes:3000});
+  const {id}=f.create();
+  const local=await f.claim(id,receiverApprovals('local'));
+  assert.equal(local.stepPolicy.native,true);
+  assert.equal(local.stepPolicy.routine,null);
+  f.room.owner({op:'cancel',value:id,step:0});
+  await once({call,mode:'headless'});
+  assert.equal(f.state().worker.approvalCapabilities.policy,'none');
+});
+
+test('new receiver omits extensions against legacy host and still reports its result',async t=>{
+  const id=key(),ops=[];
+  const call=async data=>{
+    ops.push(data.op);
+    assert.ok(!Object.hasOwn(data,'capabilities'));
+    if (data.op==='poll')return {protocol:3,job:{id,step:0,target:'mac',goal:'test',expires:Date.now()+600000}};
+    if (data.op==='claim')return {protocol:3,state:'running',approvalVersion:1,approvalLease:key(),reviewPolicy:1};
+    return {protocol:3,state:'ready'};
+  };
+  await once({...await tmp(t),call,ask:async job=>{
+    assert.equal(job.stepPolicy,undefined);
+    assert.equal(job.reviewPolicy,1);
+    return {op:'finish',text:'ok'};
+  }});
+  assert.ok(ops.includes('finish'));
+});
+
+test('2.5 and 2.9 keep their original claims without inventing a local tiered confirmation',async t=>{
+  for(const version of ['2.5.0','2.9.0']){
+    const f=fixture(t);
+    const {id}=f.create();
+    assert.equal((await f.poll('xl3/'+version+'/host/ready')).approvalCapabilities,undefined);
+    const response=await f.claim(id);
+    assert.equal(response.stepPolicy,undefined);
+    assert.equal(response.reviewPolicy,version==='2.9.0'?1:undefined);
+    assert.equal(f.state().worker.approvalCapabilities,undefined);
+    assert.equal(f.state().stepPolicies[0].routine,version==='2.9.0'?null:false);
+  }
+});
+
+test('invalid capability reports leave the job claimable and do not alter access',async t=>{
+  const f=fixture(t),{id}=f.create();
+  assert.equal((await f.poll()).approvalCapabilities,1);
+  const caps=receiverApprovals('host','tiered');
+  for(const extra of [{mode:'full'},{policy:'full'},{maxPending:10},{maxTotal:24},{detailsBytes:0}]){
+    await assert.rejects(f.claim(id,{...caps,...extra}));
+    await assert.rejects(f.call({op:'approvalCapabilities',protocol:3,capabilities:{...caps,...extra}}));
+    assert.equal(f.state().access.mode,'auto');
+    assert.deepEqual(f.state().stepPolicies,[]);
+  }
+  assert.equal((await f.claim(id,caps)).reviewPolicy,1);
+});
+
+test('active claim reflects the receiver setting and mode, not suggested prompt text',async t=>{
+  for(const mode of ['auto','ask','full'])for(const approvalMode of ['strict','tiered']){
+    const f=fixture(t);
+    if(mode!=='auto')f.set(mode);
+    const {id}=f.create();
+    const routine=mode!=='ask' && approvalMode==='tiered';
+    let observed;
+    await once({...await tmp(t),call:f.call,approvalMode,ask:async job=>{
+      observed={job,policy:f.state().stepPolicies[0]};
+      return {op:'finish',text:'ok'};
+    }});
+    const {job,policy}=observed;
+    assert.equal(job.reviewPolicy,routine?1:undefined);
+    assert.deepEqual(policy,job.stepPolicy);
+    assert.deepEqual(policy,{job:id,step:0,target:'mac',mode,routine,grant:mode==='full'?'full':null,active:mode==='full',reason:null});
+    const prompt=instruction({...job,tiered:routine},undefined,true);
+    assert.equal(prompt.includes('Full Access'),mode==='full');
+    assert.doesNotMatch(prompt,/需单独确认/);
+    assert.deepEqual(f.state().stepPolicies,[]);
+  }
+});
+
+test('earlier task stays outside Full Access and live step changes are visible',async t=>{
+  const f=fixture(t);
+  const early=f.create();
+  f.set('full');
+  await f.poll();
+  const caps=receiverApprovals('host','tiered');
+  const old=await f.claim(early.id,caps);
+  assert.equal(old.stepPolicy.reason,'before-mode');
+  assert.equal(old.stepPolicy.grant,null);
+  f.room.owner({op:'cancel',value:early.id,step:0});
+  for(const scenario of ['unconfirmed','changed','revoked']){
+    const {id}=f.create();
+    await f.poll();
+    const {approvalLease:lease}=await f.claim(id,caps);
+    const exchange=request=>f.call({id,step:0,lease,op:'approval',protocol:3,request});
+    const grant=f.state().taskGrants[0];
+    assert.equal(grant.scope,'full');
+    if(scenario==='changed')f.set('ask');
+    else if(scenario==='revoked')f.room.owner({id:key(),op:'decide',step:0,check:true,
+      value:{job:id,key:grant.key,choice:'revoke-task'}});
+    else{
+      const r=await exchange({kind:'open',key:key(),tool:'job_list',args:'{}',deadline:Date.now()+30000});
+      assert.equal(r.choice,'allowed-once');
+      await exchange({kind:'end',key:r.key,outcome:'unconfirmed'});
+    }
+    const [p]=f.state().stepPolicies;
+    assert.equal(p.reason,scenario);
+    assert.equal(p.grant,null);
+    assert.equal(p.active,false);
+    assert.equal(p.mode,'full');
+    assert.equal(f.state().access.mode,scenario==='changed'?'ask':'full');
+    f.room.owner({op:'cancel',value:id,step:0});
+    if(scenario==='changed')f.set('full');
+  }
+});

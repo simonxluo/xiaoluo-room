@@ -121,12 +121,12 @@ test('symlink and hash mismatch must fail closed, large originals are never uplo
     assert.equal(content().zh_cn.content[2][0].href,link+'files/'+id);
   }});
 });
-test('DSH uses an isolated session, plain text terminates',async()=>{
+test('DSH uses an isolated session, embedded commands never finish or hand off',async()=>{
   const ask=dsh({createSession:async()=> 'dedicated',workspaceSession:s=>({ask:async(prompt,opts)=>{
     assert.equal(s,'dedicated');assert.equal(opts.finalAnswerOnly,true);assert.match(prompt,/goal/);
     return '{"op":"handoff","text":"move"}';
   }})},'/workspace');
   assert.equal((await ask({id:'1',target:'server',expires:Date.now()+5000,goal:'start'})).op,'handoff');
-  assert.equal(answer('some {"op":"handoff"}').op,'finish');
-  assert.throws(()=>answer('{"op":"create","text":"x"}'));
+  assert.equal(answer('some {"op":"handoff"}').op,'needs_input');
+  assert.equal(answer('{"op":"create","text":"x"}').op,'needs_input');
 });

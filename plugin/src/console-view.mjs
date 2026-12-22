@@ -66,7 +66,7 @@ export function approvalPhase(request, isExpired, fresh, visible) {
 
 export function jobSection(job, lane, approval) {
   if (['done', 'cancelled'].includes(job.state)) return 'past';
-  if (job.state === 'unknown' || (lane?.status === 'review' && lane.blockerId === job.id) ||
+  if (job.execution === 'needs_review' || job.state === 'unknown' || (lane?.status === 'review' && lane.blockerId === job.id) ||
       (job.state === 'running' && ['review', 'rejectOnly'].includes(approval))) return 'review';
   if (['paused', 'expired'].includes(job.state)) return 'paused';
   return 'active';
@@ -74,5 +74,33 @@ export function jobSection(job, lane, approval) {
 
 export function mayExtend(job) {
   return job.canExtend !== false && (job.state === 'expired' || job.state === 'paused') &&
-    !['needs_approval', 'needs_input', 'failed'].includes(job.outcome);
+    job.execution !== 'needs_review' && !['needs_approval', 'needs_input', 'failed', 'needs_review'].includes(job.outcome);
+}
+
+// The preference can change after claim. Display the live decision for this step separately.
+export function policySummary(row) {
+  if (!row) return '';
+  const reason = {
+    'before-mode':'创建时未启用当前 Full Access', changed:'设备模式已更改',
+    expired:'审批已过期', unconfirmed:'设备回执未确认', conflict:'设备回执冲突，请核对',
+    rejected:'操作被拒绝', cancelled:'操作已取消', unavailable:'审批通道不可用', revoked:'后续授权已撤销'
+  }[row.reason];
+  const grant = row.grant && !row.active ? '等待首项回执' :
+    {full:'Full Access 自动批准', step:'本步自动批准', edits:'仅自动批准常规编辑'}[row.grant];
+  const routine = row.native ? '依本机 DSH 策略' : row.routine === true ? '常规读取免问' :
+    row.routine === false ? '按项请求' : '读取策略未确认';
+  return [reason, grant || routine].filter(Boolean).join(' · ');
+}
+
+export function dependencyLabel(job) {
+  const parent = job.dependency;
+  if (!parent || parent.accepted || job.state !== 'queued') return '';
+  if (parent.canAccept) return '待验收前项';
+  if (['expired', 'paused', 'cancelled', 'unknown'].includes(parent.state)) return '前项待核对';
+  return '等待前项验收';
+}
+
+export function canSelectParent(job) {
+  return ordinaryJob(job) && job.verifiable!==false && !job.accepted && !['cancelled','unknown'].includes(job.state) &&
+    !['needs_review','failed','needs_approval','needs_input'].includes(job.execution);
 }

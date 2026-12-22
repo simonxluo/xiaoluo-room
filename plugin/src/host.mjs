@@ -2,13 +2,17 @@ import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
-import { poolCapable, protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
+import { poolCapable, protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable,
+  canReportApprovals, checkReceiverApprovals } from './protocol.mjs';
 import { preferences, effectiveMinutes, mediaKeys, pick } from './preferences.mjs';
 import { approvalClock } from './approval-clock.mjs';
 import { deviceSettings } from './device-settings.mjs';
 import { deliver } from './feishu.mjs';
 import {accessPolicy} from './access.mjs';
+import {acceptParent, dependencyView, matchedReceipt} from './dependencies.mjs';
+import {dependencyLabel} from './console-view.mjs';
 import { approvalHub, approvalVersion } from './approval-hub.mjs';
+import { reviewRequired } from './results.mjs';
 
 function approvalPage(link) {
   if (!link) return '';
@@ -109,13 +113,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
   timer.unref();
   signal();
 
-  function create({id, target, goal, minutes, diagnostic, quick=false}) {
+  function create({id, target, goal, minutes, diagnostic, quick=false, after}) {
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
     if (quick) requireThat(online() && poolCapable(worker) && worker.executorReady && target==='mac','quick unavailable');
     const key=hash(id).slice(0,32);
     const first=!q.one('SELECT 1 FROM roots WHERE id=?',key);
-    const job = q.create({id:key, target, goal,
+    const job = q.create({id:key, target, goal,after,
       quick,minutes:diagnostic||quick?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:quick?0:options().handoffs},
       {rejectUnresolved:true});
     if (job.state==='archived') return job;
@@ -149,6 +153,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
       return {notified:!!receipt};
     }
     const v3 = data?.protocol === protocol;
+    if (v3 && data.op==='approvalCapabilities') {
+      requireThat(Object.keys(data).length===3 && online());
+      worker.approvalCapabilities=checkReceiverApprovals(worker,data.capabilities);
+      return {protocol,accepted:true};
+    }
     if (v3 && data.op==='approval') {
       const response=approvals.device(data);
       lastPoll=Date.now();
@@ -162,7 +171,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const terminal = ['finish','handoff','uncertain','needs_input','needs_approval','failed'];
     requireThat(data && (['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op)
       || (v3 && terminal.includes(data.op))));
-    requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k) || (v3 && k==='protocol')));
+    requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k) ||
+      (v3 && (k==='protocol' || data.op==='claim' && k==='capabilities'))));
     if (data.op === 'poll' || data.op === 'status') {
       if (data.op==='status' && data.text==='xl3:reconcile') {
         requireThat(/^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
@@ -172,6 +182,14 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const caps = capabilities(data.text);
       requireThat(!data.artifact && (data.text===undefined || caps));
       const extension = settingsCapable(caps) ? {settingsVersion} : {};
+      if (canReportApprovals(caps)) {
+        if (online() && worker?.version===caps.version && worker.mode===caps.mode && worker.approvalCapabilities)
+          caps.approvalCapabilities=worker.approvalCapabilities;
+        if (data.op==='poll') {
+          extension.approvalCapabilities=1;
+          extension.reportedPolicy=caps.approvalCapabilities?.policy??null;
+        }
+      }
       if (caps && Number(caps.version.split('.')[1])>=4 && approvalCapable(caps)) extension.meeting=prefs.meeting();
       const negotiate = extension.settingsVersion && (!online() || !settingsCapable(worker) || worker.mode!==caps.mode);
       if (data.op==='poll') requireThat(!wake,'only one listener');
@@ -211,17 +229,23 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const lane = data.op!=='claim' ? 'any' : v3 ?
       (q.get(data.id)?.diagnostic ? 'diagnostic':poolCapable(worker)&&q.quick(data.id)?'quick':'work') :
       (legacyProbe()?.id===data.id ? 'diagnostic':'any');
+    const report=Object.hasOwn(data,'capabilities')?checkReceiverApprovals(worker,data.capabilities):null;
     const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
+    if (report) worker.approvalCapabilities=report;
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
     if (v3 && lane==='work' && approvalCapable(worker)) {
       // Never advertise extra execution time to a receiver with a fixed clock.
       const minutes=effectiveMinutes(worker,options().approvalMinutes);
       const windowMs=minutes*60000, reserve=minutes>=30?options().waitWindows*windowMs:0;
-      const policy=access.state();
-      const tiered=policy.mode!=='ask' && poolCapable(worker) && Number(worker.version.split('.')[1])>=8;
-      const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered,policy);
+      const requested=access.state();
+      const policy=q.policyFor(data.id,requested);
+      const tiered=policy.mode!=='ask' && poolCapable(worker) && Number(worker.version.split('.')[1])>=8 &&
+        (report?report.policy==='tiered':!canReportApprovals(worker));
+      const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered,
+        {...policy,requested:requested.mode,native:worker.mode==='local',routine:tiered && !report?null:tiered});
       return {state,protocol,approvalVersion,approvalLease:channel.lease,
+        ...(report?{stepPolicy:channel.policy()}:{}),
         ...(poolCapable(worker)?{approvalDetails:1}:{}),
         ...(tiered?{reviewPolicy:1}:{}),
         ...(minutes>5?{approvalWindowMs:windowMs}:{}),
@@ -258,9 +282,17 @@ export function host({ db, root, link, server, send, principal, ready: connected
       lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
     }
-    if (op==='new' || op==='probe') {
+    if(op==='accept'){
+      acceptParent(q,data);
+      signal();
+      return '前项已验收，后续任务将按可用资源调度。';
+    }
+    // A separate operation ensures an older server cannot silently omit
+    // the dependency and dispatch the child as ordinary independent work.
+    if (op==='new' || op==='newAfter' || op==='probe') {
+      requireThat(op==='newAfter'?typeof data.after==='string':data.after===undefined);
       const diagnostic = op === 'probe';
-      const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic,quick:data.quick});
+      const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic,quick:data.quick,after:data.after});
       requireThat(job.state!=='archived','request already handled');
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
@@ -288,14 +320,23 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const matches=q.db.prepare("SELECT * FROM jobs WHERE diagnostic=0 AND id LIKE ? LIMIT 2").all(prefix+'%');
       if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
       const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
+      if (j.state==='queued') {
+        const parent=q.one('SELECT parent FROM job_dependencies WHERE job=?',j.id)?.parent;
+        const waiting=dependencyLabel(dependencyView(q,parent,false,j));
+        if (waiting) return head+' · '+waiting+' '+j.dependency.id.slice(0,8)+'，尚未领取。';
+      }
       if (!j.result) return head+' · '+({running:j.progress||'执行中',queued:'等待领取',cancelled:'已关闭',
         paused:j.progress||'已暂停',expired:'已到期',unknown:'执行结果待核对'}[j.state]||'暂无结果')+'，尚无可校验的结果。';
-      const {text,artifact}=JSON.parse(j.result);
-      const step=q.one('SELECT digest FROM step_reports WHERE id=? AND step=?',j.id,j.step);
-      if (!step || step.digest!==hash(JSON.stringify([j.target,'finish',text,artifact])))
+      const {text}=JSON.parse(j.result);
+      if (!q.quick(j.id) && reviewRequired(text))
+        return head+' · 结果待核对，'+(j.state==='done'&&j.receipt?'已投递':'投递未确认')+
+          '。请核对原设备记录，未自动重跑。\n'+text.slice(0,400);
+      const step=matchedReceipt(q,j);
+      if (!step)
         return head+' · 缺少匹配的执行回执，无法校验。';
+      const accepted=q.one('SELECT 1 FROM job_acceptance WHERE job=? AND step=? AND digest=?',j.id,step.step,step.digest);
       return head+' · 结果与执行回执一致，'+(j.state==='done'&&j.receipt?'已投递':'投递未确认')+
-        '。仅核对回执，内容正确性仍需核对。\n'+text.slice(0,400)+(text.length>400?'…':'');
+        (accepted?'。前项已验收。\n':'。仅核对回执，内容正确性仍需核对。\n')+text.slice(0,400)+(text.length>400?'…':'');
     },
     approvalState:()=>approvalState(),
     download:(id,res,method)=>{
@@ -316,7 +357,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
         return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};
       });
-      return {...approvalState(jobs),preferences:prefs.state(contact?worker:null),macSettings:settings.state(worker),capacity:resources,dispatch,jobs};
+      return {...approvalState(jobs),preferences:prefs.state(contact?worker:null),macSettings:settings.state(worker),capacity:resources,dispatch,jobs,dependenciesVersion:1};
     },
     close() {
       closed=true; clearInterval(timer); wake?.(); approvals.close(); q.close();

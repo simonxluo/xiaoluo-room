@@ -12,7 +12,7 @@ import {valid,mediaKeys} from './preferences.mjs';
 import {approvalClock} from './approval-clock.mjs';
 import { extendedApprovalWindow } from './approval-hub.mjs';
 import { macSettings } from './mac-settings.mjs';
-import { hello, runUntil, workerVersion } from './protocol.mjs';
+import { hello, runUntil, workerVersion, receiverApprovals } from './protocol.mjs';
 import { checked, report, flushReports, reconcile, save } from './reports.mjs';
 import { prepare } from './media.mjs';
 
@@ -109,6 +109,14 @@ export async function once(opts) {
   syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
   if (!job?.diagnostic) await sync;
+  if (protocol===3 && reply.approvalCapabilities===1) {
+    const capabilities=receiverApprovals(mode,opts.approvalMode);
+    // Old hosts require the original poll/claim vocabulary. Only reply to
+    // an explicit capability offer. Idle polls report changes just once.
+    if (!job && reply.reportedPolicy!==capabilities.policy)
+      await call({protocol,op:'approvalCapabilities',capabilities},AbortSignal.timeout(3500));
+    opts={...opts,capabilities};
+  }
   if (!job) return false;
   if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
     // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
@@ -132,7 +140,7 @@ async function execute(opts,job,modern,accepted) {
   const wrap=data=>({...data,id,step,...(modern?{protocol:3}:{})});
   const event=data=>call(wrap(data));
   await journal('offered');
-  const claimed=await event({op:'claim'});
+  const claimed=await event({op:'claim',...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
   accepted?.();
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
@@ -217,7 +225,8 @@ async function execute(opts,job,modern,accepted) {
       active.throwIfAborted();
       await journal('started');
       progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
-      result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,approvalWindowMs},out,active,kind=>{
+      result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
+        stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') progress('等待 Mac 工具审批');
         else if (kind==='resumed') progress('审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
@@ -308,7 +317,7 @@ async function receive(config,signal,connection,key) {
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
       const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
       if (signal?.aborted) break;
-      await once({pool,call,state,ask:runner.ask,output,root,available,mode,signal,settings});
+      await once({pool,call,state,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;

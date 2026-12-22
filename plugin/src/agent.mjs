@@ -3,6 +3,7 @@ import { permittedText } from './privacy.mjs';
 import { requireThat } from './queue.mjs';
 import { classify } from './permissions.mjs';
 import { approvalsFor } from './approval-client.mjs';
+import { reviewRequired, reviewResult } from './results.mjs';
 
 // DSH tools keep the device's existing permissions. Only this adapter can request a handoff.
 export function instruction(job, out, review = false) {
@@ -13,10 +14,13 @@ export function instruction(job, out, review = false) {
     '只在确实需要另一台设备的资源时移交，写清已完成的工作和缺少的步骤。还可移交 '+job.left_count+' 次。',
     '最终只输出一行 JSON，完成时用 {"op":"finish","text":"给用户的结果"}，移交时用 {"op":"handoff","text":"下一步和必要资料"}。',
     '缺少具体信息时返回 {"op":"needs_input","text":"需要用户补充什么"}，遇到未获批准的操作时用 needs_approval。确认失败且没有未决操作时用 failed。不得把疑问、失败或等待批准说成已经完成。',
-    ...(review && job.tiered ? [
-      '优先用 read、grep 读取工作区内明确的普通文件，用 job_list 查看任务状态。遵循工具的实际权限决定。普通文件新建和局部编辑可由本人按任务授权。命令、批量修改、安装及越界操作需单独确认。遇到拒绝请停止并说明，禁止改用其他途径重试。'
-    ] : review ? [
-      '按控制台当前授权模式使用工具。工具需要确认时由 DSH 发起申请，等候结果，不要在聊天中重复索要授权。',
+    ...(review ? [
+      job.stepPolicy?.grant==='full' && job.stepPolicy.active
+        ? '领取时本步骤已启用 Full Access，可核对的申请由控制台自动处理。授权可能变化，本机权限仍生效。'
+        : job.stepPolicy?.mode==='ask'?'领取时本步骤逐项申请批准，所有者可临时授权。':
+          job.stepPolicy?'按本步骤实际授权使用工具。':'按控制台当前授权模式使用工具。',
+      ...(job.tiered?['优先用 read、grep 读取工作区内明确的普通文件，用 job_list 查看任务状态。']:[]),
+      '需要确认时由 DSH 发起申请，等候实际结果，不要在聊天中重复索要授权。除非有明确证据，不要把审批失败归咎于用户拒绝。',
       '列明操作目标，不绕过拒绝或擅自扩大权限。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
     ] : []),
@@ -25,17 +29,29 @@ export function instruction(job, out, review = false) {
   ].join('\n');
 }
 export function answer(raw) {
-  requireThat(typeof raw === 'string' && raw.trim());
-  const value = permittedText(raw).trim().replace(/^\x60\x60\x60(?:json)?\s*/i,'').replace(/\s*\x60\x60\x60$/,'');
+  if (typeof raw!=='string' || !raw.trim()) return reviewResult('设备没有返回有效的文字结果。');
+  const text=permittedText(raw).trim();
+  const value=/^\x60{3}(?:json)?([\s\S]*)\x60{3}$/i.exec(text)?.[1].trim()??text;
   let obj;
   try { obj = JSON.parse(value); } catch {
-    // Ordinary text ends this job. Do not search for embedded commands.
-    return {op:/[?？]$/.test(value) ? 'needs_input' : 'finish',text:raw.trim()};
+    // Text-only quick questions have a separate path. A tool-capable turn
+    // must produce exactly one envelope before it can complete or hand off.
+    if (/[?？]$/.test(value) && !reviewRequired(text) && text.length<=2800)
+      return {op:'needs_input',text};
+    return reviewResult(text);
   }
-  requireThat(obj && ['handoff','finish','needs_input','needs_approval','failed'].includes(obj.op) && typeof obj.text === 'string' && obj.text.trim());
-  if (obj.filename !== undefined) requireThat(obj.op === 'finish' && typeof obj.filename === 'string' && obj.filename);
+  permittedText(JSON.stringify(obj)); // Check decoded JSON escapes as well.
+  // A valid envelope consists entirely of string keys and string values.
+  // Count the original tokens so duplicate keys can't silently replace an op.
+  if (!obj || !['handoff','finish','needs_input','needs_approval','failed'].includes(obj.op) ||
+      typeof obj.text !== 'string' || !obj.text.trim() || obj.text.length>(obj.op==='finish'?4000:2800) ||
+      Object.keys(obj).some(k=>!['op','text','filename'].includes(k)) ||
+      (obj.filename!==undefined && (obj.op!=='finish'||typeof obj.filename!=='string'||!obj.filename.trim())) ||
+      value.match(/"(?:[^"\\]|\\.)*"/g)?.length!==2*Object.keys(obj).length ||
+      (['finish','handoff'].includes(obj.op) && reviewRequired(obj.text))) return reviewResult(text);
+  permittedText(obj.text);
   if (obj.op==='finish' && !obj.filename && /[?？]$/.test(obj.text.trim()))
-    return {op:'needs_input',text:obj.text};
+    return {op:'needs_input',text:obj.text.slice(0,2800)};
   return {op:obj.op, text:obj.text, ...(obj.filename ? {filename:obj.filename} : {})};
 }
 // Passive observation only. Do not register an approval/request handler, capture

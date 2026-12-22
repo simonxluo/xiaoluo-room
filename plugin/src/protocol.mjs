@@ -3,7 +3,7 @@ import { safeText } from './privacy.mjs';
 // The v2 endpoint accepts a text field on poll/status. A v2 host ignores it.
 // A receiver switches to the new features only after an explicit positive reply.
 export const protocol = 3;
-export const workerVersion = '2.9.0';
+export const workerVersion = '2.10.0';
 export function approvalCapable(worker) {
   if (!worker || worker.protocol!==protocol || worker.mode==='headless') return false;
   const [major,minor]=worker.version.split('.').map(Number);
@@ -18,6 +18,23 @@ export function capabilities(value) {
   const m = /^xl3\/(\d{1,3}\.\d{1,3}\.\d{1,3})\/(host|local|headless)\/(ready|waiting)$/.exec(value);
   if (!m) return;
   return {protocol, version:m[1], mode:m[2], executorReady:m[3]==='ready'};
+}
+// A negotiated capability describes local behavior. It never changes the
+// owner's access mode or grants a specific request.
+export function canReportApprovals(worker) {
+  return worker?.protocol===protocol && /^2\.\d+\./.test(worker.version) && Number(worker.version.split('.')[1])>=10;
+}
+export function receiverApprovals(mode,approvalMode) {
+  const policy=mode==='host'?(approvalMode==='strict'?'strict':'tiered'):mode==='local'?'native':'none';
+  return {policy,maxPending:mode==='headless'?0:8,maxTotal:null,
+    detailsBytes:mode==='host'?98304:mode==='local'?3000:0};
+}
+export function checkReceiverApprovals(worker,report) {
+  if (!canReportApprovals(worker) || !report || typeof report!=='object') throw Error('invalid approval capabilities');
+  const expected=receiverApprovals(worker.mode,report.policy);
+  if (Object.keys(report).length!==Object.keys(expected).length ||
+      !Object.keys(expected).every(k=>report[k]===expected[k])) throw Error('invalid approval capabilities');
+  return expected;
 }
 export function settingsCapable(worker) {
   if (!worker || worker.protocol !== protocol) return false;

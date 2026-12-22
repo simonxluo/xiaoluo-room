@@ -41,7 +41,7 @@ test('paired Mac Host requires one native ask per tool, without replacing existi
     for(const agent of [undefined,{session:{id:'ordinary-desktop'}}]){
       assert.equal((await gate({...call,name:'bash',agent},allow)).kind,'allow');
     }
-    return 'done';
+    return '{"op":"finish","text":"done"}';
   });
   assert.equal((await run()).op,'finish');
   assert.equal(installed(),false);
@@ -60,7 +60,7 @@ test('listeners are retired on turn failures and optional for non-Host clients',
   const client=fixture(async(gate,id,prompt)=>{
     assert.equal(gate,undefined);
     assert.doesNotMatch(prompt,/按控制台当前授权模式/);
-    return 'done';
+    return '{"op":"finish","text":"done"}';
   });
   assert.equal((await client.run({requireToolApproval:false})).op,'finish');
 });
@@ -92,7 +92,7 @@ test('verified empty DSH executions survive missing IM arguments without guessin
       assert.equal(opens[i].args,expected?JSON.stringify(args??{}):null);
       assert.equal(replies[i],expected?'allowed-once':'rejected');
     }
-    return 'done';
+    return '{"op":"finish","text":"done"}';
   });
   await run({approval:r=>{
     if(r.kind==='open')opens.push(r);

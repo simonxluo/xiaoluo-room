@@ -38,7 +38,7 @@ async function run(t,work,opts={}) {
       await new Promise(setImmediate);
     };
     await work({root,cwd,execute,approve,prompt,hub});
-    return 'done';
+    return '{"op":"finish","text":"done"}';
   };
   const approval=async request=>{
     const reply=exchange(request);

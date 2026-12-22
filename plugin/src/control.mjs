@@ -2,6 +2,7 @@
 import { checkRelease } from './release.mjs';
 import { workerVersion } from './protocol.mjs';
 import { DispatchHeld, hash } from './queue.mjs';
+import { dependencyLabel } from './console-view.mjs';
 // Only direct owner requests. Keep quoted text, advice and ambiguous chat in the normal conversation.
 export function macIntent(text) {
   const s = text.trim();
@@ -37,7 +38,9 @@ export function describe(state, resources=false) {
   }
   if (!resources) {
     for (const item of list.filter(j=>j.state==='running'||j.state==='queued').slice(0,8)) {
-      const progress=state.approvals?.some(a=>a.job===item.id)?'等待审批':item.progress||label[item.state];
+      const waiting=dependencyLabel(item);
+      const progress=waiting?waiting+' '+item.dependency.id.slice(0,8):
+        state.approvals?.some(a=>a.job===item.id)?'等待审批':item.progress||label[item.state];
       lines.push(item.id.slice(0,8)+' · '+(item.target==='mac'?'Mac':'服务器')+' · '+progress);
     }
     const j=list[0];
@@ -46,7 +49,8 @@ export function describe(state, resources=false) {
       const progress=state.approvals?.some(a=>a.job===j.id)?'审批处理中':
         j.state==='running'||j.state==='paused' ? j.progress : '';
       lines.push('最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
-        (j.deliveryUnknown?'已执行，投递待核对':(progress||label[j.state]))+'。');
+        (j.execution==='needs_review'?'结果待核对'+(j.delivery==='sent'?'，已投递':''):
+          j.deliveryUnknown?'已回报，投递待核对':(progress||label[j.state]))+'。');
     }
   }
   return lines.join('\n');

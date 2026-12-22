@@ -38,7 +38,7 @@ function harness() {
     async getSessionModels(id) {
       events.push(['read',id]);return {current:models.get(id)??defaults,routable:true};
     },
-    async ask(id) { events.push(['ask',id]);return 'ok'; }
+    async ask(id) { events.push(['ask',id]);return '{"op":"finish","text":"ok"}'; }
   };
 }
 async function fixture(t,service=harness()) {
@@ -245,7 +245,7 @@ test('signed changes during a local approval reach only the next session. No app
       options.onUpdate('private-detail');
       await release.promise;
     }
-    return 'ok';
+    return '{"op":"finish","text":"ok"}';
   };
   const mac={settings,call,root:state,state,output:state,heartbeatMs:20,
     ask:(j,out,signal,update,prepare)=>dsh(service,state,signal,update,{scope,prepare})(j,out)};

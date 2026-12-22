@@ -49,7 +49,7 @@ test('owner decisions stay bound to simultaneous server and signed Mac sessions'
         const answer=Promise.withResolvers();
         const e=interaction(id,async result=>{
           accepted.push(result.value);
-          setImmediate(()=>answer.resolve('completed'));
+          setImmediate(()=>answer.resolve('{"op":"finish","text":"completed"}'));
           return {accepted:true};
         });
         requests.push(e);

@@ -111,3 +111,20 @@ test('terminal reports cannot be extended even on older snapshots', () => {
   assert.equal(mayExtend({state:'expired'}), true);
   assert.equal(mayExtend({state:'done'}), false);
 });
+
+test('effective policy and dependency status stay separate from owner defaults and delivery', async()=>{
+  const {policySummary, dependencyLabel,canSelectParent}=await import('../src/console-view.mjs');
+  assert.equal(policySummary(), '');
+  assert.match(policySummary({native:true}),/本机 DSH/);
+  assert.equal(canSelectParent({state:'done',verifiable:false}),false);
+  assert.match(policySummary({grant:'step',active:false} ),/回执/);
+  assert.match(policySummary({grant:'full',active:true}),/Full Access/);
+  assert.match(policySummary({reason:'unconfirmed',routine:false}),/未确认.*按项/);
+  assert.match(policySummary({reason:'conflict',routine:true}),/冲突.*常规读取/);
+  assert.equal(dependencyLabel({state:'queued',dependency:{accepted:true}}),'');
+  assert.equal(dependencyLabel({state:'queued',dependency:{state:'running'}}),'等待前项验收');
+  assert.equal(dependencyLabel({state:'queued',dependency:{canAccept:true}}),'待验收前项');
+  assert.equal(canSelectParent({state:'done',execution:'needs_review'}),false);
+  assert.equal(canSelectParent({state:'done',execution:'reported'}),true);
+  assert.equal(canSelectParent({state:'running',quick:true}),false);
+});

@@ -101,7 +101,7 @@ for(const target of ['mac','server'])test(target+' 10-minute task accepts a live
   let reply;
   const harness={createSession:async()=>'s',ask:async(id,prompt,opts)=>{
     assert.ok(opts.timeoutMs>3600000);
-    return new Promise(resolve=>opts.onInteraction(action(x=>{reply=x;resolve(x)})));
+    return new Promise(resolve=>opts.onInteraction(action(x=>{reply=x;resolve(JSON.stringify({op:'finish',text:x}))})));
   }};
   let room;
   const ask=(job,out,signal,update,prepare,base,approvalWindowMs)=>dsh(harness,root,signal,update,{
