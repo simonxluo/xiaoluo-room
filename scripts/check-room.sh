@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+(cd installer && npm ci --ignore-scripts --no-audit --no-fund)
+bash -n install.sh
 node --test test/*.test.mjs
 (
   cd relay

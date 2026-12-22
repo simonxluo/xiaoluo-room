@@ -1,5 +1,17 @@
 # xiaoluo-room
 
+## Mac 一键升级
+
+已配对的独立接收器使用以下命令。需要 macOS、Node 24 以上和支持配置热重载的 DSH Desktop。以运行 Desktop 的普通用户执行，先确认下载地址和[发布内容](https://github.com/simonxluo/xiaoluo-room/releases)。
+
+```bash
+curl -fsSL https://github.com/simonxluo/xiaoluo-room/releases/latest/download/install.sh | bash
+```
+
+- 已有独立接收器时，安装器校验发布包和当前配置，在私有目录备份后只替换 `xiaoluo-room` 的加载路径。原会议包、配置、权限、配对和收件记录保留。插件列表中旧会议包的版本和接收器运行版本可以不同。
+- 首次安装在上述命令末尾改用 `bash -s -- --fresh`。须已安装 DSH CLI 和初始化 Desktop profile。原生命令从相同提交安装会议组合包，默认不启用远程执行。已有组合包走原生更新，勿用首次安装覆盖。
+- 从 Mac 协作任务升级自身时使用[任务交回与回退流程](UPGRADE.md)。在控制台点「检查连接」确认运行版本和执行器状态。
+
 ## 2.10 · 双机任务与验收
 
 - 不相关的工作仍可并行。需要先后顺序时，在控制台新任务的「前置任务」选择一项已有工作。验收前项的结果后，所有直接依赖它的任务才可领取。等待计入有效期，过期后需手动续期。普通任务没有额外的验收步骤。

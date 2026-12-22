@@ -117,6 +117,9 @@ export async function once(opts) {
       await call({protocol,op:'approvalCapabilities',capabilities},AbortSignal.timeout(3500));
     opts={...opts,capabilities};
   }
+  // A new Desktop receiver must complete a real authenticated round trip
+  // before its local installer commits. No job is claimed for this check.
+  if (available && protocol===3 && mode==='host') await opts.onReady?.();
   if (!job) return false;
   if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
     // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
@@ -281,16 +284,25 @@ function localHarness(config,connection) {
   };
 }
 
-export async function listen(config,signal,connection) {
+export async function listen(config,signal,connection,onReady) {
   const key=await privateKey(config.state);
   // An OS-managed lock dies with the receiver. A stale PID file cannot prevent reconnect.
   const lock=new DatabaseSync(join(config.state,'receiver.sqlite'));
   try {
-    lock.exec('BEGIN IMMEDIATE');
-    await receive(config,signal,connection,key);
+    // A legacy receiver releases this SQLite lock asynchronously on HMR.
+    // Never block the event loop that still has to finish its disposal.
+    for (let i=0;;i++) {
+      signal?.throwIfAborted();
+      try { lock.exec('BEGIN IMMEDIATE'); break; }
+      catch (e) {
+        if (e.errcode!==5 || i>=40) throw e;
+        await delay(250,undefined,{signal});
+      }
+    }
+    await receive(config,signal,connection,key,onReady);
   } finally { lock.close(); }
 }
-async function receive(config,signal,connection,key) {
+async function receive(config,signal,connection,key,onReady) {
   const {state,endpoint,baseUrl,output,root}=config;
   const mode=config.runner==='headless'?'headless':connection?'host':'local';
   if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
@@ -317,7 +329,7 @@ async function receive(config,signal,connection,key) {
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
       const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
       if (signal?.aborted) break;
-      await once({pool,call,state,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
+      await once({pool,call,state,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;

@@ -48,11 +48,15 @@ jobs:
           cp scripts/mac-worker.mjs dist/xiaoluo-room/scripts/
           cp MAC-WORKER.md dist/xiaoluo-room/
           tar -czf room-worker.tar.gz -C dist xiaoluo-room
+      - name: Build standalone Desktop installer
+        run: bash scripts/package-desktop.sh
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             room-plugin.tar.gz
             room-worker.tar.gz
+            dist/install.sh
+            dist/room-desktop.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: room-plugin
@@ -63,3 +67,38 @@ jobs:
           name: room-worker
           path: room-worker.tar.gz
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: room-desktop
+          path: |
+            dist/room-desktop.tar.gz
+            dist/install.sh
+            dist/SHA256SUMS
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish each tested version once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p 'require("./plugin/package.json").version')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          gh run download "$GITHUB_RUN_ID" -n room-desktop -D dist
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Xiaoluo Room $tag" \
+            --notes 'DSH Desktop receiver installer. See UPGRADE.md for prerequisites, rollback and verification.' \
+            install.sh room-desktop.tar.gz SHA256SUMS
