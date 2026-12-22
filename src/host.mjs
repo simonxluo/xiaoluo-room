@@ -62,7 +62,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const clock=channel?approvalClock(expires,reserve):null;
     try {
       const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} :
-        await server({...job,expires,clock,approvalWindowMs:windowMs},channel.exchange);
+        await server({...job,expires,clock,approvalDetails:1,approvalWindowMs:windowMs},channel.exchange);
       requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
       q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
@@ -216,6 +216,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const windowMs=minutes*60000, reserve=minutes>=30?options().waitWindows*windowMs:0;
       const channel=approvals.start(q.get(data.id),windowMs,reserve);
       return {state,protocol,approvalVersion,approvalLease:channel.lease,
+        ...(poolCapable(worker)?{approvalDetails:1}:{}),
         ...(minutes>5?{approvalWindowMs:windowMs}:{}),
         ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};
     }

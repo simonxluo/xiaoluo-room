@@ -247,3 +247,73 @@ test('a hidden action can be rejected only, and a stale endpoint cannot be appro
   assert.ok(hub.decide(decision(stale)));
   hub.close();
 });
+
+test('extended details are visible only after all signed parts and retry safely across UTF-8 boundaries',async t=>{
+  const {room,call}=await fixture(t);
+  const {id}=room.create({id:'long',target:'mac',goal:'long test'});
+  await call({op:'poll',text:hello('host',true)});
+  const ref={protocol:3,id,step:0};
+  const {approvalLease:lease,approvalDetails}=await call({...ref,op:'claim'});
+  assert.equal(approvalDetails,1);
+  const requests=[],replies=[];
+  let retried=false,opened=false;
+  const exchange=async request=>{
+    const send=r=>call({...ref,op:'approval',lease,request:r});
+    requests.push(request.kind);
+    const response=await send(request);
+    if(request.kind==='part'){
+      assert.equal(room.state().approvals.length,0);
+      if(request.index===0 && !retried){
+        const {key,digest}=request;
+        await assert.rejects(send({...request,chunk:Buffer.alloc(12288,1).toString('base64')}));
+        await assert.rejects(send({kind:'details',key,digest,tool:'read',deadline:Date.now()+9000}));
+        retried=true;
+        throw Error('lost chunk acknowledgement');
+      }
+    }
+    if(request.kind==='details'&&!opened){
+      opened=true;
+      await assert.rejects(send({...request,tool:'other'}));
+      throw Error('lost final acknowledgement');
+    }
+    return response;
+  };
+  const c=approvalsFor({session:'s',job:{expires:Date.now()+120000},signal:new AbortController().signal,
+    interval:5,exchange,details:true});
+  t.after(()=>c.close());
+  const e=interaction('s',r=>{replies.push(r.value.outcome);return {accepted:true}});
+  const args=JSON.stringify({path:'长文件',content:'😀文\\'.repeat(10200)+'END'});
+  e.toolCall.arguments=args;
+  c.onInteraction(e);
+  await until(()=>room.state().approvals.length===1 && requests.filter(s=>s==='details').length===2);
+  const [a]=room.state().approvals;
+  assert.equal(a.args,args);
+  assert.equal(replies.length,0);
+  assert.equal(requests.filter(s=>s==='part').length,Math.ceil(Buffer.byteLength(args)/12288)+1);
+  room.owner(decision(a));
+  await until(()=>replies.length===1);
+  await c.drain();
+  assert.deepEqual(replies,['allowed-once']);
+  assert.equal(room.approvalState().approvals.length,0);
+  assert.ok(!JSON.stringify(room.approvalState()).includes('长文件'));
+});
+test('hidden reason codes do not carry raw arguments and never allow a positive reply',async()=>{
+  for(const [raw,reason] of [
+    [undefined,'unverified'],['{','invalid'],[JSON.stringify({x:'z'.repeat(98304)}),'oversize'],
+    [JSON.stringify({path:'.env',x:'z'.repeat(4096)}),'protected']
+  ]){
+    const sent=[],accepted=[];
+    const c=approvalsFor({session:'s',job:{expires:Date.now()+120000},signal:new AbortController().signal,details:true,
+      exchange:r=>{sent.push(r);return {...r,choice:'allowed-once'}}});
+    const e=interaction('s',r=>{accepted.push(r.value.outcome);return {accepted:true}});
+    e.toolCall.arguments=raw;
+    c.onInteraction(e);
+    await until(()=>accepted.length===1);
+    c.close();await c.drain();
+    assert.deepEqual(accepted,['rejected']);
+    assert.equal(sent[0].kind,'open');
+    assert.equal(sent[0].reason,reason);
+    assert.equal(sent[0].tool,null);assert.equal(sent[0].args,null);
+    assert.ok(!JSON.stringify(sent).includes('zzzz'));
+  }
+});

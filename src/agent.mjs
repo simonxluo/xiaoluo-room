@@ -150,7 +150,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
     const observer=observeApprovals(scope,session,signal,onUpdate);
-    const approvals=approval && approvalsFor({session,calls,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+    const approvals=approval && approvalsFor({session,calls,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};

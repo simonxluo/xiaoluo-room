@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { approvalWindow, displayable } from './approval-hub.mjs';
+import { hash } from './queue.mjs';
+import { approvalWindow, displayable, detailLimit, partSize } from './approval-hub.mjs';
 
 // An approval remains bound to the original in-process DSH callback. Never
 // construct an executable operation from a room message, progress or model output.
@@ -20,7 +21,7 @@ function operation(p,c,calls) {
     return actual;
   } catch { return; }
 }
-export function approvalsFor({session,calls,job,signal,exchange,interval=2000,windowMs=approvalWindow,clock}) {
+export function approvalsFor({session,calls,job,signal,exchange,details=false,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
   let closed=false;
   function done(r,outcome) {
@@ -66,12 +67,26 @@ export function approvalsFor({session,calls,job,signal,exchange,interval=2000,wi
   }
   async function run(r) {
     const {key,stop,tool,args}=r;
-    const open={kind:'open',key,deadline:r.deadline,tool,args};
+    let open={kind:'open',key,deadline:r.deadline,tool,args,...(r.reason?{reason:r.reason}:{})};
+    let bytes,index=0,total=0;
+    if (details && args && Buffer.byteLength(args)>3000) {
+      bytes=Buffer.from(args);
+      total=Math.ceil(bytes.length/partSize);
+      open={kind:'details',key,deadline:r.deadline,tool,digest:hash(JSON.stringify([key,r.deadline,tool,args]))};
+    }
     let registered=false;
     while (!stop.signal.aborted) {
       if (closed || signal.aborted || Date.now()>=r.deadline) return respond(r,'rejected');
       try {
         r.opened=true;
+        if (index<total) {
+          const chunk=bytes.subarray(index*partSize,(index+1)*partSize).toString('base64');
+          const ack=await exchange({kind:'part',key,index,total,digest:open.digest,chunk},
+            AbortSignal.any([stop.signal,AbortSignal.timeout(6000)]));
+          if (ack?.key!==key || ack.index!==index) return respond(r,'rejected');
+          index++;
+          continue;
+        }
         const reply=await exchange(registered?{kind:'poll',key}:open,
           AbortSignal.any([stop.signal,AbortSignal.timeout(6000)]));
         if (stop.signal.aborted) return;
@@ -103,9 +118,20 @@ export function approvalsFor({session,calls,job,signal,exchange,interval=2000,wi
         p?.type!=='approval/requested' || p.sessionId!==session || p.approvalId!==id || seen.has(id)) return;
     const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
     const raw=operation(p,e.toolCall,calls);
-    const visible=displayable(p.toolName,raw);
+    const visible=displayable(p.toolName,raw,details?detailLimit:3000);
+    let reason;
+    if (details && !visible) {
+      if (!raw) reason='unverified';
+      else if (Buffer.byteLength(raw)>detailLimit) reason='oversize';
+      else {
+        try {
+          const obj=JSON.parse(raw);
+          reason=obj && typeof obj==='object' && !Array.isArray(obj)?'protected':'invalid';
+        } catch {reason='invalid'}
+      }
+    }
     const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
-      tool:visible?p.toolName:null,args:visible?raw:null};
+      tool:visible?p.toolName:null,args:visible?raw:null,reason};
     pending.set(id,r);
     if (seen.size>=24 || pending.size>8 || e.recovered || deadline<=Date.now()) {
       void respond(r,'rejected');

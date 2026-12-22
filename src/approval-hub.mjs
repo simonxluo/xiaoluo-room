@@ -12,11 +12,13 @@ const hidden = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u20
 export const approvalWindow = 300000;
 export const extendedApprovalWindow = 900000;
 export const approvalVersion = 1;
+export const detailLimit=96*1024, partSize=12*1024;
+const hiddenReasons=['unverified','oversize','protected','invalid'];
 
 // Display the entire operation or withhold it. Never authorize a shortened preview.
-export function displayable(tool,args) {
+export function displayable(tool,args,limit=3000) {
   if (typeof tool!=='string' || !/^[\w./:-]{1,96}$/.test(tool) || !safeText(tool) ||
-      typeof args!=='string' || !args || Buffer.byteLength(args)>3000 ||
+      typeof args!=='string' || !args || Buffer.byteLength(args)>Math.min(detailLimit,limit) ||
       hidden.test(args.replace(/[\r\n\t]/g,''))) return false;
   try {
     const obj=JSON.parse(args);
@@ -103,6 +105,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   }
   function stop(lane) {
     if (!lane || lanes.get(lane.id)!==lane || !lanes.delete(lane.id)) return;
+    lane.uploads.clear();
     revoke(lane);
     for (const r of lane.pending.values()) settle(r,'unconfirmed');
     q.run('UPDATE approval_log SET finished=? WHERE job=? AND step=? AND finished IS NULL',q.now(),lane.id,lane.step);
@@ -124,6 +127,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   }
   function sweep() {
     for (const lane of lanes.values()) if (live(lane)) {
+      for (const [key,item] of lane.uploads) if (item.until<=q.now()) lane.uploads.delete(key);
       for (const row of lane.pending.values()) refresh(row,q.now());
     }
     q.run('DELETE FROM approval_log WHERE job NOT IN (SELECT id FROM jobs)');
@@ -155,15 +159,51 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   }
   function exchange(lane,data) {
     requireThat(ready() && live(lane) && token(data?.key));
-    const {key,kind}=data, now=q.now(), {pending,id,step,target}=lane;
+    const {key}=data, now=q.now(), {pending,id,step,target,uploads}=lane;
+    let kind=data.kind;
     if (lane.retired.has(key)) return {key,closed:true};
     if (lane.grant) for (const r of pending.values()) refresh(r,now);
     let row=pending.get(key);
+    // Each signed message stays below 24 kB. No approval exists until the
+    // entire byte sequence, its binding and the decoded JSON have been checked.
+    if (kind==='part') {
+      const {index,total,digest,chunk}=data;
+      requireThat(exact(data,['kind','key','index','total','digest','chunk']) &&
+        !row && typeof digest==='string' && /^[a-f0-9]{64}$/.test(digest) &&
+        Number.isInteger(total) && total>=1 && total<=detailLimit/partSize &&
+        Number.isInteger(index) && index>=0 && index<total && typeof chunk==='string' &&
+        chunk.length>0 && chunk.length<=partSize*4/3);
+      const bytes=Buffer.from(chunk,'base64');
+      requireThat(bytes.toString('base64')===chunk && (index===total-1 || bytes.length===partSize));
+      const item=uploads.get(key)??{total,digest,parts:[],until:now+60000};
+      requireThat(item.total===total && item.digest===digest && now<item.until &&
+        (uploads.has(key)||uploads.size+pending.size<8) && lane.count<24);
+      if (index===item.parts.length) item.parts.push(bytes);
+      else requireThat(item.parts[index]?.equals(bytes));
+      uploads.set(key,item);
+      return {key,index};
+    }
+    let digest;
+    if (kind==='details') {
+      requireThat(exact(data,['kind','key','deadline','tool','digest']));
+      digest=data.digest;
+      const item=uploads.get(key);
+      requireThat(typeof digest==='string' && (row?row.digest===digest:
+        item && item.digest===digest && item.until>now && item.parts.length===item.total));
+      const args=row?row.args:new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(item.parts));
+      requireThat(hash(JSON.stringify([key,data.deadline,data.tool,args]))===digest);
+      data={kind:'open',key,deadline:data.deadline,tool:data.tool,args};
+      kind='open';
+    }
     if (kind==='open') {
-      requireThat(exact(data,['kind','key','deadline','tool','args']) &&
+      const reason=data.reason;
+      requireThat((digest || !uploads.has(key)) &&
+        (exact(data,['kind','key','deadline','tool','args']) ||
+         (exact(data,['kind','key','deadline','tool','args','reason']) &&
+          data.tool===null && data.args===null && hiddenReasons.includes(reason))) &&
         Number.isSafeInteger(data.deadline) && data.deadline<=lane.expires &&
         data.deadline<=now+lane.windowMs+60000 && data.deadline>now &&
-        (data.tool===null && data.args===null || displayable(data.tool,data.args)));
+        (data.tool===null && data.args===null || displayable(data.tool,data.args,digest?detailLimit:3000)));
       if (!row) {
         requireThat(pending.size<8 && lane.count<24);
         const waitLimit=lane.reserve ? (lane.waitStart??now)+lane.expires-lane.base : lane.expires;
@@ -171,7 +211,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         if (deadline<=now) return {key,closed:true};
         q.run('INSERT INTO approval_log(key,job,step,started,opened,target,deadline) VALUES(?,?,?,?,?,?,?)',
           key,id,step,lane.started,now,target,deadline);
-        row={...data,requested:data.deadline,deadline,
+        uploads.delete(key);
+        row={...data,digest,requested:data.deadline,deadline,
           lane,pending,retired:lane.retired,opened:now};
         pending.set(key,row);
         reschedule(lane,now);
@@ -179,9 +220,10 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         if (notify) void Promise.resolve().then(()=>remind(lane,row))
           .catch(()=>console.warn('[room] approval reminder unconfirmed'));
       }
-      requireThat(row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
+      requireThat(row.digest===digest && row.reason===reason && row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
     } else if (kind==='end') {
       requireThat(exact(data,['kind','key','outcome']) && outcomes.includes(data.outcome));
+      uploads.delete(key);
       if (row) settle(row,data.outcome);
       else if (lane.retired.size<48) lane.retired.add(key);
       return {key,closed:true};
@@ -202,7 +244,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
       valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
     stop(lanes.get(id));
-    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
+    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
     lanes.set(id,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
       close:()=>{if(lanes.get(id)===lane)stop(lane)}};
@@ -245,7 +287,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       for (const r of lane.pending.values()) {
         refresh(r,now);
         if (!lane.pending.has(r.key)) continue;
-        approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,
+        approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,...(r.reason?{reason:r.reason}:{}),
           deadline:r.deadline,choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000,
           ...(r.tool && !r.choice && !lane.grant && lane.goal &&
             ![...lane.pending.values()].some(x=>x.choice==='rejected') ? {taskGoal:lane.goal}:{}),
