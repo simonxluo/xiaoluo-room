@@ -79,7 +79,14 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       const goal=match[3].trim();
       const target=match[1]==='自动'?placement(goal):match[1].toLowerCase()==='mac'?'mac':'server';
       if (target==='mac' && !room.state().paired) tell('error','请先在控制台的双机协作中配对 Mac。');
-      else room.create({id,target,minutes:Number(match[2]||room.options?.()[target+'Minutes']||(target==='mac'?180:10)),goal});
+      else {
+        const job=room.create({id,target,minutes:Number(match[2]||room.options?.()[target+'Minutes']||(target==='mac'?180:10)),goal});
+        if (target==='mac' && job?.first && report) {
+          const lane=room.state().dispatch.mac;
+          const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位'}[lane.status];
+          tell('accepted','Mac 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。');
+        }
+      }
     }
   } catch (e) { tell('error',e.message==='quick unavailable'?'快问需要 Mac 接收器 2.6 以上在线。':e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。'); }
   return true;

@@ -111,12 +111,14 @@ export function host({ db, root, link, server, send, principal, ready: connected
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
     if (quick) requireThat(online() && poolCapable(worker) && worker.executorReady && target==='mac','quick unavailable');
-    const job = q.create({id:hash(id).slice(0,32), target, goal,
+    const key=hash(id).slice(0,32);
+    const first=!q.one('SELECT 1 FROM roots WHERE id=?',key);
+    const job = q.create({id:key, target, goal,
       quick,minutes:diagnostic||quick?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:quick?0:options().handoffs},
       {rejectUnresolved:true});
     if (job.state==='archived') return job;
     signal();
-    return job;
+    return {...job,first};
   }
   // A v2 receiver does not poll during an approval. After it reconnects
   // allow an explicit diagnostic past an unresolved job, never another job.

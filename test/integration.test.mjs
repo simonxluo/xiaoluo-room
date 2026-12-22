@@ -87,11 +87,13 @@ test('Feishu command must be a fresh owner DM and deduplicates',async t=>{
   const {room}=await setup(t);
   const event={sender:{sender_type:'user',sender_id:{open_id:'user'}},
     message:{message_id:'om_1',message_type:'text',chat_type:'p2p',chat_id:'chat',content:JSON.stringify({text:'/协作 mac 60m video'}),create_time:String(Date.now())}};
-  const opts={owner:'user',room,chat:()=> 'chat',allowed:true};
+  const ack=[];
+  const opts={owner:'user',room,chat:()=> 'chat',allowed:true,report:m=>ack.push(m.content.text)};
   assert.equal(command({...event,sender:{sender_type:'app'}},opts),false);
   command(event,{...opts,owner:'someone'});
   assert.equal(room.state().jobs.length,0);
   command(event,opts);command(event,opts);
+  await delay(1);assert.equal(ack.length,1);assert.match(ack[0],/Mac 任务 [0-9a-f]{8} 已保存/);
   assert.equal(room.state().jobs.length,1);assert.equal(room.state().jobs[0].goal,'video');
 });
 test('failed provider call is uncertain and never auto-resends',async t=>{
