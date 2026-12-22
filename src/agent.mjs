@@ -66,12 +66,20 @@ function observeApprovals(scope,sessionId,signal,update) {
 // Narrow the native decision only for this paired Host session. The DSH
 // pipeline binds ask to the immutable call, applies its own policy and guards,
 // and dispatches the original tool. The room never replays a command.
-function requireReview(scope, session, signal) {
+function requireReview(scope, session, signal, calls) {
   if (!scope || typeof scope.on!=='function') return;
   try {
     const dispose=scope.on('tools/pre-execute',async (exec,next)=>{
       if ((exec?.agent?.session?.id ?? exec?.agent?.id)!==session) return next();
       const decision=await next();
+      // The pipeline snapshots JSON before pre-execute. Keep that exact call
+      // within this session only. The IM event can be late or omit arguments.
+      if (exec.callId && exec.name && ['ask','allow'].includes(decision?.kind)) {
+        const obj=exec.arguments;
+        const known=obj && typeof obj==='object' && !Array.isArray(obj) && Object.isFrozen(obj);
+        if (calls.has(exec.callId)) calls.set(exec.callId,null);
+        else if (calls.size<24 && known) calls.set(exec.callId,{name:exec.name,args:obj,signal:exec.signal});
+      }
       if (decision?.kind!=='allow') return decision;
       if (signal.aborted || exec.signal?.aborted) return {kind:'cancel'};
       if (!exec.callId || !exec.name) return {kind:'deny',reason:'无法核对工具调用，请停止操作。'};
@@ -137,11 +145,12 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     signal.throwIfAborted();
     if (job.quick) return question(scope,session,job,signal);
     const prompt = instruction(job,out,requireToolApproval);
-    const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal);
+    const calls=new Map();
+    const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls);
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
     const observer=observeApprovals(scope,session,signal,onUpdate);
-    const approvals=approval && approvalsFor({session,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+    const approvals=approval && approvalsFor({session,calls,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};
@@ -152,6 +161,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
       return answer(result);
     } finally {
       try { if (release) release(); } catch { /* Host already disposed */ }
+      calls.clear();
       observer.close();
       approvals?.close();
       await approvals?.drain();

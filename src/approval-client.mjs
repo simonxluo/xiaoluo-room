@@ -4,7 +4,23 @@ import { approvalWindow, displayable } from './approval-hub.mjs';
 
 // An approval remains bound to the original in-process DSH callback. Never
 // construct an executable operation from a room message, progress or model output.
-export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs=approvalWindow,clock}) {
+function operation(p,c,calls) {
+  if (typeof p.callId!=='string' || !p.callId ||
+    (c!=null && (p.callId!==c.callId || p.toolName!==c.name))) return;
+  const captured=calls?.get(p.callId);
+  if (captured===null || captured && (captured.signal?.aborted || captured.name!==p.toolName)) return;
+  try {
+    const value=c?.arguments;
+    const raw=typeof value==='string'?value:JSON.stringify(value);
+    if (!captured) return raw;
+    const actual=JSON.stringify(captured.args);
+    // A missing event is not proof of an empty call. Only the matching DSH
+    // execution can supply missing arguments. Conflicting data stays hidden.
+    if (value!=null && raw?.trim() && JSON.stringify(JSON.parse(raw))!==actual) return;
+    return actual;
+  } catch { return; }
+}
+export function approvalsFor({session,calls,job,signal,exchange,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
   let closed=false;
   function done(r,outcome) {
@@ -86,10 +102,8 @@ export function approvalsFor({session,job,signal,exchange,interval=2000,windowMs
     if (e.kind!=='approval' || !id || typeof id!=='string' || !e.rpcId ||
         p?.type!=='approval/requested' || p.sessionId!==session || p.approvalId!==id || seen.has(id)) return;
     const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
-    const c=e.toolCall;
-    let raw;
-    try { raw=typeof c?.arguments==='string'?c.arguments:JSON.stringify(c?.arguments); } catch {}
-    const visible=!!p.callId && p.callId===c?.callId && p.toolName===c?.name && displayable(p.toolName,raw);
+    const raw=operation(p,e.toolCall,calls);
+    const visible=displayable(p.toolName,raw);
     const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
       tool:visible?p.toolName:null,args:visible?raw:null};
     pending.set(id,r);

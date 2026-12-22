@@ -64,3 +64,38 @@ test('listeners are retired on turn failures and optional for non-Host clients',
   });
   assert.equal((await client.run({requireToolApproval:false})).op,'finish');
 });
+test('verified empty DSH executions survive missing IM arguments without guessing an unknown approval',async()=>{
+  const opens=[],replies=[];
+  const rows=[
+    [{},undefined,true],
+    [{},{arguments:''},true],
+    [{},{arguments:null},true],
+    [undefined,{arguments:'{}'},true],
+    [undefined,undefined,false],
+    [{},{arguments:'{"path":"unrelated"}'},false],
+    [{},{callId:'other',arguments:'{}'},false],
+    [{},{name:'other',arguments:'{}'},false],
+    [{path:'real'},undefined,true],
+    [{path:'.env'},undefined,false],
+  ];
+  const {run}=fixture(async(gate,id,prompt,{onInteraction})=>{
+    for(const [i,[args,record,expected]] of rows.entries()){
+      const callId='call-'+i,name='job_list';
+      if(args) await gate({agent:{session:{id}},name,callId,arguments:Object.freeze(args)},()=>({kind:'allow'}));
+      const finished=Promise.withResolvers();
+      const approvalId='test-'+i;
+      onInteraction({kind:'approval',rpcId:'rpc'+i,sessionId:id,interactionId:approvalId,
+        payload:{type:'approval/requested',sessionId:id,toolName:name,approvalId,callId},
+        toolCall:record?{name,callId,...record}:undefined,
+        respond:({value})=>{replies.push(value.outcome);finished.resolve();return {accepted:true}}});
+      await finished.promise;
+      assert.equal(opens[i].args,expected?JSON.stringify(args??{}):null);
+      assert.equal(replies[i],expected?'allowed-once':'rejected');
+    }
+    return 'done';
+  });
+  await run({approval:r=>{
+    if(r.kind==='open')opens.push(r);
+    return {...r,choice:'allowed-once'};
+  }});
+});
