@@ -217,7 +217,7 @@ async function execute(opts,job,modern,accepted) {
       active.throwIfAborted();
       await journal('started');
       progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
-      result=await ask({...job,expires:until,clock,approvalDetails:claimed.approvalDetails,approvalWindowMs},out,active,kind=>{
+      result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') progress('等待 Mac 工具审批');
         else if (kind==='resumed') progress('审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
@@ -267,7 +267,7 @@ function localHarness(config,connection) {
     },
     ask(job,out,signal,update,prepare,approval,approvalWindowMs) {
       return dsh(harness,config.workspace,signal,update,{prepare,scope:connection?.interactionScope,requireToolApproval:!!connection,
-        approval,approvalWindowMs})(job,out);
+        approval,approvalWindowMs})(config.approvalMode==='strict'?{...job,reviewPolicy:0}:job,out);
     }
   };
 }

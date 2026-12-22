@@ -72,8 +72,9 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     if (details && args && Buffer.byteLength(args)>3000) {
       bytes=Buffer.from(args);
       total=Math.ceil(bytes.length/partSize);
-      open={kind:'details',key,deadline:r.deadline,tool,digest:hash(JSON.stringify([key,r.deadline,tool,args]))};
+      open={kind:'details',key,deadline:r.deadline,tool,digest:hash(JSON.stringify([key,r.deadline,tool,args,...(r.editRoot?[r.editRoot]:[])]))};
     }
+    if(r.editRoot)open.editRoot=r.editRoot;
     let registered=false;
     while (!stop.signal.aborted) {
       if (closed || signal.aborted || Date.now()>=r.deadline) return respond(r,'rejected');
@@ -118,6 +119,8 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
         p?.type!=='approval/requested' || p.sessionId!==session || p.approvalId!==id || seen.has(id)) return;
     const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
     const raw=operation(p,e.toolCall,calls);
+    const captured=calls?.get(p.callId);
+    if (captured) calls.set(p.callId,null); // Keep only the tombstone after matching this callback.
     const visible=displayable(p.toolName,raw,details?detailLimit:3000);
     let reason;
     if (details && !visible) {
@@ -131,9 +134,9 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
       }
     }
     const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
-      tool:visible?p.toolName:null,args:visible?raw:null,reason};
+      tool:visible?p.toolName:null,args:visible?raw:null,reason,editRoot:visible?captured?.editRoot:undefined};
     pending.set(id,r);
-    if (seen.size>=24 || pending.size>8 || e.recovered || deadline<=Date.now()) {
+    if (pending.size>8 || e.recovered || deadline<=Date.now()) {
       void respond(r,'rejected');
       return;
     }

@@ -254,7 +254,9 @@ test('one signed poller fills two slots, a pending approval does not block a sib
   const ask=async(job,out,signal,update,prepare,approval)=>{
     const key=job.id, gate=Promise.withResolvers();
     gates.push(gate);
-    await approval({kind:'open',key,tool:'read',args:JSON.stringify({id:key}),deadline:Date.now()+45000});
+    assert.equal(job.reviewPolicy,1);
+    await approval({kind:'open',key,tool:'write',editRoot:'/work',
+      args:JSON.stringify({file_path:key+'.md',content:'draft'}),deadline:Date.now()+45000});
     requests.push({key,approval});
     await gate.promise;
     return {op:'finish',text:'complete'};

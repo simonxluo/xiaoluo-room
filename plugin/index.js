@@ -10,6 +10,7 @@ import { startRuntime } from './runtime.js'
 export const inject = ['tools']
 export const Config = Schema.object({
   execution: Schema.union(['meeting','mac','server']).default('meeting').description('任务执行端 · meeting 仅会议，mac 读取本机配对配置，server 等待已认证的服务端桥接。'),
+  approvalMode: Schema.union(['tiered','strict']).default('tiered').description('Mac 授权 · tiered 按风险分级，strict 每项确认。仅用于新的协作任务。'),
   groupWake: Schema.boolean().default(false).description('群消息通知 · 仅提醒已配置的会议会话，不自动回复普通消息。'),
   url: Schema.string().default('').description('Room URL · wss://room.example.org/ws, ssh://alias or loopback HTTP. Empty disables connections.'),
   role: Schema.union(['mac','server','server-lead']).default('mac').description('SSH uses mac. server-lead is reserved for local legacy HTTP. WS must match the relay identity.'),

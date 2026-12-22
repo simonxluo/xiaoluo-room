@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { permittedText } from './privacy.mjs';
 import { requireThat } from './queue.mjs';
+import { classify } from './permissions.mjs';
 import { approvalsFor } from './approval-client.mjs';
 
 // DSH tools keep the device's existing permissions. Only this adapter can request a handoff.
@@ -12,7 +13,9 @@ export function instruction(job, out, review = false) {
     '只在确实需要另一台设备的资源时移交，写清已完成的工作和缺少的步骤。还可移交 '+job.left_count+' 次。',
     '最终只输出一行 JSON，完成时用 {"op":"finish","text":"给用户的结果"}，移交时用 {"op":"handoff","text":"下一步和必要资料"}。',
     '缺少具体信息时返回 {"op":"needs_input","text":"需要用户补充什么"}，遇到未获批准的操作时用 needs_approval。确认失败且没有未决操作时用 failed。不得把疑问、失败或等待批准说成已经完成。',
-    ...(review ? [
+    ...(review && job.tiered ? [
+      '优先用 read、grep 读取工作区内明确的普通文件，用 job_list 查看任务状态。遵循工具的实际权限决定。普通文件新建和局部编辑可由本人按任务授权。命令、批量修改、安装及越界操作需单独确认。遇到拒绝请停止并说明，禁止改用其他途径重试。'
+    ] : review ? [
       '当前协作会话的工具调用由 DSH 逐次申请审批。仅在任务范围内使用实际工具并等候结果，不要用聊天询问授权或预先返回 needs_approval。',
       '文件增删改查、进程启停分别只提交一个明确操作，列明路径、作业编号或进程目标。不要合并命令、改用其他工具规避拒绝、委托执行、提权或修改权限。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
@@ -66,22 +69,25 @@ function observeApprovals(scope,sessionId,signal,update) {
 // Narrow the native decision only for this paired Host session. The DSH
 // pipeline binds ask to the immutable call, applies its own policy and guards,
 // and dispatches the original tool. The room never replays a command.
-function requireReview(scope, session, signal, calls) {
+function requireReview(scope, session, signal, calls, workspace, tiered) {
   if (!scope || typeof scope.on!=='function') return;
   try {
     const dispose=scope.on('tools/pre-execute',async (exec,next)=>{
       if ((exec?.agent?.session?.id ?? exec?.agent?.id)!==session) return next();
       const decision=await next();
+      const review=tiered && decision?.kind==='allow' && exec.callId && !calls.has(exec.callId)
+        ? await classify(exec,workspace,scope) : null;
+      if(decision?.kind==='allow' && (signal.aborted || exec.signal?.aborted))return {kind:'cancel'};
+      if(review?.kind==='routine')return decision;
       // The pipeline snapshots JSON before pre-execute. Keep that exact call
       // within this session only. The IM event can be late or omit arguments.
       if (exec.callId && exec.name && ['ask','allow'].includes(decision?.kind)) {
         const obj=exec.arguments;
         const known=obj && typeof obj==='object' && !Array.isArray(obj) && Object.isFrozen(obj);
         if (calls.has(exec.callId)) calls.set(exec.callId,null);
-        else if (calls.size<24 && known) calls.set(exec.callId,{name:exec.name,args:obj,signal:exec.signal});
+        else if (known) calls.set(exec.callId,{name:exec.name,args:obj,signal:exec.signal,editRoot:review?.workspace});
       }
       if (decision?.kind!=='allow') return decision;
-      if (signal.aborted || exec.signal?.aborted) return {kind:'cancel'};
       if (!exec.callId || !exec.name) return {kind:'deny',reason:'无法核对工具调用，请停止操作。'};
       if (exec.name==='ask_user') return {kind:'deny',reason:'请在最终结果中使用 needs_input 说明需要补充的信息。'};
       // Include commands and third-party tools, even when their names don't
@@ -144,9 +150,10 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     }
     signal.throwIfAborted();
     if (job.quick) return question(scope,session,job,signal);
-    const prompt = instruction(job,out,requireToolApproval);
+    const tiered=requireToolApproval && job.reviewPolicy===1 && !job.goal?.trimStart().startsWith('【逐项审批】');
+    const prompt = instruction({...job,tiered},out,requireToolApproval);
     const calls=new Map();
-    const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls);
+    const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered);
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
     const observer=observeApprovals(scope,session,signal,onUpdate);

@@ -1,3 +1,5 @@
+import {eligibleEdit} from './edit-scope.mjs';
+import { posix } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hash, requireThat } from './queue.mjs';
@@ -160,7 +162,17 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   function exchange(lane,data) {
     requireThat(ready() && live(lane) && token(data?.key));
     const {key}=data, now=q.now(), {pending,id,step,target,uploads}=lane;
+    // Only a negotiated, signed Mac request may describe an edit scope.
     let kind=data.kind;
+    const editRoot=data.editRoot;
+    if(Object.hasOwn(data,'editRoot')){
+      requireThat(lane.tiered && (kind==='open'||kind==='details') &&
+        ['write','edit'].includes(data.tool) && typeof editRoot==='string' && editRoot!=='/' &&
+        posix.isAbsolute(editRoot) && posix.resolve(editRoot)===editRoot &&
+        displayable('workspace',JSON.stringify({workspace:editRoot}),1024));
+      const {editRoot:_,...rest}=data;
+      data=rest;
+    }
     if (lane.retired.has(key)) return {key,closed:true};
     if (lane.grant) for (const r of pending.values()) refresh(r,now);
     let row=pending.get(key);
@@ -177,7 +189,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       requireThat(bytes.toString('base64')===chunk && (index===total-1 || bytes.length===partSize));
       const item=uploads.get(key)??{total,digest,parts:[],until:now+60000};
       requireThat(item.total===total && item.digest===digest && now<item.until &&
-        (uploads.has(key)||uploads.size+pending.size<8) && lane.count<24);
+        (uploads.has(key)||uploads.size+pending.size<8));
       if (index===item.parts.length) item.parts.push(bytes);
       else requireThat(item.parts[index]?.equals(bytes));
       uploads.set(key,item);
@@ -191,7 +203,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       requireThat(typeof digest==='string' && (row?row.digest===digest:
         item && item.digest===digest && item.until>now && item.parts.length===item.total));
       const args=row?row.args:new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(item.parts));
-      requireThat(hash(JSON.stringify([key,data.deadline,data.tool,args]))===digest);
+      requireThat(hash(JSON.stringify([key,data.deadline,data.tool,args,...(editRoot?[editRoot]:[])]))===digest);
       data={kind:'open',key,deadline:data.deadline,tool:data.tool,args};
       kind='open';
     }
@@ -205,32 +217,32 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         data.deadline<=now+lane.windowMs+60000 && data.deadline>now &&
         (data.tool===null && data.args===null || displayable(data.tool,data.args,digest?detailLimit:3000)));
       if (!row) {
-        requireThat(pending.size<8 && lane.count<24);
+        requireThat(pending.size<8);
+        if(editRoot)requireThat(eligibleEdit(editRoot,data.tool,JSON.parse(data.args)));
         const waitLimit=lane.reserve ? (lane.waitStart??now)+lane.expires-lane.base : lane.expires;
         const deadline=Math.min(data.deadline,now+lane.windowMs,waitLimit);
         if (deadline<=now) return {key,closed:true};
         q.run('INSERT INTO approval_log(key,job,step,started,opened,target,deadline) VALUES(?,?,?,?,?,?,?)',
           key,id,step,lane.started,now,target,deadline);
         uploads.delete(key);
-        row={...data,digest,requested:data.deadline,deadline,
+        row={...data,digest,editRoot,requested:data.deadline,deadline,
           lane,pending,retired:lane.retired,opened:now};
         pending.set(key,row);
         reschedule(lane,now);
-        lane.count++;
         if (notify) void Promise.resolve().then(()=>remind(lane,row))
           .catch(()=>console.warn('[room] approval reminder unconfirmed'));
       }
-      requireThat(row.digest===digest && row.reason===reason && row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
+      requireThat(row.editRoot===editRoot && row.digest===digest && row.reason===reason && row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
     } else if (kind==='end') {
       requireThat(exact(data,['kind','key','outcome']) && outcomes.includes(data.outcome));
       uploads.delete(key);
       if (row) settle(row,data.outcome);
-      else if (lane.retired.size<48) lane.retired.add(key);
+      else lane.retired.add(key);
       return {key,closed:true};
     } else requireThat(kind==='poll' && exact(data,['kind','key']));
     if (!row) return {key,closed:true};
     refresh(row,now);
-    if (!row.choice && row.tool && lane.grant?.active) {
+    if (!row.choice && row.tool && row.editRoot && lane.grant?.active && row.editRoot===lane.grant.editRoot) {
       row.choice='allowed-once';
       row.decision='auto';
       row.grantKey=lane.grant.key;
@@ -239,12 +251,12 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     row.last=now;
     return {key,deadline:row.deadline,choice:row.choice||null};
   }
-  function start(job,windowMs=approvalWindow,reserve=0) {
+  function start(job,windowMs=approvalWindow,reserve=0,tiered=false) {
     const {target,id,step,expires}=job;
     requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
       valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
     stop(lanes.get(id));
-    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
+    const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Set(),tiered:tiered===true&&target==='mac'&&!job.goal?.trimStart().startsWith('【逐项审批】'),lease:randomUUID().replaceAll('-','')};
     lanes.set(id,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
       close:()=>{if(lanes.get(id)===lane)stop(lane)}};
@@ -271,8 +283,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     requireThat(row && !row.choice && now<row.deadline && now-row.last<15000 &&
       (choice==='rejected' || (['allowed-once','allow-task'].includes(choice) && row.tool!==null)));
     if (choice==='allow-task') {
-      requireThat(!lane.grant && lane.goal && ![...lane.pending.values()].some(r=>r.choice==='rejected'));
-      lane.grant={key:randomUUID().replaceAll('-',''),origin:key,active:false,confirmed:0};
+      requireThat(row.editRoot && !lane.grant && lane.goal && ![...lane.pending.values()].some(r=>r.choice==='rejected'));
+      lane.grant={key:randomUUID().replaceAll('-',''),origin:key,editRoot:row.editRoot,active:false,confirmed:0};
       row.decision='task';
       row.choice='allowed-once';
       return '已提交，正在等待原设备确认。';
@@ -289,7 +301,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         if (!lane.pending.has(r.key)) continue;
         approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,...(r.reason?{reason:r.reason}:{}),
           deadline:r.deadline,choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000,
-          ...(r.tool && !r.choice && !lane.grant && lane.goal &&
+          ...(r.editRoot?{editRoot:r.editRoot}:{}),
+          ...(r.editRoot && r.tool && !r.choice && !lane.grant && lane.goal &&
             ![...lane.pending.values()].some(x=>x.choice==='rejected') ? {taskGoal:lane.goal}:{}),
           decision:r.decision??null,reminder:r.reminder||'unknown'});
       }
@@ -328,7 +341,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     const taskGrants=[];
     for (const lane of lanes.values()) if (lane.grant && live(lane)) {
       const {key,active,confirmed}=lane.grant;
-      taskGrants.push({job:lane.id,step:lane.step,target:lane.target,goal:lane.goal,key,active,confirmed});
+      taskGrants.push({job:lane.id,step:lane.step,target:lane.target,goal:lane.goal,editRoot:lane.grant.editRoot,key,active,confirmed});
     }
     return {approvalHistory,blockedApprovals,taskGrants};
   }

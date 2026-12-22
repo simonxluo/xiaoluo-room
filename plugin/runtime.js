@@ -53,6 +53,6 @@ export function startRuntime(ctx, config) {
     const state = join(homedir(),'Library','Application Support','XiaoluoRoom')
     const profile = join(process.env.DSH_HOME || join(homedir(),'.dsh'),'profiles','desktop')
     const {apply} = await import('./src/plugin.mjs')
-    await apply(child,await receiverConfig(state,profile))
+    await apply(child,{...await receiverConfig(state,profile),approvalMode:config.approvalMode})
   })
 }

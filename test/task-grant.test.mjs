@@ -15,9 +15,11 @@ function fixture(t) {
     const job=prior||q.create({id:token(),target,goal:'install demo'});
     const {id,step}=job;
     q.transition(target,{id,step,op:'claim'});
-    const {lease,exchange}=hub.start(job);
+    const {lease,exchange}=hub.start(job,undefined,0,true);
     const send=request=>target==='mac'?hub.device({protocol:3,op:'approval',lease,id,step,request}):exchange(request);
-    const open=(tool='read',args='{"path":"example.md"}',ttl=60000)=>send({kind:'open',key:token(),tool,args,deadline:now+ttl});
+    const open=(tool='write',args='{"file_path":"example.md","content":"draft"}',ttl=60000,
+        editRoot=target==='mac' && tool==='write'?'/work':null)=>
+      send({kind:'open',key:token(),tool,args,deadline:now+ttl,...(editRoot?{editRoot}:{})});
     const decide=(r,choice='allow-task')=>hub.decide({op:'decide',id:randomUUID(),check:true,step,value:{job:id,key:r.key,choice}});
     const poll=r=>send({kind:'poll',key:r.key});
     const end=(r,outcome='allowed-once')=>send({kind:'end',key:r.key,outcome});
@@ -48,8 +50,8 @@ test('task grant activates on native receipt, covers concurrent and later tools 
   m.end(a);
   assert.equal(m.poll(parallel).choice,'allowed-once');
   m.end(parallel);
-  for(const name of ['read','write','edit','apply_patch','bash','job_kill']){
-    const r=m.open(name);
+  for(let i=0;i<6;i++){
+    const r=m.open('edit',JSON.stringify({file_path:'example.md',old_string:'old',new_string:'new'}),60000,'/work');
     assert.equal(r.choice,'allowed-once');
     assert.equal(m.poll(r).choice,'allowed-once');
     m.end(r);assert.equal(m.poll(r).closed,true);
@@ -121,4 +123,42 @@ test('handoff, cancellation, the next task and restart isolate grants',t=>{
   const restored=approvalHub(q,{ready:()=>true});
   assert.deepEqual(restored.history().taskGrants,[]);
   restored.close();
+});
+
+test('task grant never applies to native asks, other roots, shell, deletion, external tools or process control',t=>{
+  const {start}=fixture(t),m=start();
+  m.grant();
+  for(const tool of ['read','edit','apply_patch','job_kill','bash','plugin_manager','external.extension']){
+    const req=m.open(tool,'{}');
+    assert.equal(req.choice,null);
+    assert.throws(()=>m.decide(req));
+    m.decide(req,'allowed-once');m.end(req);
+  }
+  assert.equal(m.open('write',undefined,60000,'/elsewhere').choice,null);
+  assert.equal(m.open('write',undefined,60000,null).choice,null);
+  assert.throws(()=>m.open('bash','{}',60000,'/work'));
+  assert.throws(()=>m.open('write','{"file_path":"../outside.md","content":"x"}'));
+  assert.throws(()=>m.open('write','{"file_path":"safe.md","content":"x","sandbox_permissions":"danger-full-access"}'));
+  const s=start('server'),r=s.open();
+  assert.throws(()=>s.decide(r));
+});
+
+test('80 approvals per step, one owner confirmation, still eight concurrent, still bounded displayed history',t=>{
+  const {start,hub}=fixture(t),m=start();
+  m.grant();
+  for(let i=1;i<80;i++){
+    const r=m.open();
+    assert.equal(r.choice,'allowed-once');m.end(r);
+  }
+  assert.equal(hub.history().taskGrants[0].confirmed,79);
+  assert.equal(hub.history().approvalHistory.length,24);
+  for(let i=0;i<8;i++)m.open('bash','{}');
+  assert.throws(()=>m.open('bash','{}'));
+});
+
+test('hub independently limits workspace grants to eligible paths and fields',t=>{
+  const {start}=fixture(t),m=start();
+  for(const file_path of ['../other.md','.ssh/key.txt','AGENTS.md','nested/credentials.txt','/other/out.md','a.json'])
+    assert.throws(()=>m.open('write',JSON.stringify({file_path,content:'x'})));
+  assert.throws(()=>m.open('write',JSON.stringify({file_path:'file.md',content:'x',sandbox_permissions:'unexpected'})));
 });

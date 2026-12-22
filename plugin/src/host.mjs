@@ -216,9 +216,11 @@ export function host({ db, root, link, server, send, principal, ready: connected
       // Never advertise extra execution time to a receiver with a fixed clock.
       const minutes=effectiveMinutes(worker,options().approvalMinutes);
       const windowMs=minutes*60000, reserve=minutes>=30?options().waitWindows*windowMs:0;
-      const channel=approvals.start(q.get(data.id),windowMs,reserve);
+      const tiered=poolCapable(worker) && Number(worker.version.split('.')[1])>=8;
+      const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered);
       return {state,protocol,approvalVersion,approvalLease:channel.lease,
         ...(poolCapable(worker)?{approvalDetails:1}:{}),
+        ...(tiered?{reviewPolicy:1}:{}),
         ...(minutes>5?{approvalWindowMs:windowMs}:{}),
         ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};
     }
@@ -262,7 +264,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   function approvalState(jobs) {
     requireThat(ready());
     const key=q.setting('mac'), contact=online();
-    return {now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
+    return {reviewPolicy:1,now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:lastPoll,
       approvalMinutes:{server:options().approvalMinutes,mac:contact?effectiveMinutes(worker,options().approvalMinutes):null},
       worker:contact?worker||{protocol:2}:null,approvals:approvals.state(jobs),...approvals.history()};
   }
