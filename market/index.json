@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Xiaoluo Room",
+    "zh": "小罗的房间 · 项目索引"
+  },
+  "plugins": [
+    {
+      "name": "dsh-xiaoluo-room",
+      "author": "simonxluo",
+      "homepage": "https://github.com/simonxluo/xiaoluo-room",
+      "repository": {
+        "url": "https://github.com/simonxluo/xiaoluo-room",
+        "directory": "plugin"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAzNiAzNiIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ieGxyLXJvb20iIHgxPSI5IiB5MT0iOSIgeDI9IjI2IiB5Mj0iMjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzM2QUJBNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzM5NzRCQyIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHBhdGggZmlsbD0idXJsKCN4bHItcm9vbSkiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTcgMTZxMC0xLjUgMS4yLTIuNGw4LTYuMnExLjgtMS40IDMuNiAwbDggNi4yUTI5IDE0LjUgMjkgMTZ2N2EzIDMgMCAwIDEtMyAzSDE2bC01IDIuOFYyNmgtMWEzIDMgMCAwIDEtMy0zWk0xMiAxOWExLjQgMS40IDAgMSAwIDIuOCAwIDEuNCAxLjQgMCAwIDAtMi44IDBtNC42IDBhMS40IDEuNCAwIDEgMCAyLjggMCAxLjQgMS40IDAgMCAwLTIuOCAwbTQuNiAwYTEuNCAxLjQgMCAxIDAgMi44IDAgMS40IDEuNCAwIDAgMC0yLjggMCIvPgo8L3N2Zz4=",
+      "title": {
+        "zh": "小罗的房间",
+        "en": "Xiaoluo Room"
+      },
+      "description": {
+        "zh": "双端会议、Mac 接单、服务器调度、审批和文件回传共用一个版本。默认仅启用会议功能。接单需要本机配对，调度需要接入已认证的服务端。",
+        "en": "Meetings, paired Mac execution, server scheduling, approvals and file delivery in one bundle. Defaults to meeting only. Execution requires local pairing or an authenticated server bridge."
+      },
+      "versions": [
+        {
+          "version": "2.7.0",
+          "publishTimestamp": 1797926135,
+          "engines": {
+            "dsh": ">=0.3.0-rc.1"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/simonxluo/xiaoluo-room",
+            "commit": "2f6b33887bb81406cafba0ba85ad68a307647f1d",
+            "path": "plugin"
+          }
+        }
+      ]
+    }
+  ]
+}
