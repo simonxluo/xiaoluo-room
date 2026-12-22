@@ -246,3 +246,118 @@ test('a blocked Feishu request is refused once, never replayed or routed to the 
   assert.equal((await call({op:'poll'})).job,null);
   assert.equal(jobs().length,3);
 });
+
+test('one signed poller fills two slots, a pending approval does not block a sibling',async t=>{
+  const {executionPool}=await import('../src/mac.mjs');
+  const {room,mac,create,call}=await setup(t);
+  const pool=executionPool(), requests=[], gates=[];
+  const ask=async(job,out,signal,update,prepare,approval)=>{
+    const key=job.id, gate=Promise.withResolvers();
+    gates.push(gate);
+    await approval({kind:'open',key,tool:'read',args:JSON.stringify({id:key}),deadline:Date.now()+45000});
+    requests.push({key,approval});
+    await gate.promise;
+    return {op:'finish',text:'complete'};
+  };
+  try {
+    const first=create('first'),second=create('second'),third=create('third');
+    await once({...mac,pool,ask});
+    await until(()=>requests.length===1);
+    await once({...mac,pool,ask});
+    await until(()=>requests.length===2);
+    assert.deepEqual(room.state().dispatch.mac,{running:2,limit:2,queued:1,status:'running',blockerId:first.id});
+    assert.equal((await call({op:'poll',text:'xl3/2.6.0/host/ready'})).job,null);
+    assert.equal(room.approvalState().approvals.length,2);
+    room.owner({id:'a'.repeat(32),op:'decide',step:0,check:true,value:{job:second.id,key:second.id,choice:'allow-task'}});
+    assert.equal((await requests[0].approval({kind:'poll',key:first.id})).choice,null);
+    assert.equal((await requests[1].approval({kind:'poll',key:second.id})).choice,'allowed-once');
+    await requests[1].approval({kind:'end',key:second.id,outcome:'allowed-once'});
+    gates[1].resolve();
+    await pool.ready();
+    await once({...mac,pool,ask});
+    await until(()=>requests.length===3);
+    assert.equal(requests[2].key,third.id);
+    assert.equal((await requests[2].approval({kind:'poll',key:third.id})).choice,null);
+    assert.equal(room.approvalState().approvals.length,2);
+    assert.equal(room.approvalState().taskGrants.length,0);
+  } finally {
+    gates.forEach(g=>g.resolve());
+    await pool.drain();
+  }
+});
+test('old Mac, headless and local stay serial, review freezes new work even with free slots',async t=>{
+  const {room,create,call}=await setup(t);
+  const a=create('first');create('second');
+  const poll=text=>call({op:'poll',text});
+  const base={protocol:3,id:a.id,step:0};
+  await poll('xl3/2.5.0/host/ready');
+  await call({...base,op:'claim'});
+  for(const text of ['xl3/2.5.0/host/ready','xl3/2.6.0/headless/ready','xl3/2.6.0/local/ready']){
+    assert.equal((await poll(text)).job,null);
+  }
+  assert.ok((await poll('xl3/2.6.0/host/ready')).job);
+  await call({...base,op:'uncertain'});
+  assert.equal((await poll('xl3/2.6.0/host/ready')).job,null);
+  assert.equal(room.state().dispatch.mac.status,'review');
+});
+test('server concurrency is configurable, bounded, and obeys pressure',async t=>{
+  let pause=true;
+  const gate=Promise.withResolvers(), started=[];
+  const {room}=await setup(t,{capacity:()=>({pauseBackground:pause}),server:async job=>{
+    started.push(job.id);
+    await gate.promise;
+    return {op:'finish',text:'test'};
+  }});
+  try {
+    room.owner({id:'c'.repeat(32),op:'configureRoom',step:0,check:true,value:{serverWorkers:2}});
+    for (let i=0;i<3;i++) room.create({id:'work'+i,target:'server',goal:'independent'});
+    await delay(20);
+    assert.equal(started.length,0);
+    pause=false;
+    room.owner({op:'probe',id:'wake',target:'server'});
+    await until(()=>started.length===2);
+    assert.equal(room.state().dispatch.server.queued,1);
+    gate.resolve();
+    await until(()=>started.length===3 && room.state().dispatch.server.running===0);
+  } finally { gate.resolve(); }
+});
+
+test('quick text has its own slot at saturation, never transfers to an older worker or runs tools',async t=>{
+  const {dsh}=await import('../src/agent.mjs');
+  const {executionPool}=await import('../src/mac.mjs');
+  const {room,call,mac,create,jobs}=await setup(t);
+  const pool=executionPool(), busy=Promise.withResolvers();
+  const ask=async job=>{
+    if (!job.quick) {await busy.promise;return {op:'finish',text:'work'};}
+    const parent={id:'parent'};
+    let gate,stopped=0;
+    const scope={
+      on:(kind,fn)=>{assert.equal(kind,'tools/pre-execute');gate=fn;return ()=>{gate=null}},
+      get:n=>n==='agents'?{get:()=>parent}:{
+        getProvider:()=>({continuable:true,inheritsParentContext:false}),resolveMaxDepth:()=>1,
+        async startActivation(spec){
+          assert.equal(spec.parent,parent);assert.equal(spec.delivery,'caller');
+          assert.equal(spec.provider,'spawn');assert.equal(spec.maxDepth,1);
+          assert.equal((await gate({agent:{id:spec.childId}},()=>assert.fail())).kind,'deny');
+          assert.equal(await gate({agent:parent},()=>true),true);
+          return {childId:spec.childId,dispose:async()=>{stopped++},
+            result:Promise.resolve({stopReason:'completed',output:[{type:'text',text:'quick result'}]})};
+        }
+      }
+    };
+    const result=await dsh({createSession:async()=>parent.id},'.',null,null,{scope})(job);
+    assert.equal(stopped,1);assert.equal(gate,null);
+    return result;
+  };
+  try {
+    create('first');create('second');create('third');
+    await once({...mac,ask,pool});await once({...mac,ask,pool});
+    const job=room.create({id:'fast',goal:'short question',target:'mac',quick:true});
+    assert.equal((await call({op:'poll',text:'xl3/2.5.0/host/ready'})).job,null);
+    await once({...mac,ask,pool});
+    await until(()=>jobs().some(j=>j.id===job.id&&j.state==='done'));
+    assert.match(room.inspect(job.id.slice(0,8)),/回执一致.*已投递.*\nquick result/);
+    assert.equal(room.state().dispatch.mac.running,2);
+    assert.equal(room.state().dispatch.mac.queued,1);
+  } finally {busy.resolve();await pool.drain()}
+});

@@ -12,6 +12,7 @@ export const schema={
   reminderRetrySeconds:number(2,1,15),
   serverMinutes:number(10,10,720),macMinutes:number(180,10,720),
   extendMinutes:number(10,10,720),handoffs:number(1,0,4),
+  macWorkers:number(2,1,4),serverWorkers:number(1,1,2),
   maxJobs:number(12,1,24),jobsPerMinute:number(6,1,12),
   naturalMac:flag(true),naturalMedia:flag(true),
   longPollSeconds:number(25,10,30),offlineSeconds:number(75,60,300),

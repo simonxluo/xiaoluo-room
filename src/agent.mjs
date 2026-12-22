@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { permittedText } from './privacy.mjs';
 import { requireThat } from './queue.mjs';
 import { approvalsFor } from './approval-client.mjs';
@@ -82,6 +83,45 @@ function requireReview(scope, session, signal) {
     if (typeof dispose==='function') return dispose;
   } catch { /* Unsupported Host. Do not start a turn without its gate. */ }
 }
+// DSH pins delegated children to approval policy "never". Only explicit
+// text questions use this path. Do not replay a failed spawn as an ordinary
+// tool-capable turn. Bind the deny guard before a child can start.
+async function question(scope,session,job,signal) {
+  const parent=scope?.get?.('agents')?.get(session);
+  const service=scope?.get?.('subagents');
+  const provider=service?.getProvider?.('spawn');
+  if (!parent || parent.id!==session || !provider?.continuable || provider.inheritsParentContext!==false ||
+      typeof service.startActivation!=='function' || typeof service.resolveMaxDepth!=='function' ||
+      typeof scope.on!=='function')
+    return {op:'failed',text:'本机未提供 DSH 原生子代理，未启动快问。'};
+  const childId=randomUUID();
+  const release=scope.on('tools/pre-execute',(exec,next)=>
+    (exec?.agent?.session?.id??exec?.agent?.id)===childId
+      ? Promise.resolve({kind:'deny',reason:'快问只处理文字，不能调用工具。'}):next(),{global:true,prepend:true});
+  requireThat(typeof release==='function');
+  let run,closing;
+  const stop=()=>{ closing??=Promise.resolve().then(()=>run.dispose());void closing.catch(()=>{}); };
+  try {
+    run=await service.startActivation({provider:'spawn',parent,childId,delivery:'caller',label:'快问',
+      maxDepth:service.resolveMaxDepth(),signal,
+      prompt:[{type:'text',text:'请简短回答下面的文字问题。不能使用工具、委派、操作设备或声称已经执行任务。\n'+permittedText(job.goal)}]});
+    signal.addEventListener('abort',stop,{once:true});
+    if (signal.aborted || run.childId!==childId) stop();
+    const result=await run.result;
+    signal.throwIfAborted();
+    requireThat(run.childId===childId && result.stopReason==='completed');
+    const text=permittedText(result.output.filter(b=>b.type==='text').map(b=>b.text).join('\n')).trim();
+    requireThat(text && text.length<=4000);
+    return {op:'finish',text};
+  } catch {
+    signal.throwIfAborted();
+    return {op:'failed',text:'快问未得到完整回答，未重试或转交。'};
+  } finally {
+    signal.removeEventListener('abort',stop);
+    if (run) stop();
+    try {await closing} finally {release()}
+  }
+}
 export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approval,approvalWindowMs,requireToolApproval=false}={}) {
   return async (job, out) => {
     const ms = (job.clock?.ceiling??job.expires)-Date.now();
@@ -95,6 +135,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
       return {op:'failed',text:'Mac 无法确认所选模型或推理强度，未向模型发送任务。请检查本机设置。'};
     }
     signal.throwIfAborted();
+    if (job.quick) return question(scope,session,job,signal);
     const prompt = instruction(job,out,requireToolApproval);
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal);
     if (requireToolApproval && !release)

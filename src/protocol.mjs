@@ -3,11 +3,14 @@ import { safeText } from './privacy.mjs';
 // The v2 endpoint accepts a text field on poll/status. A v2 host ignores it.
 // A receiver switches to the new features only after an explicit positive reply.
 export const protocol = 3;
-export const workerVersion = '2.5.0';
+export const workerVersion = '2.6.0';
 export function approvalCapable(worker) {
   if (!worker || worker.protocol!==protocol || worker.mode==='headless') return false;
   const [major,minor]=worker.version.split('.').map(Number);
   return major===2 && minor>=3;
+}
+export function poolCapable(worker) {
+  return approvalCapable(worker) && worker.mode==='host' && Number(worker.version.split('.')[1])>=6;
 }
 export const settingsVersion = 1;
 export const hello = (mode, available) => 'xl3/'+workerVersion+'/'+mode+'/'+(available?'ready':'waiting');

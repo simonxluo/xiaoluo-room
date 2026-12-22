@@ -70,6 +70,36 @@ function syncMeeting(call,packet) {
     if(!r?.ok)applied.delete(call);
   }).catch(()=>applied.delete(call));
 }
+// A single poller serializes acceptance, not execution. Never start another
+// poll until the previous claim is acknowledged. A lost claim is not retried.
+export function executionPool() {
+  const active=new Set(),foreground=new Set();
+  let limit=1,probe;
+  return {
+    get idle(){return !active.size && !foreground.size && !probe},
+    async ready(){while (active.size>=limit) await Promise.race(active)},
+    async drain(){await Promise.all([...active,...foreground,probe])},
+    diagnostic(run){
+      if (!probe) probe=run().finally(()=>{probe=undefined});
+      return probe;
+    },
+    async accept(workers,run,quick=false){
+      if (!valid('macWorkers',workers)) {await this.drain();return run()}
+      limit=workers;
+      const lane=quick?foreground:active;
+      if (quick) await Promise.all(foreground);
+      else await this.ready();
+      const accepted=Promise.withResolvers();
+      const task=run(accepted.resolve).then(accepted.resolve,err=>{
+        accepted.reject(err);
+        console.warn('[room] worker stopped, check task status');
+      }).finally(()=>lane.delete(task));
+      lane.add(task);
+      await accepted.promise;
+      return true;
+    }
+  };
+}
 // A free receiver has exactly one long poll. During work a separate, short
 // signed contact can carry a probe even when the model has no output.
 export async function once(opts) {
@@ -85,10 +115,14 @@ export async function once(opts) {
     await delay(5000,undefined,{signal:opts.signal});
     return false;
   }
+  if (opts.pool && job.diagnostic)
+    return opts.pool.diagnostic(()=>execute(opts,job,protocol===3));
+  if (opts.pool && mode==='host' && protocol===3)
+    return opts.pool.accept(reply.workers,accepted=>execute(opts,job,true,accepted),!!job.quick);
   return execute(opts,job,protocol===3);
 }
 
-async function execute(opts,job,modern) {
+async function execute(opts,job,modern,accepted) {
   const {call,state,root,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
   const {id,step}=job;
   requireThat(/^[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(step) && step>=0 &&
@@ -100,6 +134,7 @@ async function execute(opts,job,modern) {
   await journal('offered');
   const claimed=await event({op:'claim'});
   requireThat(claimed.state==='running');
+  accepted?.();
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
     (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
@@ -150,7 +185,8 @@ async function execute(opts,job,modern) {
       else void flushProgress();
       if (!checking && r.protocol===3 && r.probe?.diagnostic && r.probe.id!==id) {
         checking=true;
-        void execute(opts,r.probe,true).catch(()=>{}).finally(()=>{checking=false});
+        const run=()=>execute(opts,r.probe,true);
+        void (opts.pool?opts.pool.diagnostic(run):run()).catch(()=>{}).finally(()=>{checking=false});
       }
     } catch { /* A missed connection is not permission to run another copy. */ }
     finally { polling=false; }
@@ -180,7 +216,7 @@ async function execute(opts,job,modern) {
       requireThat(await realpath(out)===resolve(out));
       active.throwIfAborted();
       await journal('started');
-      progress('已启动本机任务');
+      progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
       result=await ask({...job,expires:until,clock,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') progress('等待 Mac 工具审批');
         else if (kind==='resumed') progress('审批已结束，等待 DSH');
@@ -252,10 +288,14 @@ async function receive(config,signal,connection,key) {
   const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
+  const pool=executionPool();
   let backoff=1000,flushAt=0,recovering=false,reviewAt=0;
   while (!signal?.aborted) {
     try {
-      if (!recovering && Date.now()>=flushAt) {
+      // Even when all work slots are busy the single poll remains open for
+      // a foreground question or probe. The server enforces the work cap.
+      if (signal?.aborted) break;
+      if (pool.idle && !recovering && Date.now()>=flushAt) {
         recovering=true;
         flushAt=Date.now()+60000;
         void flushReports(state,call).then(async()=>{
@@ -268,7 +308,7 @@ async function receive(config,signal,connection,key) {
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
       const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
       if (signal?.aborted) break;
-      await once({call,state,ask:runner.ask,output,root,available,mode,signal,settings});
+      await once({pool,call,state,ask:runner.ask,output,root,available,mode,signal,settings});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;
@@ -277,6 +317,7 @@ async function receive(config,signal,connection,key) {
       backoff=Math.min(60000,backoff*2);
     }
   }
+  await pool.drain();
   await settings.drain();
 }
 

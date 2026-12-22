@@ -29,6 +29,7 @@ const outcomes = {
 export class Queue {
   constructor(path, clock = Date.now) {
     this.now = clock;
+    this.limit = () => 1;
     this.options=()=>({maxJobs:12,jobsPerMinute:6,extendMinutes:10,taskHistory:16});
     if (path !== ':memory:') {
       const dir = statSync(dirname(path));
@@ -54,6 +55,7 @@ export class Queue {
   }
   #migrate() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS quick_jobs (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS file_windows (id TEXT PRIMARY KEY, days INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, goal TEXT NOT NULL,
@@ -87,7 +89,12 @@ export class Queue {
     const columns = this.db.prepare('PRAGMA index_info(occupied)').all().map(c => c.name).join(',');
     if (columns === 'target') this.db.exec('DROP INDEX occupied');
     else requireThat(!columns || columns === 'target,diagnostic', 'unexpected queue index');
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS occupied ON jobs(target,diagnostic) WHERE state='running'");
+    // Validate a legacy database before migrating it. Keep the old index name
+    // for rollback. Work admission is serialized by the claim transaction.
+    if (!columns || columns==='target')
+      this.db.exec("CREATE UNIQUE INDEX occupied ON jobs(target,diagnostic) WHERE state='running'");
+    if (!this.one("SELECT sql FROM sqlite_master WHERE type='index' AND name='occupied'").sql.includes('diagnostic=1'))
+      this.db.exec("DROP INDEX occupied; CREATE UNIQUE INDEX occupied ON jobs(target,diagnostic) WHERE state='running' AND diagnostic=1");
   }
   close() { this.db.close(); }
   run(sql, ...values) { return this.db.prepare(sql).run(...values).changes; }
@@ -124,6 +131,7 @@ export class Queue {
     this.run('DELETE FROM seen WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM worker_contact WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM step_reports WHERE id NOT IN (SELECT id FROM jobs)');
+    this.run('DELETE FROM quick_jobs WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM file_windows WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM job_limits WHERE id NOT IN (SELECT id FROM jobs)');
   }
@@ -141,27 +149,35 @@ export class Queue {
     }
   }
   // The owner view and claims use the same fence, independently of the history window.
+  quick(id) {return !!this.one('SELECT 1 FROM quick_jobs WHERE id=?',id)}
+  running(target) {
+    return this.one("SELECT count(*) n FROM jobs WHERE target=? AND diagnostic=0 AND state='running' AND id NOT IN quick_jobs",target).n;
+  }
   blocker(target, now = this.now()) {
     requireThat(device(target));
     const job = this.one(`SELECT id,state,expires FROM jobs WHERE target=? AND diagnostic=0
-      AND (state='running' OR (state='unknown' AND result IS NULL))
-      ORDER BY state='unknown' DESC,created,rowid LIMIT 1`,target);
+      AND id NOT IN quick_jobs AND (state='running' OR (state='unknown' AND result IS NULL))
+      ORDER BY state='unknown' DESC,expires<=? DESC,created,rowid LIMIT 1`,target,now);
     if (!job) return null;
-    return {id:job.id, status:job.state==='unknown' || job.expires<=now ? 'review':'running'};
+    if (job.state==='unknown' || job.expires<=now) return {id:job.id,status:'review'};
+    if (this.running(target)<this.limit(target)) return null;
+    return {id:job.id,status:'running'};
   }
   dispatch(target, fallback) {
     const now = this.now();
     const blocker = this.blocker(target,now);
     const {queued} = this.one(`SELECT count(*) queued FROM jobs WHERE target=? AND diagnostic=0
-      AND state='queued' AND expires>?`,target,now);
-    return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued};
+      AND state='queued' AND id NOT IN quick_jobs AND expires>?`,target,now);
+    return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued,
+      ...(this.limit(target)>1 || this.running(target)>1 ? {running:this.running(target),limit:this.limit(target)} : {})};
   }
-  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4 }, {rejectUnresolved=false}={}) {
+  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4, quick = false }, {rejectUnresolved=false}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
     requireThat(Number.isSafeInteger(minutes) && minutes>=10 && minutes<=720 && typeof diagnostic === 'boolean');
     requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
     // The host sets the budget. A replay across upgrades retains the original grant.
-    const origin = hash(JSON.stringify([target, goal, minutes, diagnostic]));
+    requireThat(typeof quick==='boolean' && (!quick || target==='mac' && !diagnostic && handoffs===0));
+    const origin = hash(JSON.stringify([target, goal, minutes, diagnostic,...(quick?['quick']:[])]));
     const result = this.tx(() => {
       const old = this.one('SELECT origin FROM roots WHERE id=?', id);
       if (old) {
@@ -182,6 +198,7 @@ export class Queue {
       this.#capacity(target, diagnostic);
       requireThat(this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n < this.options().jobsPerMinute, 'rate limited');
       this.run('INSERT INTO roots VALUES (?,?)', id, origin);
+      if (quick) this.run('INSERT INTO quick_jobs VALUES (?)',id);
       if (handoffs < 4) this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
       this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
         VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
@@ -193,17 +210,24 @@ export class Queue {
   }
   // Peek does not consume a job. A worker persists the offer locally before claim.
   offer(target, lane = 'any') {
-    requireThat(device(target) && ['any','work','diagnostic'].includes(lane));
+    requireThat(device(target) && ['any','work','diagnostic','quick'].includes(lane));
     const now = this.now();
     // A completed result with an unknown delivery receipt is not a running operation.
     // Only an explicit diagnostic request can pass an unresolved execution.
-    if (lane !== 'diagnostic' && this.blocker(target,now)) return null;
+    const blocker=lane==='diagnostic'?null:this.blocker(target,now);
+    if (blocker?.status==='review') return null;
+    if (lane==='quick') {
+      if (target!=='mac' || this.one("SELECT 1 FROM jobs WHERE id IN quick_jobs AND state='running'")) return null;
+      return this.one(`SELECT id,goal,target,note,step,left_count,expires,diagnostic,1 AS quick FROM jobs
+        WHERE id IN quick_jobs AND target='mac' AND state='queued' AND expires>? ORDER BY created,rowid LIMIT 1`,now)??null;
+    }
+    if (blocker) return null;
     const probeBusy = this.one("SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state='running'", target);
     if (lane === 'diagnostic' && probeBusy) return null;
     const first = lane === 'diagnostic' ? 1 : 0;
     const last = lane === 'work' || probeBusy ? 0 : 1;
     return this.one(`SELECT id,goal,target,note,step,left_count,expires,diagnostic FROM jobs
-      WHERE target=? AND state='queued' AND expires>? AND diagnostic BETWEEN ? AND ?
+      WHERE target=? AND state='queued' AND expires>? AND id NOT IN quick_jobs AND diagnostic BETWEEN ? AND ?
       ORDER BY created,rowid LIMIT 1`, target, now, first, last) ?? null;
   }
   transition(target, data) { return this.#apply(target, data, false); }
@@ -220,6 +244,7 @@ export class Queue {
       requireThat(j && j.state !== 'cancelled', 'stale');
       const outcome = record && Object.hasOwn(outcomes,op) ? op : null;
       let result;
+      if (this.quick(id)) requireThat(!artifact && op!=='handoff');
       if (outcome) {
         requireThat(!j.diagnostic && validText(text) && artifact === undefined);
       } else if (op === 'finish') {
@@ -330,6 +355,7 @@ export class Queue {
         state IN ${pending} DESC,updated DESC,rowid DESC LIMIT ?
       )
       SELECT id,step,target,goal,state,progress,expires,updated,diagnostic,result,note,left_count,
+      id IN quick_jobs AS quick,
       (SELECT at FROM worker_contact WHERE id=j.id AND step=j.step) AS heartbeatAt,
       (SELECT late_at FROM step_reports WHERE id=j.id AND step=j.step) AS lateEvidenceAt,
       (SELECT outcome FROM step_reports WHERE id=j.id AND step=j.step) AS outcome,

@@ -53,7 +53,7 @@ function onVerifiedFeishuMessage(event) {
 | 管理动作 op | 参数 |
 |---|---|
 | pair / unpair | 绑定时 value 为 Mac 公钥的 SPKI DER base64url 字符串。清空在途任务后才能换设备 |
-| new | id 为单次操作的 UUID，重试保持不变。target 为 mac 或 server，value 为目标，minutes 为 10 到 720 的整数 |
+| new | id 为单次操作的 UUID，重试保持不变。target 为 mac 或 server，value 为目标，minutes 为 10 到 720 的整数。Mac Host 2.6 可选 quick 为 true，启用限时 10 分钟的纯文字快问 |
 | configureRoom | 一次性 id、check 为 true、step 为读取的 revision、value 为有改动的字段。冲突时需重新核对 |
 | probe | id 与 target 同上，一般选 mac |
 | extend / cancel | value 为任务编号，step 为页面最后读到的步骤编号 |

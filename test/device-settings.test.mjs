@@ -67,7 +67,7 @@ test('v2 and v3.1 receivers have the original response shapes and no settings ac
   assert.deepEqual(await call({op:'poll',text:'xl3/2.3.1/host/ready'}),{job:null,protocol:3,settingsVersion:1});
   const {meeting,...rest}=await call(poll());
   assert.equal(meeting.policy.hourlyLimit,60);
-  assert.deepEqual(rest,{job:null,protocol:3,settingsVersion:1});
+  assert.deepEqual(rest,{job:null,protocol:3,settingsVersion:1,workers:2});
   await call(report());
   assert.equal(view().fresh,true);
   await call({op:'poll'});

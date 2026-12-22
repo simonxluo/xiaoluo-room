@@ -102,13 +102,13 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     q.run('UPDATE approval_log SET ended=?,outcome=?,decision=? WHERE key=? AND ended IS NULL',at,outcome,row.decision??null,row.key);
   }
   function stop(lane) {
-    if (!lane || !lanes.delete(lane.target)) return;
+    if (!lane || lanes.get(lane.id)!==lane || !lanes.delete(lane.id)) return;
     revoke(lane);
     for (const r of lane.pending.values()) settle(r,'unconfirmed');
     q.run('UPDATE approval_log SET finished=? WHERE job=? AND step=? AND finished IS NULL',q.now(),lane.id,lane.step);
   }
   function live(lane) {
-    if (!lane || lanes.get(lane.target)!==lane) return false;
+    if (!lane || lanes.get(lane.id)!==lane) return false;
     const j=q.one("SELECT 1 FROM jobs WHERE id=? AND step=? AND target=? AND diagnostic=0 AND state='running' AND expires>?",
       lane.id,lane.step,lane.target,q.now());
     if (!j) stop(lane);
@@ -201,15 +201,15 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     const {target,id,step,expires}=job;
     requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
       valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
-    stop(lanes.get(target));
+    stop(lanes.get(id));
     const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),retired:new Set(),count:0,lease:randomUUID().replaceAll('-','')};
-    lanes.set(target,lane);
+    lanes.set(id,lane);
     return {lease:lane.lease,exchange:data=>live(lane)&&ready()?exchange(lane,data):{key:data.key,closed:true},
-      close:()=>{if(lanes.get(target)===lane)stop(lane)}};
+      close:()=>{if(lanes.get(id)===lane)stop(lane)}};
   }
   function device(data) {
-    const lane=lanes.get('mac');
-    requireThat(exact(data,['id','step','op','protocol','lease','request']) && lane && lane.id===data.id &&
+    const lane=lanes.get(data?.id);
+    requireThat(exact(data,['id','step','op','protocol','lease','request']) && lane?.target==='mac' && lane.id===data.id &&
       lane.step===data.step && lane.lease===data.lease && data.op==='approval' && data.protocol===3);
     return exchange(lane,data.request);
   }

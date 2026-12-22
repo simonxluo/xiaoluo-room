@@ -2,7 +2,7 @@ import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
-import { protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
+import { poolCapable, protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable } from './protocol.mjs';
 import { preferences, effectiveMinutes, mediaKeys, pick } from './preferences.mjs';
 import { approvalClock } from './approval-clock.mjs';
 import { deviceSettings } from './device-settings.mjs';
@@ -49,8 +49,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
         ' 前打开审批页核对操作。'+approvalPage(link)
     }});
   }});
-  let lastPoll = 0, worker, wake, running = false, closed = false, delivery = false;
+  let lastPoll = 0, worker, wake, running = 0, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < options().offlineSeconds*1000;
+  q.limit=target=>target==='server'?options().serverWorkers:poolCapable(worker)?options().macWorkers:1;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
     const identity = { id:job.id, step:job.step };
@@ -76,14 +77,13 @@ export function host({ db, root, link, server, send, principal, ready: connected
       const probe = q.offer('server','diagnostic');
       if (probe) await run(probe);
       if (closed || !ready()) return;
-      if (!running && !capacity().pauseBackground) {
+      while (running<q.limit('server') && !capacity().pauseBackground) {
         const job = q.offer('server','work');
-        if (job) {
-          running = true;
-          void run(job).catch(()=>console.warn('[room] server dispatch unavailable')).finally(()=>{
-            running = false; signal();
-          });
-        }
+        if (!job) break;
+        running++;
+        void run(job).catch(()=>console.warn('[room] server dispatch unavailable')).finally(()=>{
+          running--; signal();
+        });
       }
       if (!delivery) {
         const job = q.reserveDelivery();
@@ -107,11 +107,12 @@ export function host({ db, root, link, server, send, principal, ready: connected
   timer.unref();
   signal();
 
-  function create({id, target, goal, minutes, diagnostic}) {
+  function create({id, target, goal, minutes, diagnostic, quick=false}) {
     requireThat(ready());
     requireThat(q.setting('mac') || target === 'server',idle);
+    if (quick) requireThat(online() && poolCapable(worker) && worker.executorReady && target==='mac','quick unavailable');
     const job = q.create({id:hash(id).slice(0,32), target, goal,
-      minutes:diagnostic?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:options().handoffs},
+      quick,minutes:diagnostic||quick?10:minutes??options()[target+'Minutes'], diagnostic, handoffs:quick?0:options().handoffs},
       {rejectUnresolved:true});
     if (job.state==='archived') return job;
     signal();
@@ -182,7 +183,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
           ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
       }
       const next = () => caps ? q.offer('mac','diagnostic') ||
-        (caps.executorReady ? q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
+        (caps.executorReady ? (poolCapable(caps)&&q.offer('mac','quick')) || q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
       const timeout=waitMs??options().longPollSeconds*1000;
       if (!next() && timeout > 0) {
         await new Promise(resolve => {
@@ -194,6 +195,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       }
       requireThat(!closed && paired === q.setting('mac') && ready());
       if (extension.meeting) extension.meeting=prefs.meeting();
+      if (poolCapable(caps)) extension.workers=q.limit('mac');
       return caps ? {job:next(),protocol,...extension} : {job:next()};
     }
     requireThat(typeof data.id === 'string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
@@ -203,7 +205,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     if (v3 && terminal.includes(data.op) && q.one("SELECT 1 FROM jobs WHERE id=? AND step=? AND target='mac' AND state='cancelled'",data.id,data.step))
       return {protocol,state:'cancelled'};
     const lane = data.op!=='claim' ? 'any' : v3 ?
-      (q.get(data.id)?.diagnostic ? 'diagnostic':'work') :
+      (q.get(data.id)?.diagnostic ? 'diagnostic':poolCapable(worker)&&q.quick(data.id)?'quick':'work') :
       (legacyProbe()?.id===data.id ? 'diagnostic':'any');
     const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     lastPoll = Date.now();
@@ -245,7 +247,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
     }
     if (op==='new' || op==='probe') {
       const diagnostic = op === 'probe';
-      const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic});
+      const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic,quick:data.quick});
       requireThat(job.state!=='archived','request already handled');
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
@@ -267,6 +269,20 @@ export function host({ db, root, link, server, send, principal, ready: connected
       requireThat(ready());
       return {...prefs.state(online()?worker:null),online:online(),paired:!!q.setting('mac'),
         worker:online()?worker:null};
+    },
+    inspect(prefix){
+      requireThat(ready() && typeof prefix==='string' && /^[a-f0-9]{8,32}$/.test(prefix));
+      const matches=q.db.prepare("SELECT * FROM jobs WHERE diagnostic=0 AND id LIKE ? LIMIT 2").all(prefix+'%');
+      if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
+      const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
+      if (!j.result) return head+' · '+({running:j.progress||'执行中',queued:'等待领取',cancelled:'已关闭',
+        paused:j.progress||'已暂停',expired:'已到期',unknown:'执行结果待核对'}[j.state]||'暂无结果')+'，尚无可校验的结果。';
+      const {text,artifact}=JSON.parse(j.result);
+      const step=q.one('SELECT digest FROM step_reports WHERE id=? AND step=?',j.id,j.step);
+      if (!step || step.digest!==hash(JSON.stringify([j.target,'finish',text,artifact])))
+        return head+' · 缺少匹配的执行回执，无法校验。';
+      return head+' · 结果与执行回执一致，'+(j.state==='done'&&j.receipt?'已投递':'投递未确认')+
+        '。仅核对回执，内容正确性仍需核对。\n'+text.slice(0,400)+(text.length>400?'…':'');
     },
     approvalState:()=>approvalState(),
     download:(id,res,method)=>{
