@@ -11,9 +11,7 @@ export function groupReceipts(history = [], blocked = []) {
     if (!groups.has(key)) groups.set(key, {key, latest:row, rows:[], warnings:0, stopped:false});
     const group = groups.get(key);
     group.rows.push(row);
-    if (row.outcome !== 'allowed-once' || row.expired || row.nearDeadline || row.reminder === 'failed') {
-      group.warnings++;
-    }
+    if (receiptTone(row)==='warn') group.warnings++;
   }
   const unmatched = new Map();
   for (const row of blocked) {
@@ -103,4 +101,34 @@ export function dependencyLabel(job) {
 export function canSelectParent(job) {
   return ordinaryJob(job) && job.verifiable!==false && !job.accepted && !['cancelled','unknown'].includes(job.state) &&
     !['needs_review','failed','needs_approval','needs_input'].includes(job.execution);
+}
+
+// Only a server-classified cancellation can clear a receipt warning. Old
+// installations didn't record individual decisions, even after an approval.
+function cancellation(row) {
+  return row.outcome === 'unconfirmed' && !row.decision && row.conflictAt == null && row.closure;
+}
+
+export function receiptTone(row) {
+  if (row.conflictAt != null || row.expired || row.nearDeadline || row.reminder === 'failed') return 'warn';
+  if (cancellation(row) === 'cancelled-before-decision') return 'neutral';
+  return row.outcome === 'allowed-once' && row.decision !== 'reject' ? 'ok' : 'warn';
+}
+
+export function receiptStatus(row) {
+  if (row.conflictAt != null) return '设备回执冲突，请核对执行结果';
+  if (cancellation(row) === 'cancelled-before-decision') return '任务已取消 · 本次申请未审批，无需处理';
+  if (cancellation(row) === 'cancelled-legacy') return '任务已取消，无需补批 · 旧记录无法确认是否授权';
+  const {outcome, decision} = row;
+  const timing = row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '';
+  const source = {full:'Full Access 自动批准', auto:'已自动允许', task:'已授权常规编辑',
+    step:'已授权本步', once:'已提交单次允许', reject:'已提交拒绝'}[decision];
+  if (outcome === 'allowed-once') {
+    if (decision === 'reject') return '已提交拒绝，但设备报告允许，请核对执行结果';
+    return timing + (decision === 'once' || !source ? '已允许一次' : source);
+  }
+  const result = {rejected:'已拒绝', cancelled:'审批已撤销', unavailable:'审批不可用'}[outcome];
+  if (result) return timing + (source && decision !== 'reject' ? source + ' · 设备' : '') + result;
+  const note = source ? source + '，设备未确认结果' : '审批已结束，设备未确认结果';
+  return timing + note + ' · 无法补批，请核对执行结果';
 }

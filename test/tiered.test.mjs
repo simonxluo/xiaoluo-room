@@ -97,7 +97,7 @@ test('one grant, 40 native receipts including chunked requests, no implicit shel
       ['write',{file_path:'notes.md',content:'overwrite'}],['write',{file_path:'new.md',content:'ok'},'ask'],
       ['bash',{command:'pwd'}],['apply_patch',{input:'test'}],['job_kill',{}]]){
       await approve(await execute(name,args,kind));
-      assert.equal(hub.history().approvalHistory[0].decision,null);
+      assert.equal(hub.history().approvalHistory[0].decision,'once');
     }
     assert.equal(hub.history().taskGrants[0].confirmed,39);
   });

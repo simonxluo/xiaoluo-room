@@ -62,6 +62,20 @@ test('signed claim, safe direct reminder, isolated view, history and device bind
   offline();assert.throws(()=>room.approvalState());
 });
 
+test('owner cancellation of a hidden signed Mac request has one non-actionable receipt in both views',async t=>{
+  const {room,claim,id}=fixture(t,'2.5.0');
+  const {exchange}=await claim();
+  const request={...open(Date.now()+60000),tool:null,args:null};
+  await exchange(request);
+  room.owner({op:'cancel',value:id,step:0});
+  const inbox=room.approvalState();
+  assert.deepEqual(inbox.approvals,[]);
+  assert.equal(inbox.approvalHistory.length,1);
+  assert.equal(inbox.approvalHistory[0].closure,'cancelled-before-decision');
+  assert.equal(room.state().jobs[0].approvalTiming.closure,'cancelled-before-decision');
+  await assert.rejects(exchange({kind:'poll',key:request.key}));
+});
+
 test('old Mac cannot extend its budget, paused text is not an approval',async t=>{
   const {room,claim,id}=fixture(t,'2.3.0');
   const {claim:offer,exchange,submit}=await claim();
