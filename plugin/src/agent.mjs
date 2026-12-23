@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { permittedText } from './privacy.mjs';
-import { requireThat } from './queue.mjs';
+import { hash, requireThat } from './queue.mjs';
 import { classify } from './permissions.mjs';
 import { approvalsFor } from './approval-client.mjs';
 import { reviewRequired, reviewResult } from './results.mjs';
@@ -26,7 +26,7 @@ export function instruction(job, out, review = false) {
       '若 DSH 原生沙箱明确提示 escalation available，且已确认操作未生效、没有在跑的副本，仅对原操作按工具规范申请一次最小必要的 sandbox_permissions 和 justification。说明目标及原因，等待 DSH 审批。普通输出、EPERM 或用户拒绝都不是该提示。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
     ] : []),
-    job.trackJobs ? '长命令使用 DSH 原生 run_in_background，勿用 nohup 或自行脱离会话。核验退出状态和产物后再完成。仍在运行时可以单独返回 {"op":"progress","text":"后台作业运行中"}，不要重启同一作业。' : '等待后台作业结束并核验产物，再给出最终结果。',
+    job.trackJobs ? '保留原生标准错误和退出码供 DSH 判断沙箱状态。长命令使用 DSH 原生 run_in_background，勿用 nohup 或自行脱离会话。核验退出状态和产物后再完成。仍在运行时可以单独返回 {"op":"progress","text":"后台作业运行中"}，不要重启同一作业。' : '等待后台作业结束并核验产物，再给出最终结果。',
     out ? '需要发文件时把一个最终文件独立复制到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
     task
   ].join('\n');
@@ -97,7 +97,11 @@ function requireReview(scope, session, signal, calls, workspace, tiered, evidenc
       if (local(exec) && exec.name==='bash' && calls.get(exec.callId)?.name==='bash' &&
           result?.isError===false) {
         const value=result.value;
-        if (value?.kind==='background') {
+        if (value?.kind==='background' || value?.kind==='promoted') {
+          const args=calls.get(exec.callId).args;
+          if (!exec.host && !exec.parent && value.cwd && value.jobId && typeof args.command==='string' && args.command)
+            evidence.attempts.set(value.jobId,{key:hash(JSON.stringify([value.cwd,args.command])),
+              retry:!!(args.sandbox_permissions && args.justification)});
           try {
             if (evidence.list?.().some(j=>j.id===value.jobId && j.status==='running'))
               evidence.update?.('background');
@@ -200,7 +204,20 @@ function progressOnly(raw) {
     /后台|正在生成|生成中|进行中|运行中|等(?:待)?.*完成|开始采样|background|in progress/i.test(text);
 }
 
-async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate}) {
+// The registry retains failed attempts even after an approved retry. Only
+// allow another verification turn. Never infer completion or replay a command.
+function settled(jobs,attempts) {
+  return jobs.every(j=>{
+    if (j.status!=='completed') return false;
+    if (j.exitCode==null || j.exitCode===0) return true;
+    const prior=attempts.get(j.id);
+    return prior && !prior.retry && j.detail?.includes('[sandbox: file access denied under ') &&
+      jobs.some(k=>k.status==='completed' && k.exitCode===0 && k.startedAt>=j.finishedAt &&
+        attempts.get(k.id)?.retry && attempts.get(k.id).key===prior.key);
+  });
+}
+
+async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate,attempts}) {
   const seen=new Set();
   for(let turn=0;;turn++) {
     opts.signal.throwIfAborted();
@@ -223,9 +240,9 @@ async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate}) {
       for(const j of current) ids.delete(j.id);
       if(ids.size) return unknown();
     }
-    if (current.some(j=>j.status!=='completed' || j.exitCode!=null && j.exitCode!==0))
-      return unknown();
-    if (turn>=3 || (approvals && !approvals.canContinue())) return unknown();
+    if (!settled(current,attempts)) return reviewResult('后台作业中有未成功的记录，请核对退出结果和已有产物，勿重复启动。');
+    if (approvals && !approvals.canContinue()) return reviewResult('审批状态不允许自动收尾，请核对原设备。');
+    if (turn>=3) return reviewResult('后台作业已结束，三轮核验后仍未收到最终结果，请核对已有产物。');
     for (const j of current) seen.add(j.id);
     onUpdate?.('collecting');
     prompt='本轮 DSH 后台作业已结束。只核对已有退出结果与产物，接着完成原任务尚未进行的验收、打包等步骤。禁止重跑已发起的操作，禁止重新生成。无法核对时返回 needs_input。沿用原授权与输出目录，最后只返回约定的一行 JSON。';
@@ -248,7 +265,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     if (job.quick) return question(scope,session,job,signal);
     const tiered=requireToolApproval && job.reviewPolicy===1;
     const list=ownedJobs(scope,session);
-    const evidence={update:onUpdate,list};
+    const evidence={update:onUpdate,list,attempts:new Map()};
     const prompt = instruction({...job,tiered,trackJobs:!!list},out,requireToolApproval);
     const calls=new Map();
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered,evidence);
@@ -262,7 +279,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
       if (approvals) Object.assign(opts,{onInteraction:approvals.onInteraction,onInteractionResolved:approvals.onInteractionResolved});
       const client=harness.workspaceSession?.(session,key);
       const ask=client ? (text,options)=>client.ask(text,options) : (text,options)=>harness.ask(session,text,options);
-      const result=await runTurns({ask,prompt,opts,list,deadline:job.clock?.ceiling??job.expires,approvals,onUpdate});
+      const result=await runTurns({ask,prompt,opts,list,attempts:evidence.attempts,deadline:job.clock?.ceiling??job.expires,approvals,onUpdate});
       if (evidence.sandbox && result.op==='needs_approval')
         result.text=('DSH 本机沙箱拦截了命令。请先核对已执行的部分。\n'+result.text).slice(0,2800);
       return result;

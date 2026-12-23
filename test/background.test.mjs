@@ -115,3 +115,26 @@ test('reports a native background start during ask only for a new job owned by t
   });
   assert.equal((await f.run()).op,'finish');
 });
+
+test('only a matching successful sandbox retry can proceed to verification',async()=>{
+  for(const scenario of ['retry','other','exit','cwd','ordinary','pending','parallel']){
+    const f=fixture(async({jobs,hooks,turn})=>{
+      if(turn===2)return finish;
+      for (const retry of [false,true]){
+        const id=retry?'second':'first';
+        const args={command:retry&&scenario==='other'?'different':'render'};
+        if(retry && scenario!=='pending')Object.assign(args,{sandbox_permissions:'danger-full-access',justification:'lock'});
+        const exec={agent:{id:'own'},name:'bash',callId:id,arguments:Object.freeze(args)};
+        await hooks.get('tools/pre-execute')(exec,()=>({kind:'ask'}));
+        jobs.push({id,owner:'own',status:'completed',startedAt:retry&&scenario!=='parallel'?3:1,
+          finishedAt:retry?4:2,exitCode:retry&&scenario!=='exit'?0:1,
+          detail:retry||scenario==='ordinary'?'':'exit code: 1; [sandbox: file access denied under workspace-write mode]'});
+        hooks.get('tools/result')(exec,{isError:false,value:{jobId:id,kind:retry?'promoted':'background',
+          cwd:retry&&scenario==='cwd'?'/other':'/work'}});
+      }
+      return progress;
+    });
+    assert.equal((await f.run()).op,scenario==='retry'?'finish':'needs_input',scenario);
+    assert.equal(f.prompts.length,scenario==='retry'?2:1);
+  }
+});
