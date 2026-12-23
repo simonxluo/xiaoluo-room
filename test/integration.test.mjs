@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createPrivateKey, generateKeyPairSync} from 'node:crypto';
-import {mkdtemp,readFile,realpath,writeFile,rm,symlink,unlink} from 'node:fs/promises';
+import {mkdir,readdir,mkdtemp,readFile,realpath,writeFile,rm,symlink,unlink} from 'node:fs/promises';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
 import {init,once} from '../src/mac.mjs';
@@ -25,8 +25,8 @@ async function setup(t,opts={}) {
   const call=data=>room.device(envelope(key,data));
   return {room,dir,key,call,mac:{state:dir,root:dir,output:dir,call}};
 }
-async function until(f) {
-  for(let i=0;i<100;i++){if(f())return;await delay(12)}
+async function until(f,attempts=100) {
+  for(let i=0;i<attempts;i++){if(f())return;await delay(12)}
   assert.fail('timed out');
 }
 test('signature, expiry, replay, fake sender, stale step, no creation via device',async t=>{
@@ -159,7 +159,7 @@ test('local checks, Feishu preparation, rejection and missing receipts remain di
     if(stage!=='missing')await writeFile(join(dir,name(id,original)),stage==='mismatch'?'def':'abc');
     await call({op:'claim',id,step:0});
     await call({op:'finish',id,step:0,text:'result',artifact:{original}});
-    await until(()=>room.state().jobs[0].state==='unknown');
+    await until(()=>room.state().jobs[0].state==='unknown',stage==='missing'?650:100);
     const [j]=room.state().jobs;
     assert.equal(j.deliveryIssue,issue);
     assert.equal(j.delivery,issue?'unsent':'unknown');
@@ -182,4 +182,45 @@ test('a prior Mac diagnostic is never presented as a replacement device self-che
   room.owner({op:'pair',value:generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).toString('base64url')});
   assert.equal(room.state(probe.id).jobs.some(j=>j.diagnostic),false);
   assert.equal(room.state().online,false);
+});
+
+test('a legacy mount root publishes to the negotiated directory and verifies it from both ends',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'room-share-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const workspace=join(root,'agent'),media=join(workspace,'room-media');
+  await mkdir(media,{recursive:true});
+  const uploads=[];
+  const {mac,room}=await setup(t,{root:media,send:async({upload})=>{
+    uploads.push(await upload.stream.toArray().then(b=>Buffer.concat(b).toString()));
+    return 'sent';
+  }});
+  const opts={...mac,root,workspace,ask:async(_,out)=>{
+    await writeFile(join(out,'delivery.zip'),'test payload');
+    return {op:'finish',text:'ok',filename:'delivery.zip'};
+  }};
+  room.create({id:'check',target:'mac',goal:'test',diagnostic:true});
+  await once(opts);
+  assert.match(room.state().jobs[0].text,/Mac 写入、服务器读取/);
+  assert.deepEqual(await readdir(media),[]);
+  room.create({id:'publish',target:'mac',goal:'test'});
+  await once(opts);
+  await until(()=>uploads.length===1);
+  assert.deepEqual(uploads,['test payload']);
+  assert.deepEqual(await readdir(root),['agent']);
+  assert.match((await readdir(media))[0],/\.zip$/);
+});
+
+test('a delayed shared file is verified before the single attempted send',async t=>{
+  const {dir}=await setup(t);
+  const id='a'.repeat(32), original={ext:'zip',size:3,sha:hash('abc')};
+  const job={id,result:JSON.stringify({text:'ok',artifact:{original}})};
+  let sends=0;
+  const writing=delay(50).then(()=>writeFile(join(dir,name(id,original)),'abc'));
+  await assert.rejects(deliver(job,{root:dir,link,send:async({upload})=>{
+    sends++;
+    for await (const part of upload.stream) assert.equal(part.toString(),'abc');
+    throw Object.assign(Error('lost receipt'),{code:'ENOENT'});
+  }}),/lost receipt/);
+  await writing;
+  assert.equal(sends,1);
 });

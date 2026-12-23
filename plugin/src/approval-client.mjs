@@ -45,9 +45,10 @@ async function reportEnd(exchange,receipt,deadline,signal) {
 }
 export function approvalsFor({session,calls,job,signal,exchange,details=false,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
-  let closed=false;
+  let closed=false,blocked=false;
   function done(r,outcome) {
     if (pending.get(r.id)!==r) return;
+    if (outcome!=='allowed-once') blocked=true;
     pending.delete(r.id);
     if (!pending.size) clock?.waiting(false);
     clearTimeout(r.timer);
@@ -182,6 +183,7 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
   }
   signal.addEventListener('abort',close,{once:true});
   return {onInteraction:received,onInteractionResolved:resolved,close,
+    canContinue:()=>!closed && !blocked && !pending.size && !signal.aborted,
     async drain(){
       // The turn may finish just before the Host response receipt arrives.
       await Promise.allSettled([...responses]);

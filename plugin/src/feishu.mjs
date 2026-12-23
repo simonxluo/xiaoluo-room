@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { permittedText } from './privacy.mjs';
 import { randomUUID } from 'node:crypto';
 import { limit, validate, verified } from './files.mjs';
@@ -64,6 +65,15 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
     }
   };
 }
+// A shared mount can cache a negative lookup. Retry only the local open,
+// never an upload, checksum mismatch, or message dispatch.
+async function visibleFile(root,id,file) {
+  for (const ms of [0,250,1000,2000,2500]) {
+    if(ms) await delay(ms);
+    try {return await verified(root,id,file);}
+    catch(err) {if(err.code!=='ENOENT' || ms===2500) throw err;}
+  }
+}
 export async function deliver(job, { root, link, send, days=7 }) {
   const { text, artifact } = JSON.parse(job.result);
   const id = job.id;
@@ -74,11 +84,11 @@ export async function deliver(job, { root, link, send, days=7 }) {
   const href = new URL('files/'+id, link);
   requireThat(href.protocol === 'https:');
   if (preview || f.size > limit(f.ext)) {
-    const h = await verified(root,id,original);
+    const h = await visibleFile(root,id,original);
     await h.close();
   }
   if (f.size > limit(f.ext)) return send({id,msg_type:'text',content:{text:text+'\n下载原件（仅本人，'+days+' 天内有效） '+href.href}});
-  const h = await verified(root,id,f);
+  const h = await visibleFile(root,id,f);
   try {
     const image = limit(f.ext) < 10000000;
     const post = !!preview || f.ext === 'mp4' || image;

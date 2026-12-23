@@ -1,3 +1,6 @@
+import { basename, dirname, resolve } from 'node:path';
+import { open, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import {updates,catalog} from './updates.mjs';
 import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
@@ -20,6 +23,20 @@ function approvalPage(link) {
   const url=new URL('?page=approvals',link);
   requireThat(url.protocol==='https:' && !url.username && !url.password);
   return '\n'+url.href;
+}
+
+// Check a fixed, disposable probe, never a device-supplied path.
+async function seesProbe(root,id) {
+  let file;
+  try {
+    if(await realpath(root)!==resolve(root)) return false;
+    file=await open(resolve(root,'.probe-'+id),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    const stat=await file.stat();
+    if(!stat.isFile() || stat.size!==id.length || stat.nlink!==1) return false;
+    const bytes=Buffer.alloc(id.length);
+    return (await file.read(bytes)).bytesRead===bytes.length && bytes.toString()===id;
+  } catch {return false;}
+  finally {await file?.close();}
 }
 
 export function host({ releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
@@ -216,6 +233,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
         const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>Date.now();
         if (!caps) return {active};
         if (active) q.heartbeat(data.id,data.step);
+        if (active && j.diagnostic && root) extension.probeVisible=await seesProbe(root,j.id);
         return {active,protocol,...extension,closed:j?.target==='mac' && j.step===data.step &&
           ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
       }
@@ -249,6 +267,9 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
     if (report) worker.approvalCapabilities=report;
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
+    // Only advertise a layout identifier. Never send or accept a remote path.
+    const layout=v3 && data.op==='claim' && root && basename(resolve(root))==='room-media' &&
+      basename(dirname(resolve(root)))==='agent' ? {mediaLayout:'agent-room-media'} : {};
     if (v3 && lane==='work' && approvalCapable(worker)) {
       // Never advertise extra execution time to a receiver with a fixed clock.
       const minutes=effectiveMinutes(worker,options().approvalMinutes);
@@ -259,7 +280,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
         (report?report.policy==='tiered':!canReportApprovals(worker));
       const channel=approvals.start(q.get(data.id),windowMs,reserve,tiered,
         {...policy,requested:requested.mode,native:worker.mode==='local',routine:tiered && !report?null:tiered});
-      return {state,protocol,approvalVersion,approvalLease:channel.lease,
+      return {state,protocol,...layout,approvalVersion,approvalLease:channel.lease,
         ...(report?{stepPolicy:channel.policy()}:{}),
         ...(poolCapable(worker)?{approvalDetails:1}:{}),
         ...(tiered?{reviewPolicy:1}:{}),
@@ -267,7 +288,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
         ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};
     }
     if (terminal.includes(data.op)) approvals.sweep();
-    return v3 ? {state,protocol} : {state};
+    return v3 ? {state,protocol,...layout} : {state};
   }
   function owner(data) {
     const {op,id,value,step} = data;

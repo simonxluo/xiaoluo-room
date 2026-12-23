@@ -134,7 +134,7 @@ export async function once(opts) {
 }
 
 async function execute(opts,job,modern,accepted) {
-  const {call,state,root,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
+  const {call,state,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
   const {id,step}=job;
   requireThat(/^[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(step) && step>=0 &&
     job.target==='mac' && Number.isSafeInteger(job.expires) && job.expires>Date.now());
@@ -146,6 +146,10 @@ async function execute(opts,job,modern,accepted) {
   await journal('offered');
   const claimed=await event({op:'claim',...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
+  // The original installer stored the mount root in this layout. Only map
+  // that exact local relationship. Preserve explicitly configured media roots.
+  const root=claimed.mediaLayout==='agent-room-media' && opts.workspace && opts.root &&
+    resolve(opts.workspace)===resolve(opts.root,'agent') ? resolve(opts.workspace,'room-media') : opts.root;
   accepted?.();
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
@@ -210,16 +214,30 @@ async function execute(opts,job,modern,accepted) {
     if (job.diagnostic) {
       const probe=join(root,'.probe-'+id);
       const budget=AbortSignal.any([active,AbortSignal.timeout(8000)]);
+      let verified=false;
       const io=async()=>{
         requireThat(await realpath(root)===resolve(root));
         budget.throwIfAborted();
         await writeFile(probe,id,{flag:'wx',mode:0o600});
-        await unlink(probe);
+        try {
+          if (claimed.mediaLayout==='agent-room-media') {
+            for(const backoff of [0,250,750,1500,2500]) {
+              if(backoff) await delay(backoff,undefined,{signal:budget});
+              budget.throwIfAborted();
+              const status=await call(wrap({op:'status',text:hello(mode,available)}),budget);
+              requireThat(status.active);
+              if(status.probeVisible===true){verified=true;break;}
+            }
+          }
+        } finally {await unlink(probe);}
       };
       await Promise.race([io(),new Promise((_,reject)=>{
         budget.addEventListener('abort',()=>reject(budget.reason),{once:true});
       })]);
-      result={op:'finish',text:'Mac 接收器 '+workerVersion+' · '+mode+' · 共享目录可写 · '+(available?'执行器自检通过':'执行器未就绪')};
+      const storage=verified?'媒体目录已验证 Mac 写入、服务器读取':claimed.mediaLayout==='agent-room-media'?
+        'Mac 可写，服务器未读到探针，请核对媒体目录':'共享目录可写';
+      const tracking=mode==='host' && opts.tracking!==undefined ? (opts.tracking?' · 后台作业可跟踪':' · 无后台作业接口') : '';
+      result={op:'finish',text:'Mac 接收器 '+workerVersion+' · '+mode+' · '+storage+' · '+(available?'执行器自检通过':'执行器未就绪')+tracking};
     } else {
       timer=setInterval(contact,heartbeatMs);
       timer.unref();
@@ -232,6 +250,9 @@ async function execute(opts,job,modern,accepted) {
       result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
         stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') progress('等待 Mac 工具审批');
+        else if (kind==='sandbox') progress('本机沙箱拦截了命令，正在核对权限');
+        else if (kind==='background') progress('DSH 后台作业运行中');
+        else if (kind==='collecting') progress('后台作业已结束，正在核验产物');
         else if (kind==='resumed') progress('审批已结束，等待 DSH');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
       },opts.settings?.prepare(),approval,approvalWindowMs);
@@ -269,6 +290,10 @@ function localHarness(config,connection) {
   let harness;
   return {
     get harness() { return harness; },
+    get tracking() {
+      try {return typeof connection?.interactionScope?.get?.('jobs')?.list==='function';}
+      catch {return false;}
+    },
     async check(signal) {
       if (!harness) {
         const {HarnessClient}=await import(pathToFileURL(config.client));
@@ -340,7 +365,7 @@ export async function pollReceiver(config,signal,{mode,runner,call,settings,onRe
       if (signal?.aborted) break;
       // Even when all work slots are busy the single poll remains open for
       // a foreground question or probe. The server enforces the work cap.
-      await once({pool,call,state,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
+      await once({pool,call,state,workspace:config.workspace,tracking:runner.tracking,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;

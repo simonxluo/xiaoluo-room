@@ -91,7 +91,7 @@ export function mayExtend(job) {
 export function policySummary(row) {
   if (!row) return '';
   const reason = {
-    'before-mode':'创建时未启用当前 Full Access', changed:'设备模式已更改',
+    'before-mode':'旧任务不继承新开的 Full Access', changed:'权限已切换，本步不继承新授权',
     'receipt-timeout':'设备回执超时，后续自动批准已停止',
     expired:'审批已过期', unconfirmed:'设备回执未确认', conflict:'设备回执冲突，请核对',
     rejected:'操作被拒绝', cancelled:'操作已取消', unavailable:'审批通道不可用', revoked:'后续授权已撤销'
