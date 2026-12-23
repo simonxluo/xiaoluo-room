@@ -87,9 +87,18 @@ function observeApprovals(scope,sessionId,signal,update) {
 // and dispatches the original tool. The room never replays a command.
 function requireReview(scope, session, signal, calls, workspace, tiered) {
   if (!scope || typeof scope.on!=='function') return;
+  const local=exec=>(exec?.agent?.session?.id ?? exec?.agent?.id)===session;
+  let retire;
+  try {
+    retire=scope.on('tools/result',exec=>{
+      // DSH may ask more than once during ONE execution. Only its result
+      // retires the frozen arguments. A late IM event must not revive them.
+      if (local(exec) && exec.callId) calls.set(exec.callId,null);
+    },{global:true});
+  } catch { /* Old hosts can still support single-use approval snapshots. */ }
   try {
     const dispose=scope.on('tools/pre-execute',async (exec,next)=>{
-      if ((exec?.agent?.session?.id ?? exec?.agent?.id)!==session) return next();
+      if (!local(exec)) return next();
       const decision=await next();
       const review=tiered && decision?.kind==='allow' && exec.callId && !calls.has(exec.callId)
         ? await classify(exec,workspace,scope) : null;
@@ -101,7 +110,7 @@ function requireReview(scope, session, signal, calls, workspace, tiered) {
         const obj=exec.arguments;
         const known=obj && typeof obj==='object' && !Array.isArray(obj) && Object.isFrozen(obj);
         if (calls.has(exec.callId)) calls.set(exec.callId,null);
-        else if (known) calls.set(exec.callId,{name:exec.name,args:obj,signal:exec.signal,editRoot:review?.workspace});
+        else if (known) calls.set(exec.callId,{name:exec.name,args:obj,signal:exec.signal,editRoot:review?.workspace,live:typeof retire==='function'});
       }
       if (decision?.kind!=='allow') return decision;
       if (!exec.callId || !exec.name) return {kind:'deny',reason:'无法核对工具调用，请停止操作。'};
@@ -110,8 +119,9 @@ function requireReview(scope, session, signal, calls, workspace, tiered) {
       // indicate whether they read, write, delete or control a process.
       return {kind:'ask',reason:'小罗协作任务，请核对这一次工具操作。'};
     },{global:true,prepend:true});
-    if (typeof dispose==='function') return dispose;
+    if (typeof dispose==='function') return ()=>{try{dispose()}finally{retire?.()}};
   } catch { /* Unsupported Host. Do not start a turn without its gate. */ }
+  if (typeof retire==='function') retire();
 }
 // DSH pins delegated children to approval policy "never". Only explicit
 // text questions use this path. Do not replay a failed spawn as an ordinary

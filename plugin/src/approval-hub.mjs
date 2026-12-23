@@ -132,6 +132,12 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   }
   function automatic(row) {
     const {grant}=row.lane;
+    if (!row.choice && row.reason && !row.tool) {
+      recordDecision(row,'blocked-'+row.reason);
+      row.choice='rejected';
+      revoke(row.lane,'rejected');
+      return;
+    }
     if (!row.choice && row.tool && grant?.active &&
         (grant.scope==='step' || grant.scope==='full' ||
           row.editRoot && row.editRoot===grant.editRoot)) {

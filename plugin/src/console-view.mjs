@@ -130,7 +130,7 @@ export function receiptTone(row) {
   if (cancellation(row) === 'cancelled-before-decision') return 'neutral';
   if (['step','task'].includes(row.decision) && row.outcome === 'allowed-once' && row.grantActivated !== true)
     return row.grantActivated === false ? 'warn' : 'neutral';
-  return row.outcome === 'allowed-once' && row.decision !== 'reject' ? 'ok' : 'warn';
+  return row.outcome === 'allowed-once' && row.decision !== 'reject' && !row.decision?.startsWith('blocked-') ? 'ok' : 'warn';
 }
 
 export function receiptStatus(row) {
@@ -140,6 +140,10 @@ export function receiptStatus(row) {
   const {outcome, decision} = row;
   const timing = (row.receiptExpired ? '设备回执超时 · ' : row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '') +
     (row.lateAt != null ? '迟到回执 · ' : '');
+  const blocked = {'blocked-unverified':'无法核对原始调用','blocked-protected':'参数含受保护内容',
+    'blocked-oversize':'参数超出上限','blocked-invalid':'参数格式无效'}[decision];
+  if (blocked) return timing + blocked + (outcome === 'rejected' ? ' · 系统拒绝，无需审批' :
+    outcome === 'allowed-once' ? ' · 设备报告允许，请核对执行结果' : ' · 系统已拦截，设备未确认拒绝');
   const scope = {step:'本步授权', task:'常规编辑授权'}[decision];
   const source = scope ? scope + (row.grantActivated === true ? '曾生效' :
     row.grantActivated === false ? '未生效' : '是否生效未知') :

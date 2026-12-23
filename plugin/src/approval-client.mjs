@@ -74,7 +74,8 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     return reply;
   }
   async function submit(r,choice) {
-    const allow=choice==='allowed-once' && r.tool!==null && r.deadline>Date.now() &&
+    const current=!r.capture || (!r.capture.signal?.aborted && calls?.get(r.interaction.payload.callId)===r.capture);
+    const allow=current && choice==='allowed-once' && r.tool!==null && r.deadline>Date.now() &&
       !closed && !signal.aborted && !r.interaction.recovered;
     const outcome=allow?'allowed-once':'rejected';
     try {
@@ -122,9 +123,10 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
           r.deadline=reply.deadline;
           arm(r);
         }
+        if (r.tool===null) return respond(r,'rejected');
         if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice);
       } catch (e) {
-        if (e?.status===403 || e?.status===401) return respond(r,'rejected');
+        if (r.tool===null || e?.status===403 || e?.status===401) return respond(r,'rejected');
       }
       await delay(interval,undefined,{signal:stop.signal}).catch(()=>{});
     }
@@ -145,7 +147,9 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     const deadline=Math.min(Date.now()+windowMs,job.expires-10000);
     const raw=operation(p,e.toolCall,calls);
     const captured=calls?.get(p.callId);
-    if (captured) calls.set(p.callId,null); // Keep only the tombstone after matching this callback.
+    // A sandbox decision has its own approvalId but shares the live callId.
+    // Never reuse a decision or revive a mismatched or retired snapshot.
+    if (captured && (!captured.live || !raw)) calls.set(p.callId,null);
     const visible=displayable(p.toolName,raw,details?detailLimit:3000);
     let reason;
     if (details && !visible) {
@@ -159,7 +163,8 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
       }
     }
     const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
-      tool:visible?p.toolName:null,args:visible?raw:null,reason,editRoot:visible?captured?.editRoot:undefined};
+      tool:visible?p.toolName:null,args:visible?raw:null,reason,editRoot:visible?captured?.editRoot:undefined,
+      capture:captured?.live?captured:undefined};
     pending.set(id,r);
     if (pending.size>8 || e.recovered || deadline<=Date.now()) {
       void respond(r,'rejected');

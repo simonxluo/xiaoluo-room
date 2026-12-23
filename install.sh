@@ -5,7 +5,7 @@ install_xiaoluo_desktop() (
   umask 077
   [[ "$(uname -s)" = Darwin && "$(id -u)" != 0 ]] || { echo 'Run as the macOS Desktop user' >&2; exit 1; }
   node -e 'if(+process.versions.node.split(".")[0]<24) process.exit(1)' || { echo 'Node 24+ required' >&2; exit 1; }
-  local tag='v2.10.3' expected='BUILD_SHA256'
+  local tag='v2.10.4' expected='BUILD_SHA256'
   local base="https://github.com/simonxluo/xiaoluo-room/releases/download/$tag"
   local home="${DSH_HOME:-$HOME/.dsh}"
   [[ -d "$home/profiles/desktop" && ! -L "$home" && "$home" = /* ]] || { echo 'Desktop profile required' >&2; exit 1; }
