@@ -16,7 +16,7 @@ import { hello, runUntil, workerVersion, receiverApprovals } from './protocol.mj
 import { checked, report, flushReports, reconcile, requireNoReport, save } from './reports.mjs';
 import { prepare } from './media.mjs';
 
-async function privateKey(dir) {
+export async function privateKey(dir) {
   const st = await lstat(dir);
   requireThat(st.isDirectory() && !(st.mode & 0o077) && st.uid === process.getuid());
   const path = join(dir,'device.pem');

@@ -1,3 +1,4 @@
+import {updates,catalog} from './updates.mjs';
 import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
 import { download, validate } from './files.mjs';
@@ -21,7 +22,7 @@ function approvalPage(link) {
   return '\n'+url.href;
 }
 
-export function host({ db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
+export function host({ releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -57,6 +58,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
   }});
   let lastPoll = 0, worker, wake, running = 0, closed = false, delivery = false;
   const online = () => !!lastPoll && Date.now()-lastPoll < options().offlineSeconds*1000;
+  const versions=updates(q,catalog(releaseRoot),()=>online()?worker:null);
   q.limit=target=>target==='server'?options().serverWorkers:poolCapable(worker)?options().macWorkers:1;
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
@@ -145,6 +147,8 @@ export function host({ db, root, link, server, send, principal, ready: connected
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
+    if (data?.op==='desktopUpdate') return versions.exchange(data);
+    if (data?.op==='claim') requireThat(!versions.locked());
     if (data?.op==='meeting_ack') {
       requireThat(Object.keys(data).length===2);
       return prefs.acknowledge(data.tag);
@@ -206,6 +210,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       else requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
       lastPoll = Date.now();
       worker = caps;
+      versions.observe(caps);
       if (data.op === 'status') {
         const j = q.get(data.id);
         const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>Date.now();
@@ -214,9 +219,9 @@ export function host({ db, root, link, server, send, principal, ready: connected
         return {active,protocol,...extension,closed:j?.target==='mac' && j.step===data.step &&
           ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
       }
-      const next = () => caps ? q.offer('mac','diagnostic') ||
+      const next = () => versions.locked()?null:caps ? q.offer('mac','diagnostic') ||
         (caps.executorReady ? (poolCapable(caps)&&q.offer('mac','quick')) || q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
-      const timeout=waitMs??options().longPollSeconds*1000;
+      const timeout=versions.locked()?Math.min(waitMs??2000,2000):(waitMs??options().longPollSeconds*1000);
       if (!next() && timeout > 0) {
         await new Promise(resolve => {
           // Register the first poll like any other, but advertise the new
@@ -284,6 +289,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
       return message;
     }
     if (op === 'pair' || op === 'unpair') {
+      requireThat(!versions.locked());
       q.tx(()=>{
         requireThat(!q.one("SELECT 1 FROM jobs WHERE state NOT IN ('cancelled','done')"),
           '请先完成或关闭未结束的任务，再变更 Mac 配对。');
@@ -292,7 +298,7 @@ export function host({ db, root, link, server, send, principal, ready: connected
           q.run("INSERT OR IGNORE INTO retired_probes SELECT id FROM jobs WHERE diagnostic=1 AND target='mac'");
         }
         q.set('mac',next);
-        settings.clear(); prefs.clear(); access.reset();
+        versions.clear(); settings.clear(); prefs.clear(); access.reset();
       });
       lastPoll=0; worker=undefined; signal();
       return op==='pair' ? 'Mac 公钥已绑定。' : '已解除配对。';
@@ -329,13 +335,14 @@ export function host({ db, root, link, server, send, principal, ready: connected
   }
   return {
     owner,device,create,options,
+    requestUpdate(data){ requireThat(ready()); return versions.request(data); },
     requestMinutes(id,target){
       requireThat(ready());
       return q.one('SELECT minutes FROM submissions WHERE id=?',hash(id).slice(0,32))?.minutes??options()[target+'Minutes'];
     },
     preferences(){
       requireThat(ready());
-      return {...prefs.state(online()?worker:null),online:online(),paired:!!q.setting('mac'),
+      return {...prefs.state(online()?worker:null),versions:versions.info(),online:online(),paired:!!q.setting('mac'),
         worker:online()?worker:null};
     },
     inspect(prefix){

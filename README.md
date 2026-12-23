@@ -1,5 +1,8 @@
 # xiaoluo-room
 
+2.11.0 支持[独立版本管理](UPGRADE.md)。已有独立 Mac 接收器可在本机启用一次，以后通过所有者控制台确认受信版本。升级不占用对话或协作任务。
+
+
 ## Mac 一键升级
 
 已配对的独立接收器使用以下命令。需要 macOS、Node 24 以上和支持配置热重载的 DSH Desktop。以运行 Desktop 的普通用户执行，先确认下载地址和[发布内容](https://github.com/simonxluo/xiaoluo-room/releases)。

@@ -114,7 +114,7 @@ function sameReceiver(a,b) {
   })
 }
 export async function switchWhenIdle({profile,state,entry,backup,job,armed=()=>{},wait=sleep,
-                                      idleChecks=360,quiet=8,healthChecks=105}) {
+                                      version=workerVersion,idleChecks=360,quiet=8,healthChecks=105}) {
   const file=join(profile,'cordis.patch.yml'), mode=local(file).mode&0o777
   const lockFiles=[join(profile,'package.json'),file]
   const before=read(file),{updated,original,config}=migrate(before,entry)
@@ -123,7 +123,7 @@ export async function switchWhenIdle({profile,state,entry,backup,job,armed=()=>{
   const marker=join(state,'desktop-upgrade.pending'), nonce=fresh()
   const ready=join(state,'desktop-ready-'+nonce)
   const healthy=()=>{
-    try { return existsSync(ready) && read(ready)===workerVersion && read(file)===updated }
+    try { return existsSync(ready) && read(ready)===version && read(file)===updated }
     catch { return false }
   }
   const current=job && join(state,job+'-0.json')
@@ -206,6 +206,10 @@ async function main(args) {
   }
   local(state,true)
   check(!(lstatSync(state).mode&0o077),'pairing directory must be private')
+  if(args.length===1&&args[0]==='--enable-manager'){
+    check(base===join(home,'.dsh'),'default Desktop home required')
+    return (await import('./manager.mjs')).manager(args[0])
+  }
   const [action,job]=args
   check(!args.length || args.length===2 && ['--after-job','--guard'].includes(action)&&idPattern.test(job),'invalid installer arguments')
   const {config,original}=migrate(read(join(profile,'cordis.patch.yml')),entry)
