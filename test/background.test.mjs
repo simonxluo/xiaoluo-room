@@ -99,3 +99,19 @@ test('rejection on the original callback prevents automated follow-up',async()=>
   assert.equal((await f.run()).op,'needs_input');
   assert.equal(f.prompts.length,1);
 });
+
+test('reports a native background start during ask only for a new job owned by this session',async()=>{
+  const f=fixture(async({jobs,hooks})=>{
+    const j={id:'mine',owner:'own',status:'running'};
+    jobs.push(j);
+    for (const jobId of ['foreign','old','missing','mine']){
+      const exec={agent:{id:'own'},callId:jobId,name:'bash',arguments:Object.freeze({command:'true'})};
+      await hooks.get('tools/pre-execute')(exec,()=>({kind:'ask'}));
+      hooks.get('tools/result')(exec,{isError:false,value:{kind:'background',jobId}});
+    }
+    assert.deepEqual(f.events,['background']);
+    j.status='completed';
+    return finish;
+  });
+  assert.equal((await f.run()).op,'finish');
+});

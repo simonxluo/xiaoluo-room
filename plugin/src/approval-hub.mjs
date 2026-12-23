@@ -130,15 +130,19 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     requireThat(q.run('UPDATE approval_log SET decision=?,grant_activated=? WHERE key=? AND ended IS NULL AND decision IS NULL',
       decision,['step','task'].includes(decision)?0:null,row.key)===1);
   }
+  const awaitingProtection=lane=>lane.grant?.scope==='full' &&
+    [...lane.pending.values()].some(r=>r.reason==='protected');
   function automatic(row) {
     const {grant}=row.lane;
     if (!row.choice && row.reason && !row.tool) {
       recordDecision(row,'blocked-'+row.reason);
       row.choice='rejected';
-      revoke(row.lane,'rejected');
+      // A protected request is refused in isolation only under persistent
+      // Full Access. Hold other automatic decisions until its device receipt.
+      if (row.reason!=='protected' || grant?.scope!=='full') revoke(row.lane,'rejected');
       return;
     }
-    if (!row.choice && row.tool && grant?.active &&
+    if (!row.choice && row.tool && grant?.active && !awaitingProtection(row.lane) &&
         (grant.scope==='step' || grant.scope==='full' ||
           row.editRoot && row.editRoot===grant.editRoot)) {
       row.choice='allowed-once';
@@ -174,7 +178,11 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     row.retired.set(row.key,source==='receipt-timeout'||source==='timeout'?null:outcome);
     if (grant) {
       if (source==='receipt-timeout') revoke(lane,'receipt-timeout');
-      else if (outcome!=='allowed-once' || at>=row.deadline) revoke(lane,at>=row.deadline?'expired':outcome);
+      else if (at>=row.deadline) revoke(lane,'expired');
+      else if (row.reason==='protected' && grant.scope==='full') {
+        if (source!=='device' || !row.delivered || outcome!=='rejected') revoke(lane,'unconfirmed');
+      }
+      else if (outcome!=='allowed-once') revoke(lane,outcome);
       else if (grant.origin===row.key) {
         // An independent Desktop response must not activate a queued grant
         // before the receiver even fetched the owner's decision.
@@ -242,7 +250,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     const {key,deadline}=row;
     const id=hash('approval:'+key).slice(0,32);
     // A parallel call can arrive just before the initial receipt.
-    if (row.tool && lane.grant && !lane.grant.active)
+    if (row.tool && lane.grant && (!lane.grant.active || awaitingProtection(lane)))
       await delay(6000,undefined,{ref:false}); // One poll plus the receipt retry budget.
     const needed=()=>!closed && pending.has(key) && !row.choice && ready() && live(lane) && q.now()<deadline;
     function record(status) {

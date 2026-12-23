@@ -22,12 +22,12 @@ export function instruction(job, out, review = false) {
           job.stepPolicy?'按本步骤实际授权使用工具。':'按控制台当前授权模式使用工具。',
       ...(job.tiered?['优先用 read、grep 读取工作区内明确的普通文件。用 job_list 或当前任务的日志、退出码和产物核对进度，其他会话的作业可能不可见。没有必要时不要查询系统进程。']:[]),
       '需要确认时由 DSH 发起申请，等候实际结果，不要在聊天中重复索要授权。除非有明确证据，不要把审批失败归咎于用户拒绝。',
-      '列明操作目标，不绕过拒绝或擅自扩大权限。',
+      '不绕过拒绝、资源锁或擅自扩大权限。',
       '若 DSH 原生沙箱明确提示 escalation available，且已确认操作未生效、没有在跑的副本，仅对原操作按工具规范申请一次最小必要的 sandbox_permissions 和 justification。说明目标及原因，等待 DSH 审批。普通输出、EPERM 或用户拒绝都不是该提示。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
     ] : []),
     job.trackJobs ? '长命令使用 DSH 原生 run_in_background，勿用 nohup 或自行脱离会话。核验退出状态和产物后再完成。仍在运行时可以单独返回 {"op":"progress","text":"后台作业运行中"}，不要重启同一作业。' : '等待后台作业结束并核验产物，再给出最终结果。',
-    out ? '需要发文件时把一个最终文件保存到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
+    out ? '需要发文件时把一个最终文件独立复制到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
     task
   ].join('\n');
 }
@@ -95,10 +95,17 @@ function requireReview(scope, session, signal, calls, workspace, tiered, evidenc
   try {
     retire=scope.on('tools/result',(exec,result)=>{
       if (local(exec) && exec.name==='bash' && calls.get(exec.callId)?.name==='bash' &&
-          result?.isError===false && result.value?.kind==='foreground') {
-        // Only native structured status can identify a sandbox denial.
-        evidence.sandbox=result.value.sandbox?.denied===true;
-        if(evidence.sandbox) evidence.update?.('sandbox');
+          result?.isError===false) {
+        const value=result.value;
+        if (value?.kind==='background') {
+          try {
+            if (evidence.list?.().some(j=>j.id===value.jobId && j.status==='running'))
+              evidence.update?.('background');
+          } catch { /* A missing registry is not evidence of progress. */ }
+        } else if (value?.kind==='foreground') {
+          evidence.sandbox=value.sandbox?.denied===true;
+          if(evidence.sandbox) evidence.update?.('sandbox');
+        }
       }
       // DSH may ask more than once during ONE execution. Only its result
       // retires the frozen arguments. A late IM event must not revive them.
@@ -200,15 +207,15 @@ async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate}) {
     const raw=await ask(prompt,{...opts,timeoutMs:Math.max(1,deadline-Date.now())});
     opts.signal.throwIfAborted();
     const result=answer(raw);
-    if (!list || !(progressOnly(raw) || ['finish','handoff'].includes(result.op))) return result;
+    const progress=progressOnly(raw);
+    if (!list || !(progress || ['finish','handoff'].includes(result.op))) return result;
     const unknown=()=>reviewResult('后台作业状态无法完整核对。请检查本机记录，勿重复启动。');
     let current;
     try { current=list().filter(j=>!seen.has(j.id)); } catch { return unknown(); }
     if (!current.length) return result;
     const running=()=>current.some(j=>['running','stopping'].includes(j.status));
-    const wait=running();
-    if (!wait && !progressOnly(raw)) return result;
-    if (wait) onUpdate?.('background');
+    if (running()) onUpdate?.('background');
+    else if (!progress) return result;
     while (running()) {
       const ids=new Set(current.map(j=>j.id));
       await delay(1000,undefined,{signal:opts.signal});
@@ -241,7 +248,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     if (job.quick) return question(scope,session,job,signal);
     const tiered=requireToolApproval && job.reviewPolicy===1;
     const list=ownedJobs(scope,session);
-    const evidence={update:onUpdate};
+    const evidence={update:onUpdate,list};
     const prompt = instruction({...job,tiered,trackJobs:!!list},out,requireToolApproval);
     const calls=new Map();
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered,evidence);

@@ -159,3 +159,29 @@ test('earlier task stays outside Full Access and live step changes are visible',
     if(scenario==='changed')f.set('full');
   }
 });
+
+test('only acknowledged system protection isolates a refusal under Full Access',async t=>{
+  const f=fixture(t);
+  f.set('full');
+  for (const [reason,outcome,keep] of [['protected','rejected',true],['protected','unconfirmed',false],
+      ['protected','allowed-once',false],['unverified','rejected',false],[null,'rejected',false]]) {
+    const {id}=f.create();
+    await f.poll();
+    const {approvalLease:lease}=await f.claim(id,receiverApprovals('host','tiered'));
+    const send=request=>f.call({id,step:0,lease,op:'approval',protocol:3,request});
+    const open=opts=>send({kind:'open',key:key(),deadline:Date.now()+60000,tool:'job_list',args:'{}',...opts});
+    const r=await open(reason?{reason,tool:null,args:null}:{});
+    assert.equal(r.choice,reason?'rejected':'allowed-once');
+    const next=reason?await open():null;
+    if(reason) assert.equal(next.choice,null);
+    await send({kind:'end',key:r.key,outcome});
+    const after=next?await send({kind:'poll',key:next.key}):await open();
+    assert.equal(after.choice,keep?'allowed-once':null);
+    if(keep){
+      assert.equal(f.state().taskGrants[0].confirmed,0);
+      await send({kind:'end',key:r.key,outcome:'allowed-once'});
+      assert.equal(f.state().stepPolicies[0].active,false);
+    }
+    f.room.owner({op:'cancel',value:id,step:0});
+  }
+});

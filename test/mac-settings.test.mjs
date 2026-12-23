@@ -183,7 +183,7 @@ test('slow progress preserves approval order, retries after reconnect and cannot
       if (data.text==='已启动本机任务') await start.promise;
       if (data.text==='等待 Mac 工具审批' && !attempts++) throw Error('lost notice');
       progress.push(data.text);
-      if (data.text==='审批已结束，等待 DSH') await finish.promise;
+      if (data.text==='审批已结束，任务执行中') await finish.promise;
       return {protocol:3,state:'running'};
     }
     return {protocol:3,state:data.op==='claim'?'running':'done'};
@@ -200,7 +200,7 @@ test('slow progress preserves approval order, retries after reconnect and cannot
   assert.equal(attempts,2);
   resume.resolve();
   assert.equal(await work,true);
-  assert.equal(progress.at(-1),'审批已结束，等待 DSH');
+  assert.equal(progress.at(-1),'审批已结束，任务执行中');
   finish.resolve();
 });
 
@@ -263,7 +263,7 @@ test('signed changes during a local approval reach only the next session. No app
   assert.equal(snapshot().currentRevision,0);
   assert.deepEqual(service.events,[['open','session-1'],['read','session-1']]);
   notify('session-1','approval/decided','private-b');
-  await until(()=>progress()==='审批已结束，等待 DSH');
+  await until(()=>progress()==='审批已结束，任务执行中');
   release.resolve();await work;
   assert.equal(disposed,1);
   room.create({target:'mac',goal:'second',id:'second'});

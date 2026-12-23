@@ -253,7 +253,7 @@ async function execute(opts,job,modern,accepted) {
         else if (kind==='sandbox') progress('本机沙箱拦截了命令，正在核对权限');
         else if (kind==='background') progress('DSH 后台作业运行中');
         else if (kind==='collecting') progress('后台作业已结束，正在核验产物');
-        else if (kind==='resumed') progress('审批已结束，等待 DSH');
+        else if (kind==='resumed') progress('审批已结束，任务执行中');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
       },opts.settings?.prepare(),approval,approvalWindowMs);
       active.throwIfAborted();
