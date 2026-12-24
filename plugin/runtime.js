@@ -1,6 +1,6 @@
 // Keep the default meeting-only install independent of SQLite, device files and the IM plugin.
 import {env} from './src/env.mjs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { realpath, readFile } from 'node:fs/promises'
 
 export async function receiverConfig(state, profile) {
@@ -12,7 +12,9 @@ export async function receiverConfig(state, profile) {
   if (overlay?.length !== 1 || rows?.length !== 1 || rows[0].id !== 'xiaoluo-room' ||
       config?.state !== state || ![config.root,config.workspace,config.output].every(p=>typeof p==='string' && isAbsolute(p)))
     throw Error('Invalid local pairing configuration')
-  const {root,workspace,output,endpoint} = config
+  const {root,workspace,output,endpoint,mediaRoot} = config
+  if(mediaRoot!==undefined && mediaRoot!==resolve(root) && mediaRoot!==resolve(root,'agent','room-media'))
+    throw Error('Invalid paired media directory')
   const url = new URL(endpoint)
   if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search || !url.pathname.endsWith('/'))
     throw Error('Invalid pairing endpoint')
@@ -20,7 +22,7 @@ export async function receiverConfig(state, profile) {
   const im = await realpath(join(profile,'node_modules','@xmanrui','dsh-im'))
   const pkg = JSON.parse(await readFile(join(im,'package.json'),'utf8'))
   if (pkg.name !== '@xmanrui/dsh-im' || !pkg.version?.startsWith(env.imVersion+'.') || !/^\d+$/.test(pkg.version.slice(env.imVersion.length+1))) throw Error('Requires dsh-im '+env.imVersion+'.x')
-  return {state,root,workspace,output,endpoint:url.href,client:join(im,'src/channels/shared/harness-client.mjs')}
+  return {state,root,workspace,output,...(mediaRoot?{mediaRoot}:{}),endpoint:url.href,client:join(im,'src/channels/shared/harness-client.mjs')}
 }
 
 export async function bindServer(ctx, bridge) {

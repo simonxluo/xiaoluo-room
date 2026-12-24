@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { permittedText } from './privacy.mjs';
 import { hash, requireThat } from './utils.mjs';
 import { classify } from './permissions.mjs';
+import { continuation } from './continuation.mjs';
 import { approvalsFor } from './approval-client.mjs';
 import { reviewRequired, reviewResult } from './results.mjs';
 
@@ -61,7 +62,7 @@ export function answer(raw) {
 }
 // Passive observation only. Do not register an approval/request handler, capture
 // the tool arguments, claim interaction ownership, or submit an approval.
-function observeApprovals(scope,sessionId,signal,update) {
+function observeSession(scope,sessionId,signal,update,resume) {
   const pending=new Set();
   let dispose,closed=false;
   function close() {
@@ -70,17 +71,18 @@ function observeApprovals(scope,sessionId,signal,update) {
     signal.removeEventListener('abort',close);
     try { dispose?.(); } catch { /* host already disposed */ }
   }
-  if (update && scope) {
+  if ((update || resume) && scope) {
     try {
       dispose=scope.on('session/event',(session,event)=>{
-        if (closed || session?.id!==sessionId ||
-            !['approval/asked','approval/decided'].includes(event?.type)) return;
+        if (closed || session?.id!==sessionId || !event) return;
+        resume?.observe(event);
+        if(!['approval/asked','approval/decided'].includes(event.type))return;
         const id=event.data?.id;
         if (typeof id!=='string' || !id) return;
         const waiting=pending.size>0;
         if (event.type==='approval/asked') pending.add(id);
         else pending.delete(id);
-        if (waiting!==(pending.size>0)) update(pending.size ? 'approval' : 'resumed');
+        if (waiting!==(pending.size>0)) update?.(pending.size ? 'approval' : 'resumed');
       },{global:true});
       signal.addEventListener('abort',close,{once:true});
     } catch { /* older hosts do not expose events */ }
@@ -219,19 +221,33 @@ function settled(jobs,attempts) {
   });
 }
 
-async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate,attempts}) {
+async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate,attempts,resume}) {
   const seen=new Set();
   for(let turn=0;;turn++) {
     opts.signal.throwIfAborted();
-    const raw=await ask(prompt,{...opts,timeoutMs:Math.max(1,deadline-Date.now())});
+    resume?.begin(prompt);
+    let raw;
+    try{
+      raw=await ask(prompt,{...opts,timeoutMs:Math.max(1,deadline-Date.now())});
+    }catch(err){
+      if(err?.code!=='model-empty-response' || !resume?.completed)throw err;
+      raw='';
+    }
     opts.signal.throwIfAborted();
     const result=answer(raw);
-    const progress=progressOnly(raw);
-    if (!list || !(progress || ['finish','handoff'].includes(result.op))) return result;
+    const interrupted=resume?.completed && typeof raw==='string' &&
+      /^(?:本轮处理已结束，没有文本回复|This turn has ended with no text reply|(?:已完成(?:上下文|自动)压缩|(?:上下文|自动)压缩(?:已)?完成))?[。.]?$/u.test(raw.trim());
+    const progress=progressOnly(raw) || interrupted;
+    if (!progress && !['finish','handoff'].includes(result.op))return result;
     const unknown=()=>reviewResult('后台作业状态无法完整核对。请检查本机记录，勿重复启动。');
     let current;
-    try { current=list().filter(j=>!seen.has(j.id)); } catch { return unknown(); }
-    if (!current.length) return result;
+    try { current=list?.().filter(j=>!seen.has(j.id))??[]; } catch { return unknown(); }
+    if (!current.length) {
+      if(!interrupted || turn>=3 || !resume.recover())return result;
+      prompt=resume.reminder;
+      onUpdate?.('checking');
+      continue;
+    }
     const running=()=>current.some(j=>['running','stopping'].includes(j.status));
     if (running()) onUpdate?.('background');
     else if (!progress) return result;
@@ -269,19 +285,30 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     const list=ownedJobs(scope,session);
     const evidence={update:onUpdate,list,attempts:new Map()};
     const prompt = instruction({...job,tiered,trackJobs:!!list},out,requireToolApproval);
+    const continuationTask=permittedText(JSON.stringify({goal:job.goal,previous:job.note,inputs:job.inputs}));
     const calls=new Map();
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered,evidence);
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
-    const observer=observeApprovals(scope,session,signal,onUpdate);
     const approvals=approval && approvalsFor({session,calls,ownerReview:job.ownerReview===true,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
+    const resume=job.target==='mac' && requireToolApproval && approval && continuation({
+      session,scope,signal,update:onUpdate,allowed:()=>approvals.canContinue() && !evidence.sandbox,
+      reminder:[
+        'Room 原任务仍在执行。上下文压缩只是记录整理，不代表任务完成。先核对摘要、已有产物和本会话后台作业，再继续未完成的步骤。',
+        '不要重跑已发起的操作、重复生成或投递。沿用当前权限和原有约束，previous 仅供参考。操作状态不明返回 needs_input，审批受阻返回 needs_approval。',
+        '最终只返回一行 JSON，字段 op、text，交付文件时另加 filename。仅在验收完成后使用 finish，仍有后台作业时返回 progress。',
+        out?'本步骤交付目录 '+out:'',
+        continuationTask
+      ].filter(Boolean).join('\n')
+    }) || undefined;
+    const observer=observeSession(scope,session,signal,onUpdate,resume);
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};
       if (approvals) Object.assign(opts,{onInteraction:approvals.onInteraction,onInteractionResolved:approvals.onInteractionResolved});
       const client=harness.workspaceSession?.(session,key);
       const ask=client ? (text,options)=>client.ask(text,options) : (text,options)=>harness.ask(session,text,options);
-      const result=await runTurns({ask,prompt,opts,list,attempts:evidence.attempts,deadline:job.clock?.ceiling??job.expires,approvals,onUpdate});
+      const result=await runTurns({ask,prompt,opts,list,resume,attempts:evidence.attempts,deadline:job.clock?.ceiling??job.expires,approvals,onUpdate});
       if (evidence.sandbox && result.op==='needs_approval')
         result.text=('DSH 本机沙箱拦截了命令。请先核对已执行的部分。\n'+result.text).slice(0,2800);
       return result;
@@ -289,6 +316,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
       try { if (release) release(); } catch { /* Host already disposed */ }
       calls.clear();
       observer.close();
+      try {resume?.close()} catch { /* Host already disposed */ }
       approvals?.close();
       await approvals?.drain();
     }

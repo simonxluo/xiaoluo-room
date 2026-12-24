@@ -14,7 +14,7 @@ async function run(t,work,opts={}) {
   let gate,seq=0;
   const session={id:'s'};
   const cwd={get:()=>root,host:()=>undefined};
-  const scope={get:key=>key==='workingDirectory'?cwd:undefined,on:(key,fn)=>{gate=fn;return ()=>{}}};
+  const scope={get:key=>key==='workingDirectory'?cwd:undefined,on:(key,fn)=>{if(key==='tools/pre-execute')gate=fn;return ()=>{}}};
   const q=new Queue(':memory:');
   const hub=approvalHub(q,{ready:()=>true});
   t.after(()=>{hub.close();q.close()});

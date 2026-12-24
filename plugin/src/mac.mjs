@@ -140,6 +140,15 @@ export async function once(opts) {
   return execute(opts,job,protocol===wireVersion);
 }
 
+// Only the paired device chooses local paths. A fixed legacy mapping must
+// survive moving the development workspace off the shared mount.
+export function deliveryRoot({root,workspace,mediaRoot},layout){
+  if(mediaRoot)return mediaRoot;
+  if(layout==='agent-room-media' && root && workspace && resolve(workspace)===resolve(root,'agent'))
+    return resolve(root,'agent','room-media');
+  return root;
+}
+
 async function execute(opts,job,modern,accepted) {
   const {call,state,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
   const {id,step}=job;
@@ -155,11 +164,8 @@ async function execute(opts,job,modern,accepted) {
   await journal('offered');
   const claimed=await event({op:'claim',...(opts.fileV1?{fileV1:1}:{}),...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
-  // The original installer stored the mount root in this layout. Only map
-  // that exact local relationship. Preserve explicitly configured media roots.
   const direct=opts.fileV1 && claimed.fileV1===1;
-  const root=direct?spool(state):claimed.mediaLayout==='agent-room-media' && opts.workspace && opts.root &&
-    resolve(opts.workspace)===resolve(opts.root,'agent') ? resolve(opts.workspace,'room-media') : opts.root;
+  const root=direct?spool(state):deliveryRoot(opts,claimed.mediaLayout);
   accepted?.();
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===approvalVersion &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
@@ -261,6 +267,10 @@ async function execute(opts,job,modern,accepted) {
       result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
         ownerReview:claimed.ownerReview===1,stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') buffer.urgent('等待 Mac 工具审批');
+        else if (kind==='compacting') progress('正在压缩任务上下文');
+        else if (kind==='compacted') progress('上下文已压缩，正在继续原任务');
+        else if (kind==='compact-failed') progress('上下文压缩未成功，等待 DSH 回执');
+        else if (kind==='checking') progress('正在核对压缩后的任务进度');
         else if (kind==='sandbox') progress('本机沙箱拦截了命令，正在核对权限');
         else if (kind==='background') progress('DSH 后台作业运行中');
         else if (kind==='collecting') progress('后台作业已结束，正在核验产物');
@@ -394,7 +404,7 @@ export async function pollReceiver(config,signal,{mode,runner,call,settings,onRe
       if (signal?.aborted) break;
       // Even when all work slots are busy the single poll remains open for
       // a foreground question or probe. The server enforces the work cap.
-      await once({pool,activeSteps,ledger,call,state,workspace:config.workspace,tracking:runner.tracking,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
+      await once({pool,activeSteps,ledger,call,state,workspace:config.workspace,mediaRoot:config.mediaRoot,tracking:runner.tracking,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;

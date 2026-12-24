@@ -41,6 +41,13 @@ test('Desktop reads only pairing data, ignores executable paths, rejects loose p
   const loaded=await receiverConfig(dir,dir)
   assert.equal(loaded.runner,undefined)
   assert.equal(loaded.client,join(im,'src/channels/shared/harness-client.mjs'))
+  config.mediaRoot='/share/agent/room-media'
+  save()
+  assert.equal((await receiverConfig(dir,dir)).mediaRoot,config.mediaRoot)
+  config.mediaRoot='/other'
+  save()
+  await assert.rejects(receiverConfig(dir,dir),/media directory/)
+  delete config.mediaRoot
   config.endpoint='http://example.org/'
   save()
   await assert.rejects(receiverConfig(dir,dir))
