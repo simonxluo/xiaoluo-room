@@ -1,10 +1,13 @@
+import {defaults,schema} from './room-config.mjs';
 import { safeText } from './privacy.mjs';
 import { reviewRequired, resultState } from './results.mjs';
 import {accessPolicy} from './access.mjs';
-import {dependencySchema,dependencyReady,checkDependency,dependencyView,blockedByParent} from './dependencies.mjs';
+import {jobRepository} from './job-repository.mjs';
+import {dependencySchema,dependencyReady,dependencyRepository} from './dependency-repository.mjs';
+import {checkDependency,dependencyView,blockedByParent} from './dependencies.mjs';
 import { chmodSync, openSync, closeSync, constants, statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import {openDatabase} from './database.mjs';
 import { hash, requireThat } from './utils.mjs';
 // Existing clients may still import these helpers from the queue.
 export {hash, requireThat};
@@ -37,11 +40,13 @@ const outcomes = {
 };
 
 export class Queue {
+  jobs=jobRepository(this);
+  dependencies=dependencyRepository(this);
   constructor(path, clock = Date.now) {
     this.now = clock;
     this.limit = () => 1;
     this.macPaired = () => true;
-    this.options=()=>({maxJobs:12,jobsPerMinute:6,extendMinutes:10,taskHistory:16});
+    this.options=()=>defaults;
     if (path !== ':memory:') {
       const dir = statSync(dirname(path));
       requireThat(dir.isDirectory() && !(dir.mode & 0o077) && dir.uid === process.getuid(), 'private database directory required');
@@ -51,16 +56,7 @@ export class Queue {
       requireThat(st.isFile() && st.nlink === 1 && st.uid === process.getuid(), 'private database required');
       chmodSync(path,0o600);
     }
-    this.db = new DatabaseSync(path);
-    this.db.exec(`
-      PRAGMA busy_timeout=1000;
-      PRAGMA journal_mode=WAL;
-      PRAGMA synchronous=FULL;
-      PRAGMA secure_delete=ON;
-      PRAGMA trusted_schema=OFF;
-      PRAGMA cache_size=-512;
-      PRAGMA wal_autocheckpoint=128;
-    `);
+    this.db = openDatabase(path,'queue');
     try { this.tx(() => this.#migrate()); }
     catch (err) { this.db.close(); throw err; }
   }
@@ -120,12 +116,15 @@ export class Queue {
   run(sql, ...values) { return this.db.prepare(sql).run(...values).changes; }
   one(sql, ...values) { return this.db.prepare(sql).get(...values); }
   tx(fn) {
+    // Never hold a write lock across I/O or commit a pending promise.
+    requireThat(fn.constructor.name!=='AsyncFunction','synchronous transaction required');
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const value = fn();
+      requireThat(typeof value?.then!=='function','synchronous transaction required');
       this.db.exec('COMMIT');
       return value;
-    } catch (err) { this.db.exec('ROLLBACK'); throw err; }
+    } catch (err) { if(this.db.isTransaction)this.db.exec('ROLLBACK'); throw err; }
   }
   get(id) { return this.one('SELECT * FROM jobs WHERE id=?', id); }
   setting(k) { return this.one('SELECT v FROM settings WHERE k=?', k)?.v; }
@@ -207,10 +206,10 @@ export class Queue {
     return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued,
       ...(this.limit(target)>1 || this.running(target)>1 ? {running:this.running(target),limit:this.limit(target)} : {})};
   }
-  create({ id, target, goal, minutes = 10, diagnostic = false, handoffs = 4, quick = false, after }, {rejectUnresolved=false,quickAvailable=true}={}) {
+  create({ id, target, goal, minutes = defaults.serverMinutes, diagnostic = false, handoffs = schema.handoffs.max, quick = false, after }, {rejectUnresolved=false,quickAvailable=true}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
-    requireThat(Number.isSafeInteger(minutes) && minutes>=10 && minutes<=720 && typeof diagnostic === 'boolean');
-    requireThat(Number.isInteger(handoffs) && handoffs >= 0 && handoffs <= 4);
+    requireThat(Number.isSafeInteger(minutes) && minutes>=schema.serverMinutes.min && minutes<=schema.serverMinutes.max && typeof diagnostic === 'boolean');
+    requireThat(Number.isInteger(handoffs) && handoffs >= schema.handoffs.min && handoffs <= schema.handoffs.max);
     // The host sets the budget. A replay across upgrades retains the original grant.
     requireThat(typeof quick==='boolean' && (!quick || target==='mac' && !diagnostic && handoffs===0));
     requireThat(after===undefined || (!quick && !diagnostic && typeof after==='string' &&

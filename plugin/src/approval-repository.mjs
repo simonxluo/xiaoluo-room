@@ -1,3 +1,4 @@
+import {defaults} from './room-config.mjs';
 import {requireThat} from './utils.mjs';
 import {auditSnapshot} from './approval-audit.mjs';
 
@@ -65,8 +66,11 @@ export function approvalRepository(q,audit=false) {
     q.run(`UPDATE approval_log SET conflict_at=?,second_outcome=?
       WHERE key=? AND job=? AND step=? AND conflict_at IS NULL`,now,data.outcome,key,id,step);
   }
-  function delivered(until,key) {
-    requireThat(q.run('UPDATE approval_log SET receipt_deadline=? WHERE key=? AND ended IS NULL',until,key)===1);
+  function delivered(until,key,decision) {
+    q.tx(()=>{
+      if(decision)decide(key,decision);
+      requireThat(q.run('UPDATE approval_log SET receipt_deadline=? WHERE key=? AND ended IS NULL',until,key)===1);
+    });
   }
   function timings(jobs) {
     return jobs.length?q.db.prepare(`SELECT ${receiptColumns},a.started,a.finished
@@ -83,7 +87,7 @@ export function approvalRepository(q,audit=false) {
   function recent() {
     const approvalHistory=q.db.prepare(`SELECT ${receiptColumns},coalesce(a.reminder,'unknown') AS reminder
       FROM approval_log a JOIN jobs j ON j.id=a.job
-      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT ?`).all(q.options().approvalHistory??24);
+      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT ?`).all(q.options().approvalHistory??defaults.approvalHistory);
     const blockedApprovals=q.db.prepare(`SELECT j.id AS job,j.step,j.target,j.updated
       FROM jobs j JOIN step_reports s ON j.id=s.id AND j.step=s.step
       WHERE j.state='paused' AND s.outcome='needs_approval' ORDER BY j.updated DESC LIMIT 16`).all();

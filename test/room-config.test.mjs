@@ -1,0 +1,85 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,statSync,readdirSync,unlinkSync,symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Queue} from '../src/queue.mjs';
+import {roomConfigRepository} from '../src/room-config-repository.mjs';
+import {host} from '../src/host.mjs';
+import {randomUUID} from 'node:crypto';
+
+const key='room-preferences-v1';
+function fixture(t){
+  const dir=mkdtempSync(join(tmpdir(),'room-config-'));
+  const path=join(dir,'tasks.sqlite'),file=path+'.room.json';
+  const q=new Queue(path);
+  q.jobs.bindPrincipal('fixture');
+  t.after(()=>{q.close();rmSync(dir,{recursive:true,force:true})});
+  const store=roomConfigRepository(q,path);
+  return {q,path,file,dir,store,read:()=>JSON.parse(readFileSync(file,'utf8'))};
+}
+test('migrates the saved room, restores from file and accepts a newer rollback-era edit',t=>{
+  const {q,store,file,read}=fixture(t);
+  q.set(key,JSON.stringify({revision:7,values:{approvalMinutes:45,macWorkers:3}}));
+  const original=store.load();
+  assert.equal(original.revision,7);
+  assert.equal(original.values.approvalMinutes,45);
+  assert.equal(statSync(file).mode&0o777,0o600);
+  assert.equal(read().values.macWorkers,3);
+  const update=store.save(7,{waitWindows:5,offlineSeconds:88,maxJobs:4});
+  assert.deepEqual(read().values,update.values);
+  assert.equal(JSON.parse(q.setting(key)).revision,8);
+  q.run('DELETE FROM settings WHERE k=?',key);
+  assert.deepEqual(store.load(),update);
+  assert.deepEqual(JSON.parse(q.setting(key)),update);
+  q.set(key,JSON.stringify({revision:9,values:{...update.values,maxJobs:5}}));
+  assert.equal(store.load().values.maxJobs,5);
+  assert.equal(read().revision,9);
+  assert.throws(()=>store.save(8,{maxJobs:2}),/stale/);
+  assert.equal(read().values.maxJobs,5);
+});
+test('two handles reject stale writes, invalid values and unsafe paths without touching the mirror',t=>{
+  const {q,path,file,dir,store,read}=fixture(t);
+  const other=new Queue(path);
+  t.after(()=>other.close());
+  const peer=roomConfigRepository(other,path);
+  store.load();peer.load();
+  const saved=store.save(0,{maxJobs:9});
+  assert.throws(()=>peer.save(0,{maxJobs:2}),/stale/);
+  assert.throws(()=>store.save(1,{maxJobs:0}));
+  const original=read();
+  writeFileSync(file,JSON.stringify({...original,owner:'elsewhere'}));
+  assert.throws(()=>store.load(),/owner/);
+  writeFileSync(file,JSON.stringify({...original,values:{...original.values,maxJobs:3}}));
+  assert.throws(()=>store.load(),/conflicting/);
+  unlinkSync(file);symlinkSync(path,file);
+  assert.throws(()=>store.save(1,{maxJobs:10}));
+  assert.deepEqual(JSON.parse(q.setting(key)),saved);
+  assert.equal(readdirSync(dir).some(n=>n.endsWith('.tmp')),false);
+});
+test('a failed file creation rolls the queue mirror back and leaves live policy unchanged',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'room-write-'));
+  const parent=join(dir,'a'.repeat(215));
+  const q=new Queue(':memory:');
+  t.after(()=>{q.close();rmSync(dir,{recursive:true,force:true})});
+  assert.throws(()=>roomConfigRepository(q,parent),/missing room owner/);
+  q.jobs.bindPrincipal('fixture');
+  const store=roomConfigRepository(q,parent);
+  assert.throws(()=>store.save(0,{maxJobs:4}),{code:'ENAMETOOLONG'});
+  assert.equal(q.setting(key),undefined);
+  assert.equal(q.db.isTransaction,false);
+  assert.equal(readdirSync(dir).length,0);
+});
+test('file-backed room settings survive restart without moving an existing deadline',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'room-restart-'));
+  const db=join(dir,'tasks.sqlite');
+  const create=()=>host({db,principal:()=>'user',capacity:()=>({pauseBackground:true})});
+  let room=create();
+  t.after(()=>{room.close();rmSync(dir,{recursive:true,force:true})});
+  const job=room.create({id:'first',target:'server',goal:'fixture'});
+  room.owner({op:'configureRoom',check:true,id:randomUUID(),step:0,value:{serverMinutes:60,serverWorkers:2}});
+  room.close();room=create();
+  assert.equal(room.state().jobs[0].expires,job.expires);
+  assert.equal(room.options().serverWorkers,2);
+  assert.equal(room.options().serverMinutes,60);
+});

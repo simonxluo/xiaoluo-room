@@ -8,6 +8,7 @@ const sha=git('rev-parse','HEAD')
 const load=path=>git('show',sha+':plugin/'+path)
 const pkg=JSON.parse(load('package.json'))
 assert.equal(pkg.name,packageName)
+assert.equal(pkg.version,JSON.parse(load('src/runtime.config.json')).version)
 assert.equal(pkg.repository.directory,'plugin')
 assert.match(load('src/protocol.mjs'),new RegExp("workerVersion = '"+pkg.version.replaceAll('.','\\.')+"'"))
 const file='market/index.json'

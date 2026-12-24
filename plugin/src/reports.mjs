@@ -1,3 +1,4 @@
+import {protocol,reconcileMessage} from './features.mjs';
 import { upload,spool } from './file-mac.mjs';
 import { open, rename, readFile, readdir, lstat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -42,7 +43,7 @@ export async function save(path, value) {
 }
 export function checked(event) {
   requireThat(event && terminal.has(event.op) && /^[0-9a-f]{32}$/.test(event.id)
-    && Number.isSafeInteger(event.step) && event.step>=0 && event.protocol===3);
+    && Number.isSafeInteger(event.step) && event.step>=0 && event.protocol===protocol);
   requireThat(Object.keys(event).every(k=>['id','step','op','protocol','text','artifact'].includes(k)));
   if (event.op !== 'uncertain')
     requireThat(safeText(event.text) && event.text.trim() && event.text.length <= (event.op==='finish'?4000:2800));
@@ -67,7 +68,7 @@ async function send(state,call,event,transfer,signal,path) {
     }
   }
   const reply = await call(checked(event));
-  requireThat(reply.protocol===3 && typeof reply.state==='string');
+  requireThat(reply.protocol===protocol && typeof reply.state==='string');
   if (reply.state==='unknown') await rename(path,path+'.review');
   else await unlink(path);
   await unlink(join(state,suffix(event)+'.json')).catch(()=>{});
@@ -151,8 +152,8 @@ export async function reconcile(state,call) {
       if (!st.isFile() || st.nlink!==1 || st.uid!==process.getuid() || (st.mode&0o077) || st.size>512) continue;
       const {id,step,expires}=JSON.parse(await readFile(path,'utf8'));
       if (name!==id+'-'+step+'.json' || !Number.isSafeInteger(expires) || expires>=now) continue;
-      const r=await call({op:'status',id,step,text:'xl3:reconcile'});
-      if (r.protocol===3 && r.closed===true) await rename(path,path+'.closed');
+      const r=await call({op:'status',id,step,text:reconcileMessage});
+      if (r.protocol===protocol && r.closed===true) await rename(path,path+'.closed');
     } catch { /* A missing or unconfirmed record remains outside automatic execution. */ }
   }
 }

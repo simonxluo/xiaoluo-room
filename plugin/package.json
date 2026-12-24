@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoluo-room",
-  "version": "2.12.1",
+  "version": "2.13.0",
   "type": "module",
   "license": "MIT",
   "description": "Xiaoluo Room for DSH: meetings, paired Mac execution, server scheduling, approvals and delivery",
@@ -39,6 +39,7 @@
     "legacy.js",
     "runtime.js",
     "src/*.mjs",
+    "src/*.config.json",
     "update-room.mjs"
   ],
   "dsh": {

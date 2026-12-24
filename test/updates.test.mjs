@@ -21,7 +21,7 @@ function setup(t){
   const a=approvalHub(q,{ready:()=>true});t.after(()=>{a.close();q.close()})
   q.set('mac','paired')
   const w={mode:'host',version:from,executorReady:true}
-  const u=updates(q,{current:()=>release,bundle:()=>''},()=>w)
+  const u=updates(q,{current:()=>{assert.equal(q.db.isTransaction,false);return release},bundle:()=>''},()=>w)
   const req={op:'installUpdate',device:u.info().device,check:true,from,version,sha256:release.sha256,previous:null}
   const send=(action,extra={})=>u.exchange({op:'desktopUpdate',action,id:u.info().request?.id,...extra})
   return {q,u,req,w,send,tick:ms=>{now+=ms}}

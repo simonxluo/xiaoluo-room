@@ -1,0 +1,15 @@
+{
+  "protocol": 3,
+  "legacyProtocol": 2,
+  "approvalVersion": 1,
+  "settingsVersion": 1,
+  "receiverMajor": 2,
+  "minor": {
+    "settings": 2,
+    "approvals": 3,
+    "meeting": 4,
+    "pool": 6,
+    "tiered": 8,
+    "reports": 10
+  }
+}

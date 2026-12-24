@@ -7,6 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 (cd maintenance && npm ci --ignore-scripts --no-audit --no-fund)
 for source in maintenance/*.mjs; do node --check "$source"; done
 node --test maintenance/transport.test.mjs
+node scripts/sync-version.mjs
 bash -n install.sh
 node --test test/*.test.mjs
 (
@@ -22,7 +23,7 @@ node --test test/*.test.mjs
   TEST_RELAY="$scratch/relay" node --test test/*.test.js
   npm pack --ignore-scripts --pack-destination "$scratch" --silent
   tar -tzf "$scratch"/dsh-xiaoluo-room-*.tgz >"$scratch/files"
-  for file in index.js client.js legacy.js rate.js link.js session.js cordis.patch.yml runtime.js update-room.mjs src/{host,agent,results,dependencies,console-view,access,permissions,edit-scope,mac,plugin,control,release,protocol}.mjs; do
+  for file in index.js client.js legacy.js rate.js link.js session.js cordis.patch.yml runtime.js update-room.mjs src/{room,runtime,protocol}.config.json src/{env,database,room-config,room-config-repository,host,owner,device,scheduler,delivery,features,job-repository,dependency-repository,approval-repository,agent,results,dependencies,console-view,access,permissions,edit-scope,mac,plugin,control,release,protocol}.mjs; do
     grep -Fxq "package/$file" "$scratch/files"
   done
 )

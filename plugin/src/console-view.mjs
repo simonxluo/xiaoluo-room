@@ -1,3 +1,5 @@
+import {receiverFeatures} from './features.mjs';
+
 // Pure projections of the owner view. Keep IDs intact until display time.
 export function receiptKey(row) {
   return JSON.stringify([row.job, row.step, row.target]);
@@ -22,12 +24,7 @@ export function groupReceipts(history = [], blocked = []) {
   return {groups:[...groups.values()], unmatched:[...unmatched.values()]};
 }
 
-// Mirrors protocol.poolCapable for receiver advertisements accepted by the host.
-export function supportsMacPool(worker) {
-  if (worker?.protocol !== 3 || worker.mode !== 'host' || typeof worker.version !== 'string') return false;
-  const [major, minor] = worker.version.split('.').map(Number);
-  return major === 2 && minor >= 6;
-}
+export const supportsMacPool = worker=>receiverFeatures(worker).pool;
 
 export function ordinaryJob(job) {
   return !job.quick && !job.diagnostic;
@@ -39,9 +36,7 @@ export function macCapacity(snapshot) {
   const configured = (snapshot.preferences ?? snapshot).values?.macWorkers;
   const valid = n => Number.isInteger(n) && n >= 1 && n <= 4;
   const saved = valid(configured) ? configured : null;
-  const capable = supportsMacPool(worker);
-  const known = worker?.protocol === 2 || (worker?.protocol === 3 &&
-    ['host', 'local', 'headless'].includes(worker.mode) && /^\d+\.\d+\.\d+$/.test(worker.version));
+  const {known,pool:capable} = snapshot.features ?? receiverFeatures(worker);
   // Single-slot dispatch can omit both limit and running. Offline snapshots
   // can omit the receiver itself, so absence of a limit alone is inconclusive.
   const limit = valid(lane?.limit) ? lane.limit : known ? (capable ? saved : 1) : null;

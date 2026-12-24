@@ -1,0 +1,27 @@
+{
+  "version": "2.13.0",
+  "desktop": {
+    "home": ".dsh",
+    "state": "Library/Application Support/XiaoluoRoom",
+    "profile": "profiles/desktop",
+    "releases": "xiaoluo-releases",
+    "imVersion": "5.14"
+  },
+  "sqlite": {
+    "busyMs": 1000,
+    "cacheKiB": 512,
+    "checkpointPages": 128
+  },
+  "mysql": {
+    "connectMs": 10000,
+    "keepAlive": true
+  },
+  "timing": {
+    "sweepMs": 30000,
+    "managerFreshMs": 155000,
+    "upgradeWaitMs": 1800000,
+    "installMs": 600000,
+    "firstPollMs": 250,
+    "updatePollMs": 2000
+  }
+}

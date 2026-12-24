@@ -1,3 +1,4 @@
+import {protocol} from './features.mjs';
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
 import { checkRelease } from './release.mjs';
 import { workerVersion } from './protocol.mjs';
@@ -27,7 +28,7 @@ export function placement(goal) {
 }
 export function describe(state, resources=false) {
   const {online,worker,capacity:c,jobs,dispatch}=state;
-  const mac=!state.paired?'Mac 未配对':!online?'Mac 最近未联系':worker?.protocol===3?
+  const mac=!state.paired?'Mac 未配对':!online?'Mac 最近未联系':worker?.protocol===protocol?
     'Mac 接收器 '+worker.version+' · '+(worker.executorReady?'执行器自检通过':'执行器未就绪'):'Mac 最近有联系，执行器状态未知';
   const label={running:'已领取',queued:'排队中',unknown:'执行待核对',expired:'已过期',paused:'已暂停',ready:'等待投递',sending:'投递中',done:'已投递',cancelled:'已关闭'};
   const list=jobs.filter(j=>!j.diagnostic).sort((a,b)=>b.updated-a.updated);

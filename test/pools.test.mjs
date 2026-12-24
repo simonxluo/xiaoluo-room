@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,readdir,rm,realpath} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,readdir,rm,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -19,7 +19,11 @@ async function until(fn) {
 async function setup(t,opts={}) {
   const dir=await realpath(await mkdtemp(join(tmpdir(),'pools-')));
   const sent=[];
-  const room=host({db:join(dir,'isolated.sqlite'),root:dir,waitMs:0,principal:()=> 'single-owner',
+  // Server settings live next to the queue. Keep the receiver's JSON
+  // journal checks independent of files owned by the server.
+  const queue=join(dir,'queue');
+  await mkdir(queue,{mode:0o700});
+  const room=host({db:join(queue,'isolated.sqlite'),root:dir,waitMs:0,principal:()=> 'single-owner',
     capacity:()=>({pauseBackground:false}),send:async m=>{sent.push(m);return 'ok'},...opts});
   t.after(async()=>{room.close();await rm(dir,{recursive:true,force:true})});
   const key=await init(dir);

@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import {openDatabase} from './database.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -10,7 +10,7 @@ export function enroll(q,path) {
   requireThat(!q.setting('room-source') && !existsSync(path),'already enrolled');
   const epoch=randomUUID();
   closeSync(openSync(path,'wx',0o600));
-  const guard=new DatabaseSync(path);
+  const guard=openDatabase(path,'witness');
   try {
     guard.exec(`CREATE TABLE witness(source TEXT PRIMARY KEY, mark INTEGER NOT NULL, sync_high INTEGER NOT NULL);
       CREATE TABLE hours(hour INTEGER PRIMARY KEY, batch TEXT NOT NULL);`);
@@ -75,8 +75,7 @@ export function track(q) {
 export function witness(q,path) {
   const source=q.setting('room-source');
   requireThat(source && path && existsSync(path),'enroll offline or reconcile restored queue');
-  const db=new DatabaseSync(resolve(path));
-  db.exec('PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL');
+  const db=openDatabase(resolve(path),'witness');
   const read=()=>db.prepare('SELECT mark,sync_high FROM witness WHERE source=?').get(source);
   const high=()=>q.one("SELECT seq FROM sqlite_sequence WHERE name='room_changes'")?.seq||0;
   function check(){
@@ -90,9 +89,9 @@ export function witness(q,path) {
     // A separate, nonblocking SQLite lock per command also covers manual
     // invocations. No queue or witness write transaction spans network I/O.
     async single(command,work){
-      const lock=new DatabaseSync(resolve(path)+'.'+command+'.lock');
+      const lock=openDatabase(resolve(path)+'.'+command+'.lock','lock');
       try{
-        try{lock.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');}
+        try{lock.exec('BEGIN IMMEDIATE');}
         catch(e){if(e.errcode===5)return 'busy';throw e;}
         return await work();
       }finally{lock.close();}
@@ -114,7 +113,7 @@ export function witness(q,path) {
 // baseline. Keep all old evidence, and retire every executable old step.
 export function quarantine(q,path,expected,now=Date.now()) {
   requireThat(expected && expected===q.setting('room-source') && existsSync(path),'source mismatch');
-  const g=new DatabaseSync(path);
+  const g=openDatabase(path,'witness');
   const next=randomUUID();
   try {
     q.tx(()=>{

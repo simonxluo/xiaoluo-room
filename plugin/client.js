@@ -112,19 +112,12 @@ window.__ModuleLoader__.load({
           return result.value
         }
 
-        function Room({ useTabInfo }) {
-          const { tab } = useTabInfo()
+        // The DSH loader accepts one factory. Keep the transport, timing and
+        // React views separate inside it, without additional network requests.
+        function useRoomStatus(tab, revision) {
           const [data, setData] = useState(null)
           const [stale, setStale] = useState(false)
-          const [draft, setDraft] = useState('')
-          const [busy, setBusy] = useState('')
-          const [notice, setNotice] = useState('')
-          const [revision, refresh] = useState(0)
-          const log = useRef(null)
           const lastRevision = useRef(null)
-          const pinned = useRef(true)
-          const active = useRef(null)
-          useEffect(() => () => active.current?.abort(), [])
           useEffect(() => {
             if (!tab.visible) return
             let timer, current
@@ -153,10 +146,18 @@ window.__ModuleLoader__.load({
             }
           }, [tab.visible, tab.signal, revision])
 
-          const messages = data?.messages || []
-          useLayoutEffect(() => {
-            if (tab.visible && pinned.current) log.current.scrollTop = log.current.scrollHeight
-          }, [messages.at(-1)?.id, tab.visible])
+          return { data, stale }
+        }
+
+        function useRoomActions(tab) {
+          const [draft, setDraft] = useState('')
+          const [busy, setBusy] = useState('')
+          const [notice, setNotice] = useState('')
+          const [revision, refresh] = useState(0)
+          const { data, stale } = useRoomStatus(tab, revision)
+          const pinned = useRef(true)
+          const active = useRef(null)
+          useEffect(() => () => active.current?.abort(), [])
           const online = data?.state === 'online' && !stale
           const wakeEnabled = online && data?.waking && !data.manual && !data.pausedUntil
           const text = draft.trim()
@@ -183,8 +184,12 @@ window.__ModuleLoader__.load({
             }
           }
           const state = stale ? 'unknown' : data?.state || 'loading'
-          return h('section', { className: 'xlr', 'aria-label': t('title') }, h('style', null, css),
-            h('header', null,
+          return { data, stale, state, online, wakeEnabled, busy, notice, run, pinned,
+            draft, setDraft, tooLong, over, canSend }
+        }
+
+        function Status({ data, stale, state, online, wakeEnabled, busy, notice, run }) {
+          return h('header', null,
               h('div', { className: 'xlr-row' },
                 h('strong', { role: 'status' }, h('i', { 'data-state': state }), t(state)),
                 h('button', { type: 'button', disabled: !!busy, onClick: () => run('probe') }, t(busy === 'probe' ? 'probing' : 'probe'))),
@@ -211,14 +216,24 @@ window.__ModuleLoader__.load({
               h('small', null, data?.policy?.assistantReplies===false?t('disabled'):[t(wakeEnabled&&data?.policy?.mentions!==false?'invitations':'policy'),data?.groupWake&&wakeEnabled&&data?.policy?.groupNotices?t('groups'):'',t('pause'),data?.policy?.pauseMinutes??5,t('unit')].join(' ')),
               stale && h('p', { role: 'alert', className: 'xlr-error' }, t('unavailable')),
               notice && notice !== 'error' && h('p', { role: 'status', className: notice !== 'success' ? 'xlr-error' : '' }, t(notice)),
-              (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') })),
-            h('h3', null, t('messages')),
-            h('div', { className: 'xlr-log', ref: log, role: 'log', tabIndex: 0, 'aria-label': t('messages'),
+              (busy || (!data && !stale)) && h('progress', { 'aria-label': t(busy === 'send' ? 'sending' : busy ? 'probing' : 'loading') }))
+        }
+
+        function Messages({ data, state, pinned, visible }) {
+          const log = useRef(null)
+          const messages = data?.messages || []
+          useLayoutEffect(() => {
+            if (visible && pinned.current) log.current.scrollTop = log.current.scrollHeight
+          }, [messages.at(-1)?.id, visible])
+          return h('div', { className: 'xlr-log', ref: log, role: 'log', tabIndex: 0, 'aria-label': t('messages'),
               onScroll: e => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 32 } },
               messages.length ? messages.map(m => h('article', { key: m.id, 'data-self': m.who === data.role },
                 h('div', { className: 'xlr-row' }, h('b', { dir: 'auto' }, m.who), h('time', null, clock(m.t))),
-                h('p', { dir: 'auto' }, m.text))) : h('div', { className: 'xlr-empty' }, data ? t('empty') : t(state))),
-            h('footer', null,
+                h('p', { dir: 'auto' }, m.text))) : h('div', { className: 'xlr-empty' }, data ? t('empty') : t(state)))
+        }
+
+        function Composer({ online, busy, notice, run, draft, setDraft, tooLong, over, canSend }) {
+          return h('footer', null,
               h('textarea', { rows: 2, value: draft, 'aria-label': t('placeholder'), placeholder: t(online ? 'placeholder' : 'waiting'),
                 onChange: e => setDraft(e.target.value), onKeyDown: e => {
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
@@ -229,7 +244,17 @@ window.__ModuleLoader__.load({
                 h('small', { role: 'status', className: over || notice === 'error' ? 'xlr-error' : '' },
                   over ? t(tooLong?'legacyOver':'over') : notice === 'error' ? t('error') : online ? '⌘ / Ctrl + Enter' : t('waiting')),
                 h('button', { type: 'button', className: 'xlr-send', disabled: !canSend, onClick: () => run('send') },
-                  t(busy === 'send' ? 'sending' : 'send')))))
+                  t(busy === 'send' ? 'sending' : 'send'))))
+        }
+
+        function Room({ useTabInfo }) {
+          const { tab } = useTabInfo()
+          const model = useRoomActions(tab)
+          return h('section', { className: 'xlr', 'aria-label': t('title') }, h('style', null, css),
+            h(Status, model),
+            h('h3', null, t('messages')),
+            h(Messages, { ...model, visible: tab.visible }),
+            h(Composer, model))
         }
       },
     }

@@ -1,8 +1,9 @@
+import {env} from '../src/env.mjs';
 import {hash,requireThat} from '../src/queue.mjs';
 
 export async function connect(config) {
   const {default:mysql}=await import('mysql2/promise');
-  return mysql.createConnection({...config,multipleStatements:false,enableKeepAlive:true,connectTimeout:10000,charset:'utf8mb4'});
+  return mysql.createConnection({...config,...env.mysql});
 }
 
 // Each authenticated Room has a dedicated MySQL schema. Generations never share

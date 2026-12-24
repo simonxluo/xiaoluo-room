@@ -1,3 +1,4 @@
+import {protocol,approvalVersion} from './features.mjs';
 import {approvalRepository} from './approval-repository.mjs';
 import {eligibleEdit} from './edit-scope.mjs';
 import { posix } from 'node:path';
@@ -16,7 +17,7 @@ export const extendedApprovalWindow = 900000;
 // Starts on first delivery, never on submission or an idempotent poll.
 const receiptWindow = 60000;
 const due = row=>row.receiptDeadline??row.deadline;
-export const approvalVersion = 1;
+export {approvalVersion};
 export const detailLimit=96*1024, partSize=12*1024;
 const hiddenReasons=['unverified','oversize','protected','invalid'];
 
@@ -70,7 +71,7 @@ export function displayable(tool,args,limit=3000) {
 }
 
 // Approval authority and native callbacks are always in-memory only.
-export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,automationSince=0,onWait}) {
+export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automationSince=0,onWait}) {
   const lanes=new Map();
   let closed=false;
   const db=approvalRepository(q,ownerReview);
@@ -88,12 +89,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
     const latest=Math.max(now,...waiting.map(due));
     const credit=waiting.length ? Math.max(0,latest-lane.waitStart) : 0;
     const expires=Math.min(lane.expires,lane.base+credit);
-    q.run("UPDATE jobs SET expires=? WHERE id=? AND step=? AND state='running' AND expires>?",
-      expires,lane.id,lane.step,now);
-    // A lost approval/end can race a terminal handoff. Do not transfer unused
-    // reservation into the next step's execution allowance.
-    if (!lane.pending.size) q.run("UPDATE jobs SET expires=min(expires,?) WHERE id=? AND step=? AND state='queued'",
-      expires,lane.id,lane.step+1);
+    q.jobs.reschedule(lane,expires,now,!lane.pending.size);
   }
   // A task grant belongs only to this in-memory execution lane. The signed
   // receiver still consumes one decision for one native DSH callback.
@@ -170,8 +166,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
     if (!lane || lanes.get(lane.id)!==lane || !lanes.delete(lane.id)) return;
     lane.uploads.clear();
     revoke(lane);
-    const cancelled=lane.pending.size && q.one(`SELECT 1 FROM jobs
-      WHERE id=? AND step=? AND target=? AND state='cancelled'`,lane.id,lane.step,lane.target);
+    const cancelled=lane.pending.size && q.jobs.cancelled(lane.id,lane.step,lane.target);
     // The task may finish or be cancelled before the next sweep. Close
     // already overdue callbacks at their own deadlines in the same order.
     const now=q.now();
@@ -184,8 +179,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
   }
   function live(lane) {
     if (!lane || lanes.get(lane.id)!==lane) return false;
-    const j=q.one("SELECT 1 FROM jobs WHERE id=? AND step=? AND target=? AND diagnostic=0 AND state='running' AND expires>?",
-      lane.id,lane.step,lane.target,q.now());
+    const j=q.jobs.live(lane);
     if (!j) stop(lane);
     return !!j;
   }
@@ -232,7 +226,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
     // Same provider UUID on a single transport retry. Never queue another prompt
     // for an accepted, expired or already answered request.
     for (let i=0; i<2; i++) {
-      if (i) await delay(q.options().reminderRetrySeconds*1000||retryMs,undefined,{ref:false});
+      if (i) await delay(retryMs??q.options().reminderRetrySeconds*1000,undefined,{ref:false});
       if (!needed()) {
         if (!pending.has(key) || row.choice || q.now()>=deadline) record('skipped');
         return;
@@ -361,10 +355,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
       // A grant may preselect a parallel operation solely to suppress a
       // reminder. Don't attribute a local response to an unpolled grant.
       const until=Math.min(now+receiptWindow,row.deadline);
-      q.tx(()=>{
-        if (row.choice==='allowed-once' && (row.decision==='auto'||row.decision==='full')) recordDecision(row,row.decision);
-        db.delivered(until,key);
-      });
+      const automaticChoice=row.choice==='allowed-once' && ['auto','full'].includes(row.decision);
+      db.delivered(until,key,automaticChoice?row.decision:null);
       row.receiptDeadline=until;
       row.delivered=true;
       reschedule(lane,now);
@@ -401,7 +393,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,autom
   function device(data) {
     const lane=lanes.get(data?.id);
     requireThat(exact(data,['id','step','op','protocol','lease','request']) && lane?.target==='mac' && lane.id===data.id &&
-      lane.step===data.step && lane.lease===data.lease && data.op==='approval' && data.protocol===3);
+      lane.step===data.step && lane.lease===data.lease && data.op==='approval' && data.protocol===protocol);
     return exchange(lane,data.request);
   }
   function decide(data) {

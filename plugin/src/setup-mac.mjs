@@ -1,6 +1,6 @@
 import { access, readFile, realpath, writeFile, mkdir } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
-import { homedir } from 'node:os';
+import {env} from './env.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { init } from './mac.mjs';
@@ -19,7 +19,7 @@ export async function setup({ endpoint, root, workspace, im, state }) {
   const client = join(await realpath(im),'src/channels/shared/harness-client.mjs');
   const adapter = join(await realpath(im),'plugin-src/host/harness-connection.mjs');
   const pkg = JSON.parse(await readFile(join(im,'package.json'),'utf8'));
-  requireThat(pkg.name === '@xmanrui/dsh-im' && /^5\.14\./.test(pkg.version),'expected dsh-im 5.14.x');
+  requireThat(pkg.name === '@xmanrui/dsh-im' && pkg.version?.startsWith(env.imVersion+'.'),'expected dsh-im '+env.imVersion+'.x');
   requireThat(typeof (await import(pathToFileURL(client))).HarnessClient === 'function');
   requireThat(typeof (await import(pathToFileURL(adapter))).harnessConnection === 'function');
   const identity = await init(local);
@@ -34,9 +34,9 @@ export async function setup({ endpoint, root, workspace, im, state }) {
   return {...identity,overlay};
 }
 if (import.meta.main) {
-  const [endpoint,root,workspace=process.cwd(),im=join(process.env.DSH_HOME||join(homedir(),'.dsh'),'profiles/web/node_modules/@xmanrui/dsh-im')] = process.argv.slice(2);
+  const [endpoint,root,workspace=process.cwd(),im=join(env.paths.dshHome,'profiles/web/node_modules/@xmanrui/dsh-im')] = process.argv.slice(2);
   requireThat(endpoint && root,'usage: node src/setup-mac.mjs HTTPS_PANEL/ SHARED_MEDIA [WORKSPACE] [DSH_IM_DIR]');
-  const state = join(homedir(),'Library','Application Support','XiaoluoRoom');
+  const state = env.paths.state;
   const result = await setup({endpoint,root,workspace,im,state});
   console.log('配对公钥',result.publicKey,'\n指纹',result.fingerprint,'\n在原 DSH 启动命令的 profile 参数后添加 --patch',JSON.stringify(result.overlay));
   for (const bin of ['ffmpeg','ffprobe']) {

@@ -1,9 +1,10 @@
+import {protocol as wireVersion,approvalVersion} from './features.mjs';
 import { binaryTransport,materialize,spool } from './file-mac.mjs';
 import { progressBuffer } from './progress.mjs';
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { readFile, writeFile, mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import {openDatabase} from './database.mjs';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './utils.mjs';
@@ -115,7 +116,7 @@ export async function once(opts) {
   syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
   if (!job?.diagnostic) await sync;
-  if (protocol===3 && reply.approvalCapabilities===1) {
+  if (protocol===wireVersion && reply.approvalCapabilities===1) {
     const capabilities=receiverApprovals(mode,opts.approvalMode);
     // Old hosts require the original poll/claim vocabulary. Only reply to
     // an explicit capability offer. Idle polls report changes just once.
@@ -125,7 +126,7 @@ export async function once(opts) {
   }
   // A new Desktop receiver must complete a real authenticated round trip
   // before its local installer commits. No job is claimed for this check.
-  if (available && protocol===3 && mode==='host') await opts.onReady?.();
+  if (available && protocol===wireVersion && mode==='host') await opts.onReady?.();
   if (!job) return false;
   if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
     // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
@@ -133,10 +134,10 @@ export async function once(opts) {
     return false;
   }
   if (opts.pool && job.diagnostic)
-    return opts.pool.diagnostic(()=>execute(opts,job,protocol===3));
-  if (opts.pool && mode==='host' && protocol===3)
+    return opts.pool.diagnostic(()=>execute(opts,job,protocol===wireVersion));
+  if (opts.pool && mode==='host' && protocol===wireVersion)
     return opts.pool.accept(reply.workers,accepted=>execute(opts,job,true,accepted),!!job.quick);
-  return execute(opts,job,protocol===3);
+  return execute(opts,job,protocol===wireVersion);
 }
 
 async function execute(opts,job,modern,accepted) {
@@ -146,7 +147,7 @@ async function execute(opts,job,modern,accepted) {
     job.target==='mac' && Number.isSafeInteger(job.expires) && job.expires>Date.now());
   const path=join(state,id+'-'+step+'.json');
   const journal=phase=>save(path,{id,step,phase,expires:job.expires});
-  const wrap=data=>({...data,id,step,...(modern?{protocol:3}:{})});
+  const wrap=data=>({...data,id,step,...(modern?{protocol:wireVersion}:{})});
   const event=data=>call(wrap(data));
   await requireNoReport(state,job);
   const mark=call.binding && !job.diagnostic?hash(JSON.stringify([call.binding,id,step])):null;
@@ -160,7 +161,7 @@ async function execute(opts,job,modern,accepted) {
   const root=direct?spool(state):claimed.mediaLayout==='agent-room-media' && opts.workspace && opts.root &&
     resolve(opts.workspace)===resolve(opts.root,'agent') ? resolve(opts.workspace,'room-media') : opts.root;
   accepted?.();
-  const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
+  const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===approvalVersion &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
     (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
   // Only an explicit offer on this claim can extend the local timer. A 2.3.0
@@ -201,7 +202,7 @@ async function execute(opts,job,modern,accepted) {
       void opts.settings?.sync(r);
       if (r.active===false) cancel.abort();
       else void buffer.flush();
-      if (!checking && r.protocol===3 && r.probe?.diagnostic && r.probe.id!==id) {
+      if (!checking && r.protocol===wireVersion && r.probe?.diagnostic && r.probe.id!==id) {
         checking=true;
         const run=()=>execute(opts,r.probe,true);
         void (opts.pool?opts.pool.diagnostic(run):run()).catch(()=>{}).finally(()=>{checking=false});
@@ -285,7 +286,7 @@ async function execute(opts,job,modern,accepted) {
     if (!modern && ['failed','needs_input','needs_approval'].includes(result.op)) {
       result={op:'finish',text:'未完成，请核对。'+result.text};
     }
-    checked({id,step,protocol:3,op:result.op,text:result.text,artifact:result.artifact});
+    checked({id,step,protocol:wireVersion,op:result.op,text:result.text,artifact:result.artifact});
     transfer=direct && !!result.artifact;
   } catch (err) {
     await journal('uncertain').catch(()=>{});
@@ -337,7 +338,7 @@ function localHarness(config,connection) {
 export async function listen(config,signal,connection,onReady) {
   const key=await privateKey(config.state);
   // An OS-managed lock dies with the receiver. A stale PID file cannot prevent reconnect.
-  const lock=new DatabaseSync(join(config.state,'receiver.sqlite'));
+  const lock=openDatabase(join(config.state,'receiver.sqlite'),'lock');
   try {
     // A legacy receiver releases this SQLite lock asynchronously on HMR.
     // Never block the event loop that still has to finish its disposal.
@@ -359,8 +360,8 @@ async function receive(config,signal,connection,key,onReady) {
   const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
-  const ledger=new DatabaseSync(join(state,'executed.sqlite'));
-  ledger.exec('PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS executed(mark TEXT PRIMARY KEY,at INTEGER) WITHOUT ROWID');
+  const ledger=openDatabase(join(state,'executed.sqlite'),'ledger');
+  ledger.exec('CREATE TABLE IF NOT EXISTS executed(mark TEXT PRIMARY KEY,at INTEGER) WITHOUT ROWID');
   try{await pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger});}
   finally{ledger.close();}
 }

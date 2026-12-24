@@ -1,7 +1,7 @@
+import {env} from '../plugin/src/env.mjs'
 // One-shot Desktop migration. No server, incoming command listener or scheduled restart.
 import {existsSync,lstatSync,realpathSync,readFileSync,writeFileSync,renameSync,
   readdirSync,unlinkSync,chmodSync,mkdirSync,mkdtempSync,openSync,closeSync} from 'node:fs'
-import {homedir} from 'node:os'
 import {dirname,join,resolve,isAbsolute} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {randomBytes} from 'node:crypto'
@@ -190,9 +190,9 @@ export function freshTarget(profile,source) {
 async function main(args) {
   process.umask(0o077)
   check(process.platform==='darwin' && process.getuid()!==0,'run as the macOS Desktop user')
-  const home=homedir(),base=resolve(process.env.DSH_HOME||join(home,'.dsh'))
+  const base=env.paths.dshHome
   const profile=join(base,'profiles','desktop')
-  const state=join(home,'Library','Application Support','XiaoluoRoom')
+  const state=env.paths.state
   const root=dirname(dirname(self)), entry=join(root,'plugin','src','plugin.mjs')
   for(const dir of [base,profile,root])local(dir,true)
   if(args.length===1 && args[0]==='--fresh') {
@@ -207,7 +207,7 @@ async function main(args) {
   local(state,true)
   check(!(lstatSync(state).mode&0o077),'pairing directory must be private')
   if(args.length===1&&args[0]==='--enable-manager'){
-    check(base===join(home,'.dsh'),'default Desktop home required')
+    check(base===env.paths.defaultHome,'default Desktop home required')
     return (await import('./manager.mjs')).manager(args[0])
   }
   const [action,job]=args

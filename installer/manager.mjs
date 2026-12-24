@@ -1,3 +1,4 @@
+import {env} from '../plugin/src/env.mjs'
 // Standalone, user-enabled macOS version checker. No shell, model, job queue,
 // inbound port, arbitrary URL, plugin name, executable or remote arguments.
 import {execFileSync} from 'node:child_process'
@@ -116,8 +117,8 @@ export async function cycle({call,profile,state,base,inspectLocal=inspect}){
 export async function manager(action){
   process.umask(0o077)
   check(process.platform==='darwin'&&process.getuid()!==0&&Number(process.versions.node.split('.')[0])>=24)
-  const home=homedir(),base=join(home,'.dsh/xiaoluo-releases'),profile=join(home,'.dsh/profiles/desktop')
-  const state=join(home,'Library/Application Support/XiaoluoRoom')
+  const home=homedir(),base=env.paths.releases,profile=env.paths.defaultProfile
+  const state=env.paths.state
   const agents=join(home,'Library/LaunchAgents'),plist=join(agents,label+'.plist'),domain='gui/'+process.getuid()
   const control=(...args)=>execFileSync('/bin/launchctl',args,{stdio:'ignore',timeout:15000})
   const pin=join(root,'paired.binding')
