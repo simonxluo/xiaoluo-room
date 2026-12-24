@@ -29,7 +29,7 @@ export async function digest(stream) {
   return h.digest('hex');
 }
 // The mount and its parent must be managed by the operator. Files are flat, never user paths.
-export async function verified(root, id, f) {
+async function checkedFile(root, id, f, full) {
   requireThat(await realpath(root) === resolve(root));
   const dir = await open(root, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
   let h;
@@ -42,14 +42,60 @@ export async function verified(root, id, f) {
   try {
     const st = await h.stat();
     requireThat(st.isFile() && st.size === f.size && st.nlink === 1);
-    requireThat(await digest(h.createReadStream({ autoClose:false, start:0 })) === f.sha, 'checksum mismatch');
+    if(full)requireThat(await digest(h.createReadStream({ autoClose:false, start:0 })) === f.sha, 'checksum mismatch');
     return h;
   } catch (err) { await h.close(); throw err; }
 }
-export async function download(root, job, res, method = 'GET', days=7) {
+export const verified=(root,id,f)=>checkedFile(root,id,f,true);
+// Only private SSD assets verified at commit use a metadata-only preflight.
+export const preflight=(root,id,f)=>checkedFile(root,id,f,false);
+export function bandwidth(bytesPerSecond=375000) {
+  // Reserve at most one 64 KiB slice ahead. Feishu's bounded upload has
+  // priority over bulk downloads and cannot time out behind a movie.
+  const fast=[],bulk=[];
+  let timer;
+  function release(){
+    timer=null;
+    while(fast.length || bulk.length){
+      const request=(fast.length?fast:bulk).shift();
+      request.signal?.removeEventListener('abort',request.abort);
+      request.resolve();
+      if(request.signal?.aborted)continue;
+      timer=setTimeout(release,Math.ceil(1000*request.bytes/bytesPerSecond));
+      if(!fast.length && !bulk.length)timer.unref();
+      break;
+    }
+  }
+  return async function* paced(stream,priority=false,signal){
+    for await(const b of stream){
+      for(let i=0;i<b.length;i+=65536){
+        const part=b.subarray(i,i+65536);
+        signal?.throwIfAborted();
+        await new Promise(resolve=>{
+          const queue=priority?fast:bulk;
+          const request={resolve,bytes:part.length,signal,abort(){
+            const index=queue.indexOf(request);
+            if(index!==-1)queue.splice(index,1);
+            resolve();
+          }};
+          signal?.addEventListener('abort',request.abort,{once:true});
+          queue.push(request);
+          if(timer)timer.ref();
+          else release();
+        });
+        signal?.throwIfAborted();
+        yield part;
+      }
+    }
+  };
+}
+export async function download(root, job, res, method = 'GET', days=7, pace=s=>s, local=false) {
   requireThat(job?.state === 'done' && job.result && job.updated > Date.now() - days * 86400000);
   const f = validate(JSON.parse(job.result).artifact).original;
-  const h = await verified(root, job.id, f);
+  const h = await (local?preflight:verified)(root, job.id, f);
+  const stop=new AbortController();
+  const abort=()=>stop.abort();
+  res.once?.('close',abort);
   try {
     res.writeHead(200, {
       'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
@@ -58,6 +104,6 @@ export async function download(root, job, res, method = 'GET', days=7) {
       'X-Accel-Buffering':'no'
     });
     if (method === 'HEAD') res.end();
-    else await pipeline(h.createReadStream({start:0,autoClose:false}), res);
-  } finally { await h.close(); }
+    else await pipeline(pace(h.createReadStream({start:0,autoClose:false}),false,stop.signal), res);
+  } finally { res.off?.('close',abort);await h.close(); }
 }

@@ -34,7 +34,7 @@ export async function bindServer(ctx, bridge) {
   ctx.effect(()=>{
     const room = host(options)
     try {
-      const detach = bridge.attach({room,command})
+      const detach = bridge.attach({room,command,...(room.handleFile?{handleFile:room.handleFile}:{}),...(room.chat?{handleChat:room.chat}:{})})
       if(typeof detach !== 'function') throw Error('Room bridge must provide cleanup')
       return async()=>{try{await detach()}finally{room.close()}}
     } catch(error) { room.close(); throw error }

@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { permittedText } from './privacy.mjs';
 import { randomUUID } from 'node:crypto';
-import { limit, validate, verified } from './files.mjs';
+import { limit, validate, verified, preflight } from './files.mjs';
 import { requireThat } from './queue.mjs';
 
 // Use one non-redirecting stream; never read a movie into a multipart Buffer.
@@ -42,7 +42,7 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
       async function* body() { yield start; yield* stream; yield end; }
       const res = await api('im/v1/'+(image?'images':'files'),{
         headers:{ ...headers, 'Content-Type':'multipart/form-data; boundary='+boundary,
-          'Content-Length':String(start.length+f.size+end.length) }, duplex:'half',body:body()
+          'Content-Length':String(start.length+f.size+end.length) }, duplex:'half',body:body(),signal:AbortSignal.timeout(150000)
       });
       const key = image ? 'image_key' : 'file_key';
       requireThat(!!res.data?.[key]);
@@ -74,21 +74,22 @@ async function visibleFile(root,id,file) {
     catch(err) {if(err.code!=='ENOENT' || ms===2500) throw err;}
   }
 }
-export async function deliver(job, { root, link, send, days=7 }) {
+export async function deliver(job, { root, link, send, days=7, local=false, pace=s=>s }) {
   const { text, artifact } = JSON.parse(job.result);
   const id = job.id;
   permittedText(text);
   if (!artifact) return send({id,msg_type:'text',content:{text}});
   const { original, preview } = validate(artifact);
   const f = preview || original;
+  const read=local?verified:visibleFile;
   const href = new URL('files/'+id, link);
   requireThat(href.protocol === 'https:');
   if (preview || f.size > limit(f.ext)) {
-    const h = await visibleFile(root,id,original);
+    const h = await (local?preflight:read)(root,id,original);
     await h.close();
   }
   if (f.size > limit(f.ext)) return send({id,msg_type:'text',content:{text:text+'\n下载原件（仅本人，'+days+' 天内有效） '+href.href}});
-  const h = await visibleFile(root,id,f);
+  const h = await read(root,id,f);
   try {
     const image = limit(f.ext) < 10000000;
     const post = !!preview || f.ext === 'mp4' || image;
@@ -100,6 +101,6 @@ export async function deliver(job, { root, link, send, days=7 }) {
       message = post ? {zh_cn:{title:'',content:rows}} : {file_key:key};
     };
     return await send({id, msg_type:post?'post':'file',content,
-      upload:{f,image,stream:h.createReadStream({start:0,autoClose:false})}});
+      upload:{f,image,stream:pace(h.createReadStream({start:0,autoClose:false}),true)}});
   } finally { await h.close(); }
 }

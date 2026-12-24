@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 (cd installer && npm ci --ignore-scripts --no-audit --no-fund)
+(cd maintenance && npm ci --ignore-scripts --no-audit --no-fund)
+for source in maintenance/*.mjs; do node --check "$source"; done
+node --test maintenance/transport.test.mjs
 bash -n install.sh
 node --test test/*.test.mjs
 (

@@ -1,0 +1,13 @@
+[Unit]
+Description=Room sync maintenance
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=room
+UMask=0077
+EnvironmentFile=/etc/xiaoluo-room/maintenance.env
+WorkingDirectory=/opt/xiaoluo-room
+ExecStart=/usr/bin/flock -n /var/lib/xiaoluo-room/sync.lock /usr/bin/node maintenance/room-maint.mjs sync
+TimeoutStartSec=14min
+Nice=10

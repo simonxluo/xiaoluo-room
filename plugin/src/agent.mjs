@@ -28,6 +28,7 @@ export function instruction(job, out, review = false) {
     ] : []),
     job.trackJobs ? '保留原生标准错误和退出码供 DSH 判断沙箱状态。长命令使用 DSH 原生 run_in_background，勿用 nohup 或自行脱离会话。核验退出状态和产物后再完成。仍在运行时可以单独返回 {"op":"progress","text":"后台作业运行中"}，不要重启同一作业。' : '等待后台作业结束并核验产物，再给出最终结果。',
     out ? '需要发文件时把一个最终文件独立复制到 '+out+'，完成时添加 filename 字段，只填文件名。' : '需要交付 Mac 文件时请交接给 Mac。',
+    ...(job.inputs?.length?['当前任务获准的本地输入副本为 '+JSON.stringify(job.inputs)+'。修改时另存新文件。']:[]),
     task
   ].join('\n');
 }

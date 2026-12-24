@@ -1,0 +1,1 @@
+{"name":"xiaoluo-room-maintenance","type":"module","private":true,"dependencies":{"cos-nodejs-sdk-v5":"^3.0.0","mysql2":"^3.27.0"}}

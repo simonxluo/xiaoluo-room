@@ -1,0 +1,13 @@
+[Unit]
+Description=Room archive maintenance
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=room
+UMask=0077
+EnvironmentFile=/etc/xiaoluo-room/maintenance.env
+WorkingDirectory=/opt/xiaoluo-room
+ExecStart=/usr/bin/flock -n /var/lib/xiaoluo-room/archive.lock /usr/bin/node maintenance/room-maint.mjs archive
+TimeoutStartSec=65min
+Nice=10

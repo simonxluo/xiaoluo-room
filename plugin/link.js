@@ -36,6 +36,7 @@ export function createLink(config) {
   }
   const saved=checkpoint(config.stateDir,url,role)
   let cursor=url?saved.read():0, persisted=false, dirty=false, saveTimer, gap=null, problem=null
+  let stableNonce=false
   let protocol=legacy?'sse/1':'ws/1', messages=[], revision=randomUUID()
   const pending=new Map()
   // Observers fire only for live peer frames after the handshake: staged replay, history
@@ -125,6 +126,7 @@ export function createLink(config) {
             if(frame.hello===true){
               if(handshake) return fail()
               handshake=true
+              stableNonce=frame.stableNonce===true
               if(cursor && stage.first>cursor+1){
                 watch(75000)
                 cancelBackfill=backfill(url,cursor,(history,reason)=>{
@@ -213,7 +215,7 @@ export function createLink(config) {
       pending.set(nonce,{finish,ack:m=>finish(m.text===text,m)})
       try{
         if(legacy){
-          child=request(url,'messages',JSON.stringify({who:role,text}))
+          child=request(url,'messages',JSON.stringify({who:role,text,...(stableNonce?{nonce}:{})}))
           let buf=''
           child.stdout.setEncoding('utf8').on('data',d=>{if(buf.length<65536)buf+=d})
           child.on('error',()=>finish(false)).on('close',code=>{

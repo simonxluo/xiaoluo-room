@@ -119,7 +119,7 @@ export class Queue {
     if (!this.one("SELECT sql FROM sqlite_master WHERE type='index' AND name='occupied'").sql.includes('diagnostic=1'))
       this.db.exec("DROP INDEX occupied; CREATE UNIQUE INDEX occupied ON jobs(target,diagnostic) WHERE state='running' AND diagnostic=1");
   }
-  close() { this.db.close(); }
+  close() { this.guard?.close(); this.db.close(); }
   run(sql, ...values) { return this.db.prepare(sql).run(...values).changes; }
   one(sql, ...values) { return this.db.prepare(sql).get(...values); }
   tx(fn) {
@@ -298,7 +298,7 @@ export class Queue {
       Object.hasOwn(outcomes,data.op)));
     return this.#apply(target, data, true);
   }
-  #apply(target, { id, step, op, text, artifact, lane = 'any' }, record) {
+  #apply(target, { id, step, op, text, artifact, lane = 'any', fileV1 }, record) {
     requireThat(device(target) && Number.isSafeInteger(step));
     return this.tx(() => {
       const j = this.get(id), now = this.now();
@@ -345,7 +345,9 @@ export class Queue {
       requireThat(j.target === target && j.step === step && now < j.expires, 'stale');
       if (op === 'claim') {
         requireThat(j.state === 'queued' && this.offer(target,lane)?.id === id, 'unavailable');
+        if(fileV1)this.files.bind(id,step);
         this.run("UPDATE jobs SET state='running',updated=?,progress='' WHERE id=?", now, id);
+        if(!j.diagnostic)this.guard?.beforeAction();
       } else {
         requireThat(j.state === 'running', 'not running');
         if (outcome) {
@@ -367,6 +369,7 @@ export class Queue {
               state='queued',progress='',updated=? WHERE id=?`, next, text, now, id);
           }
         } else if (op === 'finish') {
+          if(artifact)this.files?.publish(id,step,artifact);
           this.run("UPDATE jobs SET state=?,result=?,progress='',updated=? WHERE id=?",
             j.diagnostic ? 'done' : 'ready', result, now, id);
         } else if (op === 'uncertain') {
@@ -427,13 +430,15 @@ export class Queue {
   #mixedDelivery(j) {
     return j.result && !j.diagnostic && !this.quick(j.id) && reviewRequired(JSON.parse(j.result).text);
   }
-  reserveDelivery() {
+  reserveDelivery(kind='any') {
+    const filter=kind==='any'?'':kind==='file'?" AND json_type(result,'$.artifact') IS NOT NULL":
+      " AND json_type(result,'$.artifact') IS NULL";
     return this.tx(() => {
       const now = this.now();
       let j;
       // A previous host may have staged a mixed answer before the upgrade.
       // Quarantine only unsent results, without rewriting historical receipts.
-      while ((j=this.one("SELECT * FROM jobs WHERE state='ready' AND expires>? ORDER BY updated LIMIT 1", now)) && this.#mixedDelivery(j)) {
+      while ((j=this.one("SELECT * FROM jobs WHERE state='ready' AND expires>?"+filter+" ORDER BY updated LIMIT 1", now)) && this.#mixedDelivery(j)) {
         const {text,artifact}=JSON.parse(j.result);
         const digest=hash(JSON.stringify([j.target,'finish',text,artifact]));
         this.run(`INSERT INTO step_reports(id,step,digest,outcome) VALUES(?,?,?,'needs_review')
@@ -442,6 +447,7 @@ export class Queue {
           reviewReason,text,now,j.id);
       }
       if (j) this.run("UPDATE jobs SET state='sending',updated=? WHERE id=?", now, j.id);
+      if(j)this.guard?.beforeAction();
       return j;
     });
   }

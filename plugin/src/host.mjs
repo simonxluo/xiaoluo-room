@@ -1,10 +1,13 @@
+import {embeddedChat} from './chat.mjs';
+import {track,witness} from './storage.mjs';
+import {fileHost,fileRoute} from './file-host.mjs';
 import { basename, dirname, resolve } from 'node:path';
 import { open, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import {updates,catalog} from './updates.mjs';
 import { Queue, hash, requireThat } from './queue.mjs';
 import { authenticate, publicKey } from './auth.mjs';
-import { download, validate } from './files.mjs';
+import { download, validate, bandwidth } from './files.mjs';
 import { createCapacity } from './capacity.mjs';
 import { poolCapable, protocol, capabilities, runUntil, settingsCapable, settingsVersion, approvalCapable,
   canReportApprovals, checkReceiverApprovals } from './protocol.mjs';
@@ -39,7 +42,7 @@ async function seesProbe(root,id) {
   finally {await file?.close();}
 }
 
-export function host({ releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
+export function host({ storage, releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -48,6 +51,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
   };
   const bound = identity();
   const ready = () => connected() && identity() === bound;
+  const pace=storage?.receive?bandwidth():undefined;
   const q = new Queue(db);
   q.macPaired=()=>!!q.setting('mac');
   try {
@@ -58,6 +62,15 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
         q.set('principal',bound);
       } else requireThat(previous === bound, 'different owner');
     });
+    if(storage || q.setting('room-source')){
+      requireThat(storage?.witness && !q.setting('room-frozen'),'storage configuration required or recovery pending');
+      q.guard=witness(q,storage.witness);
+      if(storage.receive || q.one('SELECT 1 FROM room_claims LIMIT 1'))requireThat(storage.media,'keep media reader through rollback');
+      if(storage.media){
+        requireThat(!root || resolve(root)!==resolve(storage.media),'media must be outside shared mount');
+        q.files=fileHost(q,storage,ready,pace);
+      }
+    }
     q.recover();
   } catch (err) { q.close(); throw err; }
   const access=accessPolicy(q);
@@ -73,7 +86,12 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
         ' 前打开审批页核对操作。'+approvalPage(link)
     }});
   }});
-  let lastPoll = 0, worker, wake, running = 0, closed = false, delivery = false;
+  let lastPoll = 0, worker, wake, running = 0, closed = false;
+  if(storage)track(q);
+  const chat=storage?.chat ? embeddedChat(q,ready) : null;
+  const deliveries=new Set();
+  const roots=id=>q.files?.local(id)?storage.media:root;
+  const cancellation=new Map();
   const online = () => !!lastPoll && Date.now()-lastPoll < options().offlineSeconds*1000;
   const versions=updates(q,catalog(releaseRoot),()=>online()?worker:null);
   q.limit=target=>target==='server'?options().serverWorkers:poolCapable(worker)?options().macWorkers:1;
@@ -110,27 +128,30 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
           running--; signal();
         });
       }
-      if (!delivery) {
-        const job = q.reserveDelivery();
+      for(const lane of storage?.splitDelivery?['text','file']:['any']){
+        if(deliveries.has(lane))continue;
+        const job = q.reserveDelivery(lane);
         if (job) {
-          delivery = true;
-          let stage='preflight';
-          const dispatch=message=>{
-            requireThat(typeof send==='function');
-            // Opaque senders may already have submitted the message on error.
-            stage='message';
-            return send({...message,onStage:next=>{stage=next}});
-          };
-          try {
-            if (JSON.parse(job.result).artifact) q.run('INSERT OR IGNORE INTO file_windows VALUES (?,?)',job.id,options().downloadDays);
-            const receipt = await deliver(job,{root,link,send:dispatch,days:q.fileDays(job.id)});
-            q.settle(job.id,receipt);
-          } catch (err) {
-            const issue=stage==='message'?(err?.providerRejected?'rejected':null):
-              stage==='preflight' && err?.code==='ENOENT'?'missing':stage;
-            q.settle(job.id,null,issue);
-          }
-          finally { delivery = false; signal(); }
+          deliveries.add(lane);
+          void (async()=>{
+            let stage='preflight';
+            const dispatch=message=>{
+              requireThat(typeof send==='function');
+              // Opaque senders may already have submitted the message on error.
+              stage='message';
+              return send({...message,onStage:next=>{stage=next}});
+            };
+            try {
+              if (JSON.parse(job.result).artifact) q.run('INSERT OR IGNORE INTO file_windows VALUES (?,?)',job.id,options().downloadDays);
+              const receipt = await deliver(job,{root:roots(job.id),local:q.files?.local(job.id),pace,link,send:dispatch,days:q.fileDays(job.id)});
+              q.settle(job.id,receipt);
+            } catch (err) {
+              const issue=stage==='message'?(err?.providerRejected?'rejected':null):
+                stage==='preflight' && err?.code==='ENOENT'?'missing':stage;
+              q.settle(job.id,null,issue);
+            }
+            finally { deliveries.delete(lane); signal(); }
+          })().catch(()=>{if(!closed)console.warn('[room] delivery settlement unavailable');});
         }
       }
     } catch { console.warn('[room] queue unavailable'); }
@@ -164,6 +185,12 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
+    if (data?.op==='archived' && q.files) {
+      requireThat(/^[0-9a-f]{32}$/.test(data.id)&&Number.isSafeInteger(data.step));
+      const rows=q.db.prepare(`SELECT role,sha,size,ext,archived FROM room_assets JOIN room_claims USING(id,step)
+        WHERE id=? AND step=? AND device=? AND published IS NOT NULL`).all(data.id,data.step,hash(paired));
+      return {files:rows.filter(a=>a.archived===a.size).map(({role,sha,ext,size})=>({role,sha,ext,size}))};
+    }
     if (data?.op==='desktopUpdate') return versions.exchange(data);
     if (data?.op==='claim') requireThat(!versions.locked());
     if (data?.op==='meeting_ack') {
@@ -203,7 +230,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
     requireThat(data && (['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op)
       || (v3 && terminal.includes(data.op))));
     requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k) ||
-      (v3 && (k==='protocol' || data.op==='claim' && k==='capabilities'))));
+      (v3 && (k==='protocol' || data.op==='claim' && (k==='capabilities' || k==='fileV1' && q.files && storage.receive && data.fileV1===1)))));
     if (data.op === 'poll' || data.op === 'status') {
       if (data.op==='status' && data.text==='xl3:reconcile') {
         requireThat(/^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
@@ -240,7 +267,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
       const next = () => versions.locked()?null:caps ? q.offer('mac','diagnostic') ||
         (caps.executorReady ? (poolCapable(caps)&&q.offer('mac','quick')) || q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
       const timeout=versions.locked()?Math.min(waitMs??2000,2000):(waitMs??options().longPollSeconds*1000);
-      if (!next() && timeout > 0) {
+      if (!next() && !cancellation.size && timeout > 0) {
         await new Promise(resolve => {
           // Register the first poll like any other, but advertise the new
           // capability promptly even when there is no work to dispatch.
@@ -250,6 +277,11 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
       }
       requireThat(!closed && paired === q.setting('mac') && ready());
       if (extension.meeting) extension.meeting=prefs.meeting();
+      if(caps && storage){
+        if(storage.receive && q.files)extension.fileV1=1;
+        if(storage.progressMs!=null)extension.progressMs=storage.progressMs;
+        if(cancellation.size){extension.cancelled=[...cancellation.values()];cancellation.clear();}
+      }
       if (poolCapable(caps)) extension.workers=q.limit('mac');
       return caps ? {job:next(),protocol,...extension} : {job:next()};
     }
@@ -268,7 +300,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
     lastPoll = Date.now();
     if (data.op !== 'progress') signal();
     // Only advertise a layout identifier. Never send or accept a remote path.
-    const layout=v3 && data.op==='claim' && root && basename(resolve(root))==='room-media' &&
+    const layout=data.fileV1===1 ? {fileV1:1,hasInputs:!!storage.inputs} : v3 && data.op==='claim' && root && basename(resolve(root))==='room-media' &&
       basename(dirname(resolve(root)))==='agent' ? {mediaLayout:'agent-room-media'} : {};
     if (v3 && lane==='work' && approvalCapable(worker)) {
       // Never advertise extra execution time to a receiver with a fixed clock.
@@ -343,6 +375,10 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
       return diagnostic ? '已提交连接检查，不会调用模型或发送消息。' : '已保存，进度见双机协作。';
     }
     q.control(value,step,op);
+    if(storage && op==='cancel' && q.get(value)?.target==='mac'){
+      if(cancellation.size>=32)cancellation.delete(cancellation.keys().next().value);
+      cancellation.set(value,{id:value,step});
+    }
     approvals.sweep();
     signal();
     return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 '+options().extendMinutes+' 分钟。';
@@ -355,7 +391,9 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
       worker:contact?worker||{protocol:2}:null,approvals:approvals.state(jobs),...approvals.history()};
   }
   return {
-    owner,device,create,options,
+    owner,device,create,options,chat:chat?.handle,
+    file:(raw,stream)=>q.files.exchange(raw,stream),
+    handleFile:q.files ? (req,res)=>fileRoute({file:q.files.exchange},req,res) : undefined,
     requestUpdate(data){ requireThat(ready()); return versions.request(data); },
     requestMinutes(id,target){
       requireThat(ready());
@@ -401,7 +439,7 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
     },
     download:(id,res,method)=>{
       requireThat(ready());
-      return download(root,q.get(id),res,method,q.fileDays(id));
+      return download(roots(id),q.get(id),res,method,q.fileDays(id),pace,q.files?.local(id));
     },
     state(pin=null) {
       requireThat(ready());
@@ -415,13 +453,16 @@ export function host({ releaseRoot, db, root, link, server, send, principal, rea
       };
       const jobs=q.recent(pin).map(({result,...j})=>{
         const output = result && JSON.parse(result);
-        return {...j,goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
+        const assets=output?.artifact && q.files && q.one(
+          'SELECT min(archived=size) complete FROM room_assets WHERE id=? AND published IS NOT NULL',j.id);
+        const storageState=assets && assets.complete!=null ? (assets.complete?'archived':'received') : null;
+        return {...j,...(storageState?{storageState}:{}),goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};
       });
       return {...approvalState(jobs),preferences:prefs.state(contact?worker:null),macSettings:settings.state(worker),capacity:resources,dispatch,jobs,dependenciesVersion:1};
     },
     close() {
-      closed=true; clearInterval(timer); wake?.(); approvals.close(); q.close();
+      closed=true; chat?.close(); clearInterval(timer); wake?.(); approvals.close(); q.close();
     }
   };
 }

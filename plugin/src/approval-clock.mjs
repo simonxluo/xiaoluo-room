@@ -12,7 +12,7 @@ export function approvalClock(until,reserve,now=Date.now) {
   }
   arm();
   return {
-    signal:stop.signal,ceiling,
+    signal:stop.signal,ceiling,get deadline(){return until;},
     waiting(active) {
       const at=now();
       if (stop.signal.aborted) return;

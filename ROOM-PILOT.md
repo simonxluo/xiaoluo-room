@@ -1,0 +1,79 @@
+# 小罗 Room 存储与通信试点
+
+本版基于 2.11.3 开发。新存储功能需要显式配置。先验证灰度环境，再逐步切换。
+
+## 先读结论
+
+- 服务器的 JuiceFS 继续提供已授权输入和旧文件。新增媒体走单独的签名文件入口，接收成功后即可交付。按同一小时最多一次应用层归档 PUT 设计，空闲不写，失败和大文件顺延。原有 JuiceFS、网站和旧备份的请求独立计费。
+- Mac 以本地工作目录承接输出，按设备绑定和内容摘要缓存输入。默认上限 2 GiB，单件超过 128 MiB 不进缓存。只有可重取输入参加淘汰。编辑产生独立副本，不自动覆盖服务器的可编辑源文件。
+- SQLite 裁决领取、审批与执行。MySQL 通过独立历史库接收业务记录，业务键和 JSON 负载保存在 room_history 表中，room_cursor 保存各代次进度。历史记录按来源隔离。同步是单向的。实时调度和现有界面仍读 SQLite。第三方群历史和面板需明确指定可迁字段。
+- 任务插件保留 Node。两种维护任务各自启动后退出。内嵌聊天室仅作为可选过渡路径，切换之前不关闭旧服务。旧版客户端与新版服务可以混用，保留原挂载到所有旧任务结束。
+- 默认不启用后台同步、文件服务、归档、限速和内嵌聊天室。Mac 正式接收循环会为已经执行的步骤保存独立去重记录。发生回档或外部操作结果不明时，禁止自动重做。
+
+## 在隔离目录复现
+
+使用 Node 24.13 以上、npm 和 Go。完整检查包含三个 Node 测试集、Go 静态检查、竞态检测、构建及插件打包。维护依赖只在独立目录安装。
+
+```sh
+npm run check
+node --unhandled-rejections=strict --test test/storage.test.mjs
+node maintenance/bench.mjs
+node --max-old-space-size=128 maintenance/large-test.mjs
+```
+
+只有提供 ROOM_TEST_MYSQL_PORT 时才执行真实 MySQL 事务测试。此开关专供本机隔离的临时 MySQL 8.0 实例，库名 room，测试用户为测试容器的 root，禁止指向现网。大文件测试用本地稀疏文件，实际读取 20 GiB 流，不上传。基准脚本默认对比开关关闭和开启。环境变量 ROOM_BASE 可指定原版 plugin/src 的绝对路径。
+
+## 启用顺序
+
+1. 先在隔离副本工作。停止试点端旧写入者并用 SQLite 一致性备份建立回退点。禁止直接热复制单个 WAL 数据库文件。按 DEPLOY.md 先绑定负责人。确定服务器本地文件目录和独立回档校验库，二者都不能放在 JuiceFS 中。校验库不得和任务库一起回档。
+2. 初始化前确认试点目录归运行用户所有且权限为 0700，配置文件为 0600。服务器和维护任务必须使用同一运行身份。下方为示例路径，不创建也不修改生产资源。
+
+```sh
+export ROOM_DB=/var/lib/xiaoluo-room/queue/tasks.sqlite
+export ROOM_WITNESS=/var/lib/xiaoluo-room/witness/dispatch.sqlite
+export ROOM_MEDIA=/var/lib/xiaoluo-room/media
+export ROOM_MYSQL_CONFIG=/etc/xiaoluo-room/mysql.json
+export ROOM_COS_CONFIG=/etc/xiaoluo-room/cos.json
+npm ci --prefix maintenance --ignore-scripts
+node maintenance/room-maint.mjs enroll
+node maintenance/room-maint.mjs status
+```
+
+3. 在可信服务器桥接层的 host 选项中传入下方 storage。先关闭 receive，验证 HTTP 路由和读取能力后，在一台试点 Mac 上开放。务必保留旧 root。外部桥接层由部署环境提供，本仓库未包含正式站点的路由配置。
+
+```js
+storage: {
+  witness: process.env.ROOM_WITNESS,
+  media: process.env.ROOM_MEDIA,
+  receive: false,
+  splitDelivery: true,
+  progressMs: 100,
+  chat: false
+}
+```
+
+- 将 bridge.attach 收到的 handleFile 绑定到与 device 同级的 POST file，在 JSON 中间件之前传入原始 Node 请求与响应。保持 HTTPS，透传 X-Room-Envelope，二进制请求体上限 1 MiB，不接受任意文件路径。旧 device 接口保留原 24,000 字节上限。
+- 如需发放共享输入，由可信业务端提供同步的 storage.inputs(job) 函数。按当前用户和任务返回已授权的 path、sha、size、ext、version 列表，最多 32 项。版本是字符串，路径只在服务器使用。必须从本地索引取清单，避免在请求线程同步扫描挂载盘。无清单时不会浏览任意共享文件。未获准的输入不得通过提示词指定。诊断任务不进入归档。
+- Mac 和服务器均需安装包含本次变更的版本。先验证诊断、重新配对和原始挂载回退。新版的二进制传输由 poll 和 claim 双方协商。任务步骤一旦领取就保持存储方式不变。界面桥可用 room.state().jobs 中的 storageState 区分 received 与 archived。
+- 把 access、profile、token、审批原文、锁和本机私钥留在原系统。历史正文和附件索引涉及私人数据，正式同步前核定保留期、访问范围、容量和数据库备份。现有应用继续使用原库和原账号。
+
+4. MySQL 配置是 mysql2 连接对象，使用内网主机、独立 database、user、password 与已核验的 TLS 选项。账号仅能维护独立库。可选 ROOM_SNAPSHOTS 指向私有 JSON 数组，元素包含 name（group 或 panel）、path、table、key 和 columns。字段要根据实际 schema 白名单配置，使用稳定唯一键，禁止导出敏感字段。滚动快照无法保留周期内新增又删除的记录。批次确认后才清变更表。禁止从历史表启动调度。
+5. COS 配置使用 Bucket、Region、SecretId、SecretKey，可带临时 SecurityToken。仅授权试点私有前缀 room-archive/v1/ 的必要操作，确认同地域内网解析和保留策略。独立测试桶先验证 PUT、HEAD、Range GET 与恢复。单卷最大 4 GiB 含索引和 TAR 对齐。20 GiB 至少占 6 个小时槽。每个上海自然小时最多发起一次归档 PUT，无自动拆块或重发。异常确认仍可能产生读请求。
+6. 分别手动执行 sync 和 archive 后核对 status。maintenance/systemd 下为两个服务和两个定时器的模板。先调整运行用户、工作目录、Node 路径、配置和锁文件目录，再对试点启用。同步按上海时间每小时 00、15、30、45 分运行，归档整点运行。两个任务使用独立的锁，长时间上传不会占用同步名额。不得让多个服务器同时写同一前缀。
+
+```sh
+node maintenance/room-maint.mjs sync
+node maintenance/room-maint.mjs archive
+node maintenance/room-maint.mjs status
+node maintenance/room-maint.mjs restore '任务ID/原始步骤/original/文件SHA256' /独立恢复目录/新文件
+```
+
+7. 保留原件直至验证恢复。ROOM_RECOVERY_BATCHES 可以指定一个私有 JSON 文件，内容为所需批次 UUID 数组，支持重新读取对象内清单。恢复目的文件必须不存在。ROOM_VERIFY_PRUNE 默认关闭。只有恢复演练通过后才可设为 1。此时每轮最多核对 8 个任务记录已回收的资产，云端完整重读验算成功后才回收 SSD 副本。会额外产生读请求。Mac 上传暂存副本按配对身份确认云归档后回收。任务输出工作目录及异常中断文件需单独监控，禁止用缓存清理规则删除未交付数据。
+8. 最后验证内嵌聊天室。仅在原有本机鉴权入口提供 handleChat(req,res,role)，角色必须取自可信身份，不信任请求体。支持 GET /health、GET /events、GET /messages?since=序号 和 POST /messages。切换前冻结旧入口，离线以 import-chat 加私有 JSON 数组文件导入稳定递增 id、who、text、t。核对 SSE 断点、聊天权限、旧端和 DSH 重启后再切换唯一入口。试点未关闭旧进程。
+
+## 证据与停止条件
+
+- 任何重复执行、越权、消息缺失、每小时第二次业务 PUT、恢复摘要不符都立即停相关入口。持续两个周期无同步成功时检查 room_cursor、磁盘和网络。最老归档等待、待写字节、预留磁盘和丢失回执要单独观察。
+- 灾备回档先停双端与两种维护任务，冻结旧写入者。保全数据库、外部校验库、Mac 记录与外部回执。先用隔离副本核对。仅在明确回档时执行 quarantine 加原来源 UUID，旧任务和未确认变更保存在 room_quarantine、room_recovery_changes，换代后仍暂停。核对已执行动作、未决归档、缺失消息及新旧游标后，执行 resume-reviewed 加新来源 UUID。两库同时回档无法单靠本地校验识别，需依据独立备份与回执对账。
+- 普通回退先关闭 receive，保留新版 reader、原件、上传重试和旧挂载。等待在途任务和下载窗口结束。停用定时器不会清空变更表。不要把原版程序直接指向已登记的新库。聊天室回切前冻结写入并同步新增记录，保持单写者。
+- 生产放量前仍需真实 Mac 睡眠重连、受限的测试桶上传、跨卷恢复、服务端并发压力，以及至少七天覆盖高峰的试运行。先核对既有数据库负载和每日 COS 账单，原有备份保留到恢复验收通过。

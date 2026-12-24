@@ -1,14 +1,15 @@
+import { upload,spool } from './file-mac.mjs';
 import { open, rename, readFile, readdir, lstat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { requireThat } from './queue.mjs';
 import { safeText } from './privacy.mjs';
-import { validate } from './files.mjs';
+import { validate,name as mediaName } from './files.mjs';
 
 // Only signed, idempotent terminal reports are retryable. Never replay work or a claim.
 const terminal = new Set(['finish','handoff','uncertain','needs_input','needs_approval','failed']);
 const suffix = event => event.id+'-'+event.step;
-const file = event => 'pending-'+suffix(event)+'.json';
+const file = (event,media=false) => (media?'upload-':'pending-')+suffix(event)+'.json';
 // listen() holds the device lock across restarts. Within that receiver, reserve
 // a path before publishing or reading it and through acknowledgement/cleanup.
 const sending=new Set();
@@ -21,9 +22,11 @@ async function requireMissing(path) {
   }
 }
 export async function requireNoReport(state,event) {
-  const path=resolve(state,file(event));
-  requireThat(!sending.has(path),'report in flight');
-  await requireMissing(path);
+  for(const media of [false,true]){
+    const path=resolve(state,file(event,media));
+    requireThat(!sending.has(path),'report in flight');
+    await requireMissing(path);
+  }
 }
 
 export async function save(path, value) {
@@ -51,45 +54,61 @@ export function checked(event) {
   requireThat(Buffer.byteLength(JSON.stringify(event))<15500);
   return event;
 }
-async function send(state,call,event) {
+async function send(state,call,event,transfer,signal,path) {
+  if(transfer){
+    try{
+      await upload(state,call,event,signal);
+      await save(join(state,'archiving-'+suffix(event)+'.json'),{id:event.id,step:event.step,binding:call.binding,artifact:event.artifact});
+      await save(path,{event,created:Date.now(),binding:call.binding});
+    }catch(e){
+      // The authenticated terminal operation alone decides whether this is
+      // late, cancelled or already accepted. Running jobs require complete bytes.
+      if(e.status!==403)throw e;
+    }
+  }
   const reply = await call(checked(event));
   requireThat(reply.protocol===3 && typeof reply.state==='string');
-  if (reply.state==='unknown') await rename(join(state,file(event)),join(state,file(event))+'.review');
-  else await unlink(join(state,file(event)));
+  if (reply.state==='unknown') await rename(path,path+'.review');
+  else await unlink(path);
   await unlink(join(state,suffix(event)+'.json')).catch(()=>{});
 }
-export async function report(state,call,event) {
+export async function report(state,call,event,transfer=false,signal) {
   const snapshot=JSON.parse(JSON.stringify(checked(event)));
-  const path=resolve(state,file(snapshot));
+  const path=resolve(state,file(snapshot,transfer));
   requireThat(!sending.has(path),'report in flight');
   sending.add(path);
   try {
     await requireMissing(path);
-    await save(path,{event:snapshot,created:Date.now(),binding:call.binding});
-    await send(state,call,snapshot);
+    await requireMissing(resolve(state,file(snapshot,!transfer)));
+    await save(path,{event:snapshot,created:Date.now(),binding:call.binding,transfer});
+    await send(state,call,snapshot,transfer,signal,path);
   } finally { sending.delete(path); }
 }
 const offsets=new Map();
-export async function flushReports(state,call) {
+export async function flushReports(state,call,lane='all',signal) {
   let left = 4;
-  const names=(await readdir(state)).filter(n=>/^pending-[a-f0-9]{32}-\d+\.json$/.test(n)).sort();
+  const names=(await readdir(state)).filter(n=>/^(pending|upload)-[a-f0-9]{32}-\d+\.json$/.test(n)).sort();
   if (!names.length) return;
-  const start=(offsets.get(state)||0)%names.length;
+  const bucket=state+'#'+lane;
+  const start=(offsets.get(bucket)||0)%names.length;
   for (let i=0;i<names.length;i++) {
     const name=names[(start+i)%names.length];
     const path=resolve(state,name);
+    if(lane!=='all' && (lane==='file')!==name.startsWith('upload-'))continue;
     if (sending.has(path)) continue;
-    if (!left--) break;
-    offsets.set(state,(start+i+1)%names.length);
+    if (!left || (lane==='file' && signal?.aborted)) break;
     sending.add(path);
     try {
       const info=await lstat(path);
       requireThat(info.isFile() && info.uid===process.getuid() && !(info.mode&0o077) && info.nlink===1 && info.size<16384);
-      const {event,created,binding}=JSON.parse(await readFile(path,'utf8'));
-      requireThat(binding===call.binding && Number.isSafeInteger(created) && file(checked(event))===name);
-      if (Date.now()-created>=7*86400000) { await unlink(path); continue; }
+      const {event,created,binding,transfer}=JSON.parse(await readFile(path,'utf8'));
+      requireThat(!transfer || name.startsWith('upload-'));
+      left--;
+      offsets.set(bucket,(start+i+1)%names.length);
+      requireThat(binding===call.binding && Number.isSafeInteger(created) && file(checked(event),name.startsWith('upload-'))===name);
+      if (Date.now()-created>=7*86400000) { if(transfer)await rename(path,path+'.review');else await unlink(path); continue; }
 
-      await send(state,call,event);
+      await send(state,call,event,transfer,signal,path);
     } catch (err) {
       // A stale report must never prevent polling, or be retried as new work.
       if (err.status===403 || err.status===409) continue;
@@ -100,10 +119,24 @@ export async function flushReports(state,call) {
 
 // Reconcile only closed, expired journals from the same signed owner and device.
 // The old protocol proves neither completion nor cancellation. Keep those records.
-let cursor=0;
+let cursor=0,archiveCursor=0;
 export async function reconcile(state,call) {
   const now=Date.now();
   const entries=await readdir(state);
+  const waiting=entries.filter(n=>/^archiving-[a-f0-9]{32}-[0-9]+\.json$/.test(n));
+  for(let count=0;count<Math.min(8,waiting.length);count++){
+    const filename=waiting[archiveCursor++%waiting.length],path=join(state,filename);
+    try{
+      const {binding,id,step,artifact}=JSON.parse(await readFile(path,'utf8'));
+      if(binding!==call.binding || filename!=='archiving-'+id+'-'+step+'.json')continue;
+      const {files}=await call({op:'archived',id,step});
+      if(!Object.entries(validate(artifact)).every(([role,f])=>files?.some(x=>x.role===role && x.sha===f.sha)))continue;
+      for(const {sha,size,ext} of files){
+        await unlink(join(spool(state),mediaName(id,{sha,size,ext}))).catch(e=>{if(e.code!=='ENOENT')throw e;});
+      }
+      await unlink(path);
+    }catch{/* Retain the staging copy until an authenticated confirmation. */}
+  }
   for (const name of entries.filter(n=>/^pending-[a-f0-9]{32}-[0-9]+\.json\.review$/.test(n))) {
     const path=join(state,name);
     const info=await lstat(path).catch(()=>null);

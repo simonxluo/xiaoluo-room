@@ -1,3 +1,5 @@
+import { binaryTransport,materialize,spool } from './file-mac.mjs';
+import { progressBuffer } from './progress.mjs';
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { readFile, writeFile, mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
@@ -53,6 +55,7 @@ export function transport(url,key,signal) {
     return r.json();
   };
   const device=createPublicKey(key).export({format:'der',type:'spki'}).toString('base64url');
+  send.file=binaryTransport(origin,key,signal);
   send.binding=hash(JSON.stringify([endpoint.href,device]));
   return send;
 }
@@ -106,6 +109,9 @@ export async function once(opts) {
   const {call,mode='host',available=true}=opts;
   const reply=await call({op:'poll',text:hello(mode,available)});
   const {job,protocol}=reply;
+  for(const entry of reply.cancelled||[])opts.activeSteps?.get(entry.id+'-'+entry.step)?.abort();
+  opts={...opts,fileV1:reply.fileV1===1 && !!call.file && !!call.binding && !job?.quick,
+    progressMs:[0,100].includes(reply.progressMs)?reply.progressMs:0};
   syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
   if (!job?.diagnostic) await sync;
@@ -143,12 +149,15 @@ async function execute(opts,job,modern,accepted) {
   const wrap=data=>({...data,id,step,...(modern?{protocol:3}:{})});
   const event=data=>call(wrap(data));
   await requireNoReport(state,job);
+  const mark=call.binding && !job.diagnostic?hash(JSON.stringify([call.binding,id,step])):null;
+  if(mark && opts.ledger?.prepare('SELECT 1 FROM executed WHERE mark=?').get(mark))throw Error('step already executed');
   await journal('offered');
-  const claimed=await event({op:'claim',...(opts.capabilities?{capabilities:opts.capabilities}:{})});
+  const claimed=await event({op:'claim',...(opts.fileV1?{fileV1:1}:{}),...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
   // The original installer stored the mount root in this layout. Only map
   // that exact local relationship. Preserve explicitly configured media roots.
-  const root=claimed.mediaLayout==='agent-room-media' && opts.workspace && opts.root &&
+  const direct=opts.fileV1 && claimed.fileV1===1;
+  const root=direct?spool(state):claimed.mediaLayout==='agent-room-media' && opts.workspace && opts.root &&
     resolve(opts.workspace)===resolve(opts.root,'agent') ? resolve(opts.workspace,'room-media') : opts.root;
   accepted?.();
   const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===1 &&
@@ -163,42 +172,35 @@ async function execute(opts,job,modern,accepted) {
   const approvalWindowMs=negotiated?claimed.approvalWindowMs:approval && claimed.approvalWindowMs===extendedApprovalWindow
     ? extendedApprovalWindow : undefined;
   const cancel=new AbortController();
+  opts.activeSteps?.set(id+'-'+step,cancel);
   const until=runUntil(job.expires);
   const clock=negotiated?approvalClock(until,claimed.approvalBudgetMs):undefined;
   const timeout=clock?.signal??AbortSignal.timeout(Math.max(1,until-Date.now()));
   const active=AbortSignal.any([cancel.signal,timeout,...(signal?[signal]:[])]);
+  let mediaSignal;
+  const finishStep=()=>{
+    clock?.close();stopped=true;clearInterval(timer);
+    opts.activeSteps?.delete(id+'-'+step);
+  };
   let stopped=false, polling=false, checking=false, timer, lastProgress=0;
   // A slow "started" request must not overwrite an approval notice. Coalesce
   // newer progress while one is in flight and retry a lost notice on contact.
-  let sending=false, latest;
-  async function flushProgress() {
-    if (sending || stopped || active.aborted || !latest) return;
-    sending=true;
-    try {
-      while (latest && !stopped && !active.aborted) {
-        const text=latest;
-        latest=undefined;
-        try { await event({op:'progress',text}); }
-        catch { if (!latest) { latest=text; break; } }
-      }
-    } finally { sending=false; }
-  }
+  const buffer=progressBuffer((text,s)=>call(wrap({op:'progress',text}),s),opts.progressMs);
   const progress=text=>{
-    if (stopped || active.aborted) return;
+    if(stopped || active.aborted)return;
     lastProgress=Date.now();
-    latest=text;
-    void flushProgress();
+    buffer.push(text);
   };
   async function contact() {
-    if (polling || stopped || active.aborted) return;
+    if (polling || stopped || (mediaSignal??active).aborted) return;
     polling=true;
     try {
       const r=await call({op:'status',id,step,text:hello(mode,available)});
-      if (stopped || active.aborted) return;
+      if (stopped || (mediaSignal??active).aborted) return;
       syncMeeting(call,r.meeting);
       void opts.settings?.sync(r);
       if (r.active===false) cancel.abort();
-      else void flushProgress();
+      else void buffer.flush();
       if (!checking && r.protocol===3 && r.probe?.diagnostic && r.probe.id!==id) {
         checking=true;
         const run=()=>execute(opts,r.probe,true);
@@ -207,11 +209,15 @@ async function execute(opts,job,modern,accepted) {
     } catch { /* A missed connection is not permission to run another copy. */ }
     finally { polling=false; }
   }
-  let result;
+  let result,transfer=false;
   try {
     await journal('claimed');
     active.throwIfAborted();
-    if (job.diagnostic) {
+    if (job.diagnostic && direct){
+      const reply=await call.file({op:'probe',id,step},undefined,active);
+      requireThat(reply.ok);
+      result={op:'finish',text:'Mac 接收器 '+workerVersion+' · '+mode+' · 已验证服务器本地收件 · '+(available?'执行器自检通过':'执行器未就绪')};
+    }else if (job.diagnostic) {
       const probe=join(root,'.probe-'+id);
       const budget=AbortSignal.any([active,AbortSignal.timeout(8000)]);
       let verified=false;
@@ -241,19 +247,21 @@ async function execute(opts,job,modern,accepted) {
     } else {
       timer=setInterval(contact,heartbeatMs);
       timer.unref();
-      const out=join(output,id+'-'+step);
+      const out=join(direct?join(state,'work'):output,id+'-'+step);
       await mkdir(out,{recursive:true,mode:0o700});
       requireThat(await realpath(out)===resolve(out));
       active.throwIfAborted();
+      if(direct && claimed.hasInputs)job.inputs=await materialize(state,call,{id,step},out,active);
+      if(mark)opts.ledger?.prepare('INSERT INTO executed VALUES (?,?)').run(mark,Date.now());
       await journal('started');
       progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
       result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
         stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
-        if (kind==='approval') progress('等待 Mac 工具审批');
+        if (kind==='approval') buffer.urgent('等待 Mac 工具审批');
         else if (kind==='sandbox') progress('本机沙箱拦截了命令，正在核对权限');
         else if (kind==='background') progress('DSH 后台作业运行中');
         else if (kind==='collecting') progress('后台作业已结束，正在核验产物');
-        else if (kind==='resumed') progress('审批已结束，任务执行中');
+        else if (kind==='resumed') buffer.urgent('审批已结束，任务执行中');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
       },opts.settings?.prepare(),approval,approvalWindowMs);
       active.throwIfAborted();
@@ -263,22 +271,36 @@ async function execute(opts,job,modern,accepted) {
         requireThat(r.active);
         void opts.settings?.sync(r);
         progress('正在校验媒体');
-        result.artifact=await prepare({root,out,filename:result.filename,id,signal:active,media});
+        if(direct){
+          const remaining=job.expires+(clock?.deadline??until)-until-Date.now();
+          requireThat(remaining>0,'expired media');
+          mediaSignal=AbortSignal.any([cancel.signal,AbortSignal.timeout(remaining),...(signal?[signal]:[])]);
+          await mkdir(root,{recursive:true,mode:0o700});
+        }
+        result.artifact=await prepare({root,out,filename:result.filename,id,signal:mediaSignal??active,media});
       }
     }
     if (!modern && ['failed','needs_input','needs_approval'].includes(result.op)) {
       result={op:'finish',text:'未完成，请核对。'+result.text};
     }
     checked({id,step,protocol:3,op:result.op,text:result.text,artifact:result.artifact});
+    transfer=direct && !!result.artifact;
   } catch (err) {
     await journal('uncertain').catch(()=>{});
     if (modern) await report(state,call,wrap({op:'uncertain'})).catch(()=>{});
     else await event({op:'uncertain'}).catch(()=>{});
     throw err;
-  } finally { clock?.close(); stopped=true; clearInterval(timer); }
+  } finally {
+    buffer.close();
+    if(!transfer)finishStep();
+  }
   // A lost response must never cause the model or an external action to run again.
   const terminal=wrap({op:result.op,text:result.text,artifact:result.artifact});
-  if (modern) await report(state,call,terminal);
+  if(transfer){
+    try {await report(state,call,terminal,true,mediaSignal);}
+    finally{finishStep();}
+  }
+  else if (modern) await report(state,call,terminal);
   else {
     await call(terminal);
     await unlink(path);
@@ -335,21 +357,25 @@ async function receive(config,signal,connection,key,onReady) {
   const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
-  await pollReceiver(config,signal,{mode,runner,call,settings,onReady});
+  const ledger=new DatabaseSync(join(state,'executed.sqlite'));
+  ledger.exec('PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS executed(mark TEXT PRIMARY KEY,at INTEGER) WITHOUT ROWID');
+  try{await pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger});}
+  finally{ledger.close();}
 }
 
-export async function pollReceiver(config,signal,{mode,runner,call,settings,onReady}) {
+export async function pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger}) {
   const {state,output,root}=config;
-  const pool=executionPool();
-  let backoff=1000,lastFlush=-Infinity,flushing,reviewAt=0,reviewing;
+  const pool=executionPool(), activeSteps=new Map();
+  let backoff=1000,lastFlush=-Infinity,flushing,transferring,reviewAt=0,reviewing;
   // Retry within the usual 45 s result reserve, even during a long poll,
   // connection backoff or a serial worker's model turn. Only replay reports.
   const interval=15000;
   function retryReports() {
     const now=Date.now();
-    if (signal?.aborted || flushing || (now>=lastFlush && now-lastFlush<interval)) return;
+    if (signal?.aborted || (now>=lastFlush && now-lastFlush<interval)) return;
     lastFlush=now;
-    flushing=flushReports(state,call).catch(()=>{}).finally(()=>{flushing=undefined});
+    flushing??=flushReports(state,call,'text',signal).catch(()=>{}).finally(()=>{flushing=undefined});
+    transferring??=flushReports(state,call,'file',signal).catch(()=>{}).finally(()=>{transferring=undefined});
   }
   const timer=setInterval(retryReports,interval);
   timer.unref();
@@ -365,7 +391,7 @@ export async function pollReceiver(config,signal,{mode,runner,call,settings,onRe
       if (signal?.aborted) break;
       // Even when all work slots are busy the single poll remains open for
       // a foreground question or probe. The server enforces the work cap.
-      await once({pool,call,state,workspace:config.workspace,tracking:runner.tracking,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
+      await once({pool,activeSteps,ledger,call,state,workspace:config.workspace,tracking:runner.tracking,onReady,ask:runner.ask,output,root,available,mode,signal,settings,approvalMode:config.approvalMode});
       backoff=1000;
     } catch {
       if (signal?.aborted) break;
@@ -375,7 +401,7 @@ export async function pollReceiver(config,signal,{mode,runner,call,settings,onRe
     }
   }
   clearInterval(timer);
-  await Promise.all([flushing,reviewing]);
+  await Promise.all([flushing,transferring,reviewing]);
   await pool.drain();
   await settings.drain();
 }
