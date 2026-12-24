@@ -317,3 +317,92 @@ test('hidden reason codes do not carry raw arguments and never allow a positive 
     assert.ok(!JSON.stringify(sent).includes('zzzz'));
   }
 });
+
+test('a path outside routine edits is still a fully visible single operation',()=>{
+  for (const file_path of ['~/.dsh/skills/sample/SKILL.md','backup/settings.md','.local/share/readme.md'])
+    assert.ok(displayable('write',JSON.stringify({file_path,content:'revision'})));
+});
+test('private decisions require a matching explicit receipt and an unchanged original',async()=>{
+  for (const scenario of ['approved','ordinary','changed','invalid','native','cancel','tooLarge']){
+    const answers=[],wire=[],abort=new AbortController();
+    const c=approvalsFor({session:'s',job:{expires:Date.now()+60000},signal:abort.signal,
+      details:true,ownerReview:true,interval:10,exchange:data=>{
+        wire.push(data);
+        if(data.kind==='end')return {key:data.key,closed:true};
+        return {key:data.key,deadline:started+10000,choice:data.kind==='open'?null:'allowed-once',
+          reviewed:scenario!=='ordinary'};
+      }});
+    const started=Date.now(),e=interaction('s',reply=>{answers.push(reply.value.outcome);return {accepted:true}});
+    e.toolCall.arguments=scenario==='invalid'?'[':JSON.stringify({secret:'private-canary',data:scenario==='tooLarge'?'q'.repeat(100000):''});
+    c.onInteraction(e);
+    if(scenario==='changed')e.toolCall.arguments='{}';
+    if(scenario==='cancel')abort.abort();
+    if(scenario==='native')c.onInteractionResolved({sessionId:'s',kind:'approval',interactionId:e.interactionId,outcome:'allowed-once'});
+    await until(()=>wire.some(v=>v.kind==='end'));
+    c.close();await c.drain();
+    assert.equal(wire[0].review,scenario==='invalid'?undefined:'write');
+    assert.equal(wire[0].args,null);
+    assert.ok(!JSON.stringify(wire).includes('private-canary'));
+    assert.deepEqual(answers,scenario==='native'?[]:[['approved','tooLarge'].includes(scenario)?'allowed-once':'rejected']);
+  }
+});
+
+test('local automation only flags live immutable calls, never sends protected arguments',async()=>{
+  for(const [args,eligible] of [
+    [{file_path:'backup/guide.md',content:'About token counts'},true],
+    [{file_path:'doc.md',content:'draft '.repeat(20000)},true],
+    [{file_path:'.env',content:'confidential'},false],
+    [{secret:'private-canary'},false],[{content:'api_key=private-canary'},false],
+    [{content:'x\u202e'},false]
+  ]){
+    const wire=[],answers=[];
+    const capture={live:true,name:'files.write',args:Object.freeze(args)};
+    const c=approvalsFor({session:'s',job:{expires:Date.now()+60000},signal:new AbortController().signal,
+      details:true,ownerReview:true,calls:new Map([['call-1',capture]]),
+      exchange:d=>{wire.push(d);return {key:d.key,deadline:d.deadline,choice:'rejected',closed:d.kind==='end'}}});
+    const e=interaction('s',reply=>{answers.push(reply.value.outcome);return {accepted:true}});
+    e.toolCall.arguments=JSON.stringify(args);
+    c.onInteraction(e);
+    await until(()=>answers.length===1);
+    c.close();await c.drain();
+    assert.equal(!!wire[0].verified,eligible);
+    assert.equal(wire[0].args,null);
+    assert.equal(wire[0].tool,null);
+    assert.deepEqual(answers,['rejected']);
+  }
+});
+
+test('bounded audit records retain operation and receipt without document bodies or local identifiers',async t=>{
+  const q=new Queue(':memory:');
+  const hub=approvalHub(q,{ready:()=>true,ownerReview:true});
+  t.after(()=>{hub.close();q.close()});
+  const j=q.create({id:token(),goal:'补全说明',target:'mac'}),id=j.id;
+  q.transition('mac',{id,step:0,op:'claim'});
+  const channel=hub.start(q.get(id));
+  const o={...open(),tool:'write',args:JSON.stringify({file_path:'backup/guide.md',content:'body-canary'})};
+  channel.exchange(o);
+  hub.decide(decision(hub.state()[0]));
+  channel.exchange({kind:'poll',key:o.key});
+  channel.exchange({kind:'end',key:o.key,outcome:'allowed-once'});
+  const r=hub.historyFor({job:id,step:0,target:'mac'}).rows[0];
+  assert.equal(r.audit.request,'补全说明');
+  assert.equal(r.audit.action,'write');
+  assert.match(r.audit.summary,/backup\/guide.md/);
+  assert.equal(r.decision,'once');
+  assert.ok(r.decidedAt>=r.opened && r.decidedAt<=r.ended);
+  assert.ok(!JSON.stringify(q.one('SELECT audit FROM approval_log')).includes('body-canary'));
+  assert.ok(!JSON.stringify(r).includes(o.key));
+});
+
+test('one privacy classifier for keyword documentation, protected values and CRLF audit text',async()=>{
+  const {locallyVerifiable}=await import('../src/privacy.mjs');
+  const {auditSnapshot}=await import('../src/approval-audit.mjs');
+  for(const content of ['private_key=demo','credential=sample','run --api-key fixture','--private-key test','secret: abc']){
+    assert.equal(locallyVerifiable('write',JSON.stringify({content})),false);
+    assert.equal(displayable('write',JSON.stringify({content})),false);
+  }
+  const goal='check\r\n8c31dce6-53d9-44aa-9593-22f18792899c';
+  const record=auditSnapshot(goal,{tool:'bash',args:'{"command":"echo user-input"}'});
+  assert.equal(record.request,goal.replace('\r\n',' '));
+  assert.doesNotMatch(record.summary,/user-input/);
+});

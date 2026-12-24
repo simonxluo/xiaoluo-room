@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {readFileSync,statSync} from 'node:fs'
 import {join} from 'node:path'
-import {hash,requireThat as check} from './queue.mjs'
+import {hash,requireThat as check} from './utils.mjs'
 import {workerVersion} from './protocol.mjs'
 import {newer,official,versionOK} from './update-release.mjs'
 

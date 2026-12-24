@@ -1,4 +1,4 @@
-import {requireThat} from './queue.mjs';
+import {requireThat} from './utils.mjs';
 
 // Attach behind the existing local bridge. The caller supplies an authenticated role.
 export function embeddedChat(q,ready) {

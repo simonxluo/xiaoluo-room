@@ -1,7 +1,7 @@
 import {constants,statfsSync,lstatSync,realpathSync} from 'node:fs';
 import {open,rename,unlink} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
-import {hash,requireThat} from './queue.mjs';
+import {hash,requireThat} from './utils.mjs';
 import {authenticate} from './auth.mjs';
 import {validate,name,digest} from './files.mjs';
 

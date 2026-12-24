@@ -42,7 +42,7 @@ async function seesProbe(root,id) {
   finally {await file?.close();}
 }
 
-export function host({ storage, releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
+export function host({ storage, ownerReview=false, automationSince=0, approvalStandby=false, releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs = 1 }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -79,7 +79,7 @@ export function host({ storage, releaseRoot, db, root, link, server, send, princ
   capacity??=createCapacity({policy:options});
   prefs.syncLocal();
   const settings = deviceSettings(q);
-  const approvals = approvalHub(q,{ready,notify:({id,target,job,deadline,needed,signal})=>{
+  const approvals = approvalHub(q,{ownerReview,automationSince,onWait:approvalStandby?()=>signal():null,ready,notify:({id,target,job,deadline,needed,signal})=>{
     const time=new Date(deadline).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
     return send({id,msg_type:'text',needed,signal,content:{
       text:(target==='mac'?'Mac':'服务器')+' 任务 '+job.slice(0,8)+' 需要审批。请在北京时间 '+time+
@@ -94,7 +94,15 @@ export function host({ storage, releaseRoot, db, root, link, server, send, princ
   const cancellation=new Map();
   const online = () => !!lastPoll && Date.now()-lastPoll < options().offlineSeconds*1000;
   const versions=updates(q,catalog(releaseRoot),()=>online()?worker:null);
-  q.limit=target=>target==='server'?options().serverWorkers:poolCapable(worker)?options().macWorkers:1;
+  // One spare session while a human is reviewing. Both sessions may
+  // resume together, so the physical concurrency caps remain absolute.
+  q.limit=target=>{
+    const mac=target==='mac';
+    if(mac && !poolCapable(worker))return 1;
+    const base=mac?options().macWorkers:options().serverWorkers;
+    return approvalStandby && base<(mac?4:2) && approvals.waiting(target) &&
+      (mac || !capacity().pauseBackground) ? base+1 : base;
+  };
   const signal = () => { wake?.(); if (!closed) setImmediate(pump); };
   const run = async job => {
     const identity = { id:job.id, step:job.step };
@@ -105,7 +113,7 @@ export function host({ storage, releaseRoot, db, root, link, server, send, princ
     const clock=channel?approvalClock(expires,reserve):null;
     try {
       const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} :
-        await server({...job,expires,clock,approvalDetails:1,approvalWindowMs:windowMs},channel.exchange);
+        await server({...job,expires,clock,approvalDetails:1,ownerReview,approvalWindowMs:windowMs},channel.exchange);
       requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
       q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
@@ -315,6 +323,7 @@ export function host({ storage, releaseRoot, db, root, link, server, send, princ
       return {state,protocol,...layout,approvalVersion,approvalLease:channel.lease,
         ...(report?{stepPolicy:channel.policy()}:{}),
         ...(poolCapable(worker)?{approvalDetails:1}:{}),
+        ...(ownerReview && poolCapable(worker)?{ownerReview:1}:{}),
         ...(tiered?{reviewPolicy:1}:{}),
         ...(minutes>5?{approvalWindowMs:windowMs}:{}),
         ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};

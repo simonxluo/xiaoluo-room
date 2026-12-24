@@ -1,4 +1,4 @@
-import { hash, requireThat } from './queue.mjs';
+import { hash, requireThat } from './utils.mjs';
 import { protocol, settingsVersion, settingsCapable, validateMacSettings, validateSelection } from './protocol.mjs';
 
 const key = 'mac-settings-v1';

@@ -16,3 +16,26 @@ export function permittedText(text) {
   if (!safeText(text)) throw Error('sensitive text blocked');
   return text;
 }
+
+// Rules shared by remote approval views, local checks and durable summaries.
+// A keyword alone may appear in local help text. It never authorizes sending
+// that text, a protected path or a credential to the remote operator.
+const keyword=/password|passwd|credential|secret|token|authorization|api[._ -]?key|private[._ -]?key|cookie|bearer|密钥|密码|令牌/i;
+const hidden=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u;
+const restricted=/\.env\b|\.ssh\b|id_rsa|id_ed25519|keychain/i;
+const assigned=new RegExp('(?:'+keyword.source+')["\\x27]?\\s*[:=：]|--(?:'+keyword.source+'|key)\\b','i');
+export function approvalText(value,local=false) {
+  if (typeof value!=='string') return false;
+  const text=value.normalize('NFKC');
+  return !hidden.test(text) && !restricted.test(text) && safeText(text) &&
+    !(local?assigned:keyword).test(text);
+}
+export function locallyVerifiable(tool,raw) {
+  if (!/^[\w./:-]{1,96}$/.test(tool) || !approvalText(tool) || Buffer.byteLength(raw)>1024*1024) return false;
+  const inspect=value=>{
+    if (typeof value==='string') return approvalText(value,true);
+    if (value && typeof value==='object')return Object.entries(value).every(([k,v])=>approvalText(k)&&inspect(v));
+    return typeof value!=='number'||Number.isFinite(value);
+  };
+  try{return inspect(JSON.parse(raw))}catch{return false}
+}

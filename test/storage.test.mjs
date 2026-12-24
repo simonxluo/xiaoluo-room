@@ -447,3 +447,23 @@ test('archive-only and sync-only run without shared transaction lock',async t=>{
   assert.equal(await q.guard.single('sync',()=>archive(q,q.guard,media,s)),'empty');
   assert.equal(s.attempts,0);
 });
+
+test('audit fields migrate once, export a bounded summary, and keep payloads out of the change feed',async t=>{
+  const {q}=await env(t);
+  const {approvalHub}=await import('../src/approval-hub.mjs');
+  const hub=approvalHub(q,{ownerReview:true,ready:()=>true});
+  track(q);
+  q.create({id,goal:'save report',target:'mac'});
+  q.transition('mac',{op:'claim',id,step:0});
+  const c=hub.start(q.get(id)),key='a'.repeat(32);
+  c.exchange({kind:'open',key,tool:'write',args:JSON.stringify({file_path:'report.md',content:'do-not-export'}),deadline:Date.now()+50000});
+  hub.decide({id:'c'.repeat(32),op:'decide',step:0,check:true,value:{job:id,key,choice:'allowed-once'}});
+  const events=()=>q.db.prepare("SELECT payload FROM room_changes WHERE kind='approval_log'").all();
+  const rows=events();
+  assert.equal(rows.length,2);
+  assert.equal(JSON.parse(rows[1].payload).decision,'once');
+  assert.match(rows[1].payload,/report.md/);
+  assert.doesNotMatch(JSON.stringify(rows),/do-not-export/);
+  track(q);assert.equal(events().length,2);
+  hub.close();
+});

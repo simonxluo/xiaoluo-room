@@ -5,12 +5,9 @@ import {dependencySchema,dependencyReady,checkDependency,dependencyView,blockedB
 import { chmodSync, openSync, closeSync, constants, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
-
-export const hash = x => createHash('sha256').update(x).digest('hex');
-export function requireThat(ok, reason = 'invalid request') {
-  if (!ok) throw new Error(reason);
-}
+import { hash, requireThat } from './utils.mjs';
+// Existing clients may still import these helpers from the queue.
+export {hash, requireThat};
 const validText = (s, max = 2800) => typeof s === 'string' && s.trim() && s.length <= max && safeText(s);
 const device = s => ['server', 'mac'].includes(s);
 const fingerprint = (target, text) => hash(target + ':' + text.normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
@@ -35,7 +32,7 @@ export class DispatchHeld extends Error {
 }
 const outcomes = {
   needs_input:'还需补充信息，请关闭后带上完整要求重新提交',
-  needs_approval:'权限受限，步骤已停止。请核对已完成的操作，不能补批',
+  needs_approval:'步骤已暂停，请核对审批回执、沙箱和文件权限。已结束的申请不能补批',
   failed:'执行失败，请核对原因后关闭任务'
 };
 

@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { init } from './mac.mjs';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 export async function setup({ endpoint, root, workspace, im, state }) {
   const url = new URL(endpoint);

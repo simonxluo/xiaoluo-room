@@ -3,7 +3,7 @@ import {open,statfs,lstat,mkdir,readdir,rename,unlink,copyFile,utimes} from 'nod
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {envelope} from './auth.mjs';
-import {requireThat,hash} from './queue.mjs';
+import {requireThat,hash} from './utils.mjs';
 import {digest,name,validate} from './files.mjs';
 
 export function binaryTransport(origin,key,shutdown){

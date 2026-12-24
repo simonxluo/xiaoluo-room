@@ -6,7 +6,7 @@ import { join, resolve, basename } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { requireThat, hash } from './queue.mjs';
+import { requireThat, hash } from './utils.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
 import {channel} from 'node:diagnostics_channel';
@@ -110,7 +110,7 @@ export async function once(opts) {
   const reply=await call({op:'poll',text:hello(mode,available)});
   const {job,protocol}=reply;
   for(const entry of reply.cancelled||[])opts.activeSteps?.get(entry.id+'-'+entry.step)?.abort();
-  opts={...opts,fileV1:reply.fileV1===1 && !!call.file && !!call.binding && !job?.quick,
+  opts={...opts,fileV1:mode==='host' && reply.fileV1===1 && !!call.file && !!call.binding && !job?.quick,
     progressMs:[0,100].includes(reply.progressMs)?reply.progressMs:0};
   syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
@@ -248,15 +248,17 @@ async function execute(opts,job,modern,accepted) {
       timer=setInterval(contact,heartbeatMs);
       timer.unref();
       const out=join(direct?join(state,'work'):output,id+'-'+step);
-      await mkdir(out,{recursive:true,mode:0o700});
-      requireThat(await realpath(out)===resolve(out));
+      if (!job.quick) {
+        await mkdir(out,{recursive:true,mode:0o700});
+        requireThat(await realpath(out)===resolve(out));
+      }
       active.throwIfAborted();
       if(direct && claimed.hasInputs)job.inputs=await materialize(state,call,{id,step},out,active);
       if(mark)opts.ledger?.prepare('INSERT INTO executed VALUES (?,?)').run(mark,Date.now());
       await journal('started');
       progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
       result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
-        stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
+        ownerReview:claimed.ownerReview===1,stepPolicy:claimed.stepPolicy,approvalWindowMs},out,active,kind=>{
         if (kind==='approval') buffer.urgent('等待 Mac 工具审批');
         else if (kind==='sandbox') progress('本机沙箱拦截了命令，正在核对权限');
         else if (kind==='background') progress('DSH 后台作业运行中');

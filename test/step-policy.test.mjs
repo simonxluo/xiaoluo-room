@@ -11,10 +11,10 @@ import {once} from '../src/mac.mjs';
 import {instruction} from '../src/agent.mjs';
 
 const key=()=>randomUUID().replaceAll('-','');
-function fixture(t){
+function fixture(t,options={}){
   const {privateKey,publicKey}=generateKeyPairSync('ed25519');
   const room=host({db:':memory:',principal:()=> 'owner',waitMs:0,send:async()=> 'receipt',
-    capacity:()=>({pauseBackground:true})});
+    capacity:()=>({pauseBackground:true}),...options});
   t.after(()=>room.close());
   room.owner({op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')});
   const state=()=>room.approvalState();
@@ -183,5 +183,60 @@ test('only acknowledged system protection isolates a refusal under Full Access',
       assert.equal(f.state().stepPolicies[0].active,false);
     }
     f.room.owner({op:'cancel',value:id,step:0});
+  }
+});
+
+test('protected and large requests require individual review even with Full Access',async t=>{
+  const f=fixture(t,{ownerReview:true});
+  f.set('full');
+  const {id}=f.create();
+  await f.poll();
+  const claim=await f.claim(id,receiverApprovals('host','tiered'));
+  assert.equal(claim.ownerReview,1);
+  const send=request=>f.call({op:'approval',id,step:0,protocol:3,lease:claim.approvalLease,request});
+  const decide=(k,choice)=>f.room.owner({op:'decide',id:key(),check:true,step:0,value:{job:id,key:k,choice}});
+  for(const reason of ['protected','oversize']){
+    const k=key(),open={kind:'open',key:k,deadline:Date.now()+40000,tool:null,args:null,
+      reason,review:'write',bytes:reason==='oversize'?100000:100};
+    assert.equal((await send(open)).choice,null);
+    assert.equal(f.state().approvals[0].review,'write');
+    await assert.rejects(send({...open,bytes:open.bytes+1}));
+    for(const choice of ['allowed-once','allow-step','allow-task'])assert.throws(()=>decide(k,choice));
+    const other=key();
+    assert.equal((await send({kind:'open',key:other,tool:'read',args:'{}',deadline:open.deadline})).choice,'allowed-once');
+    await send({kind:'end',key:other,outcome:'allowed-once'});
+    decide(k,'allow-reviewed');
+    assert.throws(()=>decide(k,'allow-reviewed'));
+    const r=await send({kind:'poll',key:k});
+    assert.equal(r.choice,'allowed-once');assert.equal(r.reviewed,true);
+    await send({kind:'end',key:k,outcome:'allowed-once'});
+    assert.ok(f.state().approvalHistory.some(x=>x.decision==='reviewed'));
+    assert.equal(f.state().taskGrants[0].scope,'full');
+  }
+});
+
+test('locally verified private requests require a new Full Access job and stop after withdrawal',async t=>{
+  for(const [mode,since,auto] of [['full',1,true],['full',Date.now()+100000,false],['ask',1,false]]){
+    const f=fixture(t,{ownerReview:true,automationSince:since});
+    f.set(mode);
+    const {id}=f.create();
+    await f.poll();
+    const {approvalLease:lease}=await f.claim(id,receiverApprovals('host','tiered'));
+    const send=request=>f.call({op:'approval',id,step:0,protocol:3,lease,request});
+    const request={kind:'open',key:key(),deadline:Date.now()+40000,tool:null,args:null,
+      reason:'oversize',review:'write',bytes:100000,verified:true};
+    const answer=await send(request);
+    assert.equal(answer.choice,auto?'allowed-once':null);
+    if(!auto)continue;
+    assert.equal(answer.reviewed,true);
+    await send({kind:'end',key:request.key,outcome:'allowed-once'});
+    const entry=f.state().approvalHistory[0];
+    assert.equal(entry.decision,'full');
+    assert.equal(entry.audit.action,'写入文件');
+    assert.equal(entry.audit.request,'test');
+    assert.equal(entry.audit.hidden,true);
+    assert.ok(entry.decidedAt>=entry.opened);
+    f.set('ask');
+    assert.equal((await send({...request,key:key()})).choice,null);
   }
 });

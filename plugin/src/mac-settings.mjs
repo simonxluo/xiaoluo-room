@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 import { save } from './reports.mjs';
 import { readPrivateJson } from './standalone.mjs';
 import { protocol, settingsVersion, validateMacSettings, validateSelection } from './protocol.mjs';

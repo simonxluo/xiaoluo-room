@@ -363,3 +363,28 @@ test('quick text has its own slot at saturation, never transfers to an older wor
     assert.equal(room.state().dispatch.mac.queued,1);
   } finally {busy.resolve();await pool.drain()}
 });
+
+test('one Mac standby on a real review, independent of server pressure, released on decision',async t=>{
+  let limited=false;
+  const {room,create,call}=await setup(t,{ownerReview:true,approvalStandby:true,capacity:()=>({pauseBackground:limited})});
+  const poll=()=>call({op:'poll',text:'xl3/'+workerVersion+'/host/ready'});
+  const claim=id=>call({op:'claim',protocol:3,id,step:0});
+  const tasks=['A','B','C','D'].map(s=>create(s));
+  const id=tasks[0].id;
+  const {job}=await poll();
+  assert.equal(job.id,id);
+  const {approvalLease:lease}=await claim(id);
+  await claim((await poll()).job.id);
+  assert.equal((await poll()).job,null);
+  const request={kind:'open',key:id,args:null,tool:null,reason:'protected',review:'command',bytes:100,deadline:Date.now()+30000};
+  await call({op:'approval',protocol:3,id,step:0,lease,request});
+  limited=true;
+  const spare=await poll();
+  assert.equal(spare.workers,3);
+  assert.equal(spare.job.id,tasks[2].id);
+  await claim(spare.job.id);
+  assert.equal((await poll()).job,null);
+  room.owner({op:'decide',id:'a'.repeat(32),check:true,step:0,value:{job:id,key:id,choice:'rejected'}});
+  assert.equal((await poll()).workers,2);
+  assert.equal((await poll()).job,null);
+});

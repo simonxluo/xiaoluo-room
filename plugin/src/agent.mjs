@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { permittedText } from './privacy.mjs';
-import { hash, requireThat } from './queue.mjs';
+import { hash, requireThat } from './utils.mjs';
 import { classify } from './permissions.mjs';
 import { approvalsFor } from './approval-client.mjs';
 import { reviewRequired, reviewResult } from './results.mjs';
@@ -23,6 +23,7 @@ export function instruction(job, out, review = false) {
       ...(job.tiered?['优先用 read、grep 读取工作区内明确的普通文件。用 job_list 或当前任务的日志、退出码和产物核对进度，其他会话的作业可能不可见。没有必要时不要查询系统进程。']:[]),
       '需要确认时由 DSH 发起申请，等候实际结果，不要在聊天中重复索要授权。除非有明确证据，不要把审批失败归咎于用户拒绝。',
       '不绕过拒绝、资源锁或擅自扩大权限。',
+      '启动后台渲染或写入共享目录前，先核对输入可读、输出及资源锁目录可写。若预知需要工作区外的写入权限，且工具支持原生预先申请，请在首次执行前说明涉及的目录和目的，按最小范围申请。请区分共享盘属主权限、本机沙箱和审批结果。',
       '若 DSH 原生沙箱明确提示 escalation available，且已确认操作未生效、没有在跑的副本，仅对原操作按工具规范申请一次最小必要的 sandbox_permissions 和 justification。说明目标及原因，等待 DSH 审批。普通输出、EPERM 或用户拒绝都不是该提示。',
       '缺少目标信息请直接返回 needs_input。审批被拒绝、失效或遇到系统权限限制，停止并用 needs_approval 说明已完成部分、受阻目标和原因。不要重试。'
     ] : []),
@@ -273,7 +274,7 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
     const observer=observeApprovals(scope,session,signal,onUpdate);
-    const approvals=approval && approvalsFor({session,calls,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+    const approvals=approval && approvalsFor({session,calls,ownerReview:job.ownerReview===true,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
     try {
       const opts = {signal, timeoutMs:ms, finalAnswerOnly:true,...(onUpdate ? {onUpdate:observer.notify} : {})};

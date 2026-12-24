@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 // This witness lives outside the queue backup set. A crash between the two
 // commits leaves the witness ahead. No external action is released in that case.
@@ -50,18 +50,25 @@ export function track(q) {
   q.tx(()=>{
     for (const [table,[keys,list,when='1']] of Object.entries(feeds)) {
       if(!q.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",table))continue;
-      if(q.one("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?",'room_ins_'+table))continue;
+      const existing=q.one("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",'room_ins_'+table);
       const fields=list.split(',');
+      if(table==='approval_log' && q.one("SELECT 1 FROM pragma_table_info('approval_log') WHERE name='audit'")){
+        fields.push('audit','decided_at','target','ended_by','late_at','late_outcome');
+        if(existing && !existing.sql.includes('NEW.audit')) {
+          // Replace both triggers atomically without replaying the entire log.
+          q.db.exec('DROP TRIGGER room_ins_approval_log; DROP TRIGGER IF EXISTS room_up_approval_log');
+        } else if(existing) continue;
+      } else if(existing) continue;
       // Hash opaque approval identifiers before export. Never copy tokens or pairing settings.
       const id=keys.split(',').map(k=>'NEW.'+k).join("||':'||");
       const payload="json_object("+fields.map(f=>"'"+f+"',NEW."+f).join(',')+")";
       const insert=`INSERT INTO room_changes(kind,item,payload) SELECT '${table}',${id},${payload}`;
       q.db.exec(`CREATE TRIGGER room_ins_${table} AFTER INSERT ON ${table} WHEN ${when}
         BEGIN ${insert}; END;
-        CREATE TRIGGER room_up_${table} AFTER UPDATE OF ${list} ON ${table} WHEN (${when})
+        CREATE TRIGGER room_up_${table} AFTER UPDATE OF ${fields.join(',')} ON ${table} WHEN (${when})
         AND (${fields.map(f=>'NEW.'+f+' IS NOT OLD.'+f).join(' OR ')})
         BEGIN ${insert}; END;
-        ${insert} FROM ${table} AS NEW WHERE ${when};`);
+        ${existing?'':insert+' FROM '+table+' AS NEW WHERE '+when+';'}`);
     }
   });
 }

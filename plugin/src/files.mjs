@@ -3,7 +3,7 @@ import { open, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 export const limit = ext => ['jpg','png','webp','gif'].includes(ext) ? 9_900_000 : 29_900_000;
 export const extensions = ['jpg','png','webp','gif','mp4','mov','m4v','mkv','webm','wav','mp3','zip','pdf'];

@@ -5,7 +5,7 @@ import {access, lstat, open, readdir, realpath} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {answer, instruction} from './agent.mjs';
-import {requireThat} from './queue.mjs';
+import {requireThat} from './utils.mjs';
 
 export function local(path) {
   requireThat(isAbsolute(path) && resolve(path) === path && !/[\x00-\x1f]/.test(path) &&

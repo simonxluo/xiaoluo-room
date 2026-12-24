@@ -1,4 +1,4 @@
-import {hash, requireThat} from './queue.mjs';
+import {hash, requireThat} from './utils.mjs';
 import {resultState} from './results.mjs';
 
 // Only an explicit owner acceptance releases the direct children. A parent

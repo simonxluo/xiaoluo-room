@@ -1,6 +1,6 @@
 // Only the authenticated owner endpoint writes this record. A job, a chat
 // message or a device poll cannot set an approval mode.
-import {hash,requireThat} from './queue.mjs';
+import {hash,requireThat} from './utils.mjs';
 const key='room-mac-access-v1';
 const modes=['auto','ask','full'];
 export function accessPolicy(q){

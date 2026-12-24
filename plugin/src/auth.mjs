@@ -1,5 +1,5 @@
 import { createPublicKey, randomUUID, sign, verify } from 'node:crypto';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 export function publicKey(key) {
   requireThat(typeof key === 'string' && /^[A-Za-z0-9_-]{59}$/.test(key));

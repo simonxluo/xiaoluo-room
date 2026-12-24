@@ -1,16 +1,16 @@
+import {approvalRepository} from './approval-repository.mjs';
 import {eligibleEdit} from './edit-scope.mjs';
 import { posix } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { hash, requireThat } from './queue.mjs';
+import { hash, requireThat } from './utils.mjs';
 import {valid} from './preferences.mjs';
-import { safeText } from './privacy.mjs';
+import { approvalText } from './privacy.mjs';
 
 const token = s=>typeof s==='string' && /^[a-f0-9]{32}$/.test(s);
 const exact = (obj,keys)=>obj && typeof obj==='object' && !Array.isArray(obj) &&
   Object.keys(obj).length===keys.length && keys.every(k=>Object.hasOwn(obj,k));
 const outcomes = ['allowed-once','rejected','cancelled','unavailable','unconfirmed'];
-const hidden = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u;
 export const approvalWindow = 300000;
 export const extendedApprovalWindow = 900000;
 // Starts on first delivery, never on submission or an idempotent poll.
@@ -22,10 +22,6 @@ const hiddenReasons=['unverified','oversize','protected','invalid'];
 
 // Project the same receipt in both the inbox and the task view. Cancellation
 // closes a callback, but is not a receipt from the device or proof of execution.
-const receiptColumns=`a.job,a.step,a.target,a.opened,a.ended,a.outcome,a.deadline,a.decision,
-  a.grant_activated,a.receipt_deadline,a.late_at,a.late_outcome,
-  a.ended_by,a.conflict_at,a.second_outcome,j.updated AS job_updated,j.state AS job_state,
-  j.step AS job_step,j.target AS job_target`;
 function receipt(r) {
   const {decision}=r,outcome=r.late_outcome??r.outcome;
   const receiptExpired=r.ended_by==='receipt-timeout';
@@ -34,6 +30,10 @@ function receipt(r) {
   const nearDeadline=!expired && outcome==='rejected' &&
     Math.abs(r.ended-(r.deadline??(r.opened+approvalWindow)))<=2000;
   const result={outcome,decision,expired,nearDeadline};
+  if (r.audit) {
+    result.audit={...JSON.parse(r.audit),entry:r.slot};
+    if (r.decided_at!=null) result.decidedAt=r.decided_at;
+  }
   if (r.grant_activated!=null) result.grantActivated=!!r.grant_activated;
   if (r.receipt_deadline!=null) result.receiptDeadline=r.receipt_deadline;
   if (receiptExpired) result.receiptExpired=true;
@@ -52,55 +52,28 @@ function receipt(r) {
 
 // Display the entire operation or withhold it. Never authorize a shortened preview.
 export function displayable(tool,args,limit=3000) {
-  if (typeof tool!=='string' || !/^[\w./:-]{1,96}$/.test(tool) || !safeText(tool) ||
+  if (typeof tool!=='string' || !/^[\w./:-]{1,96}$/.test(tool) || !approvalText(tool) ||
       typeof args!=='string' || !args || Buffer.byteLength(args)>Math.min(detailLimit,limit) ||
-      hidden.test(args.replace(/[\r\n\t]/g,''))) return false;
+      !approvalText(args)) return false;
   try {
     const obj=JSON.parse(args);
     if (!obj || typeof obj!=='object' || Array.isArray(obj)) return false;
     const text=JSON.stringify(obj);
-    const denied=/(?:password|passwd|credential|secret|token|authorization|api[._ -]?key|private[._ -]?key|cookie|\.env\b|\.ssh\b|密钥|密码|令牌)/i;
     // Inspect the decoded values too, including Unicode escapes in JSON strings.
     const check=value=>{
-      if (typeof value==='string') return !hidden.test(value.replace(/[\r\n\t]/g,'')) &&
-        !denied.test(value) && safeText(value);
+      if (typeof value==='string') return approvalText(value);
       if (value && typeof value==='object') return Object.entries(value).every(([k,v])=>check(k)&&check(v));
       return typeof value!=='number'||Number.isFinite(value);
     };
-    return check(obj) && !denied.test(tool+' '+args) && safeText(args) && safeText(text);
+    return check(obj) && approvalText(text);
   } catch { return false; }
 }
 
-// One volatile channel per running step. Only non-executable metadata survives restart.
-// No tool data, RPC identifiers or executable permission is written to the database.
-export function approvalHub(q,{notify,ready,retryMs=1200}) {
+// Approval authority and native callbacks are always in-memory only.
+export function approvalHub(q,{notify,ready,retryMs=1200,ownerReview=false,automationSince=0,onWait}) {
   const lanes=new Map();
   let closed=false;
-  q.db.exec(`CREATE TABLE IF NOT EXISTS approval_log (
-    key TEXT PRIMARY KEY, job TEXT NOT NULL, step INTEGER NOT NULL, started INTEGER NOT NULL,
-    opened INTEGER NOT NULL, ended INTEGER, outcome TEXT, finished INTEGER);
-    CREATE INDEX IF NOT EXISTS approvals_step ON approval_log(job,step,opened);
-    CREATE INDEX IF NOT EXISTS approvals_recent ON approval_log(ended);`);
-  // Nullable additions keep a rollback to an older host readable and writable.
-  q.tx(()=>{
-    const names=new Set(q.db.prepare('PRAGMA table_info(approval_log)').all().map(c=>c.name));
-    for (const [name,type] of [['target','TEXT'],['deadline','INTEGER'],['reminder','TEXT'],['decision','TEXT'],
-      ['conflict_at','INTEGER'],['second_outcome','TEXT'],['ended_by','TEXT'],
-      ['grant_activated','INTEGER'],['receipt_deadline','INTEGER'],['late_at','INTEGER'],['late_outcome','TEXT']])
-      if (!names.has(name)) q.db.exec('ALTER TABLE approval_log ADD COLUMN '+name+' '+type);
-    // Never infer an old device from the current owner of a transferred step.
-    q.run(`UPDATE approval_log SET target=(SELECT target FROM jobs WHERE id=job AND jobs.step=approval_log.step)
-      WHERE target IS NULL`);
-    // Recovery closes the step clock now, but a callback may have stopped
-    // pausing it earlier. Older rows can lack both deadlines.
-    const now=q.now();
-    q.run(`UPDATE approval_log SET
-      ended=min(?,coalesce(receipt_deadline,deadline,?)),outcome='unconfirmed',
-      ended_by=CASE WHEN receipt_deadline<=? THEN 'receipt-timeout'
-                    WHEN deadline<=? THEN 'timeout' ELSE 'restart' END
-      WHERE ended IS NULL`,now,now,now,now);
-    q.run('UPDATE approval_log SET finished=? WHERE finished IS NULL',now);
-  });
+  const db=approvalRepository(q,ownerReview);
   // Only verified live approvals may borrow wall time. On the last receipt
   // return unused time before a handoff can inherit the deadline.
   function reschedule(lane,now) {
@@ -124,17 +97,15 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
   }
   // A task grant belongs only to this in-memory execution lane. The signed
   // receiver still consumes one decision for one native DSH callback.
-  function recordDecision(row,decision) {
-    // Log the source before acknowledging a decision. No executable
-    // permission, tool data or callback identifiers are persisted.
-    requireThat(q.run('UPDATE approval_log SET decision=?,grant_activated=? WHERE key=? AND ended IS NULL AND decision IS NULL',
-      decision,['step','task'].includes(decision)?0:null,row.key)===1);
-  }
+  function recordDecision(row,decision) { db.decide(row.key,decision); }
   const awaitingProtection=lane=>lane.grant?.scope==='full' &&
-    [...lane.pending.values()].some(r=>r.reason==='protected');
+    [...lane.pending.values()].some(r=>r.reason==='protected' && !r.review);
   function automatic(row) {
     const {grant}=row.lane;
-    if (!row.choice && row.reason && !row.tool) {
+    // A masked request is never covered by step or editing grants. Only
+    // new work in an explicitly enabled Full Access lane may be automated.
+    if (row.review && !(row.verified && row.lane.automatic && grant?.scope==='full')) return;
+    if (!row.choice && row.reason && !row.tool && !row.review) {
       recordDecision(row,'blocked-'+row.reason);
       row.choice='rejected';
       // A protected request is refused in isolation only under persistent
@@ -142,7 +113,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       if (row.reason!=='protected' || grant?.scope!=='full') revoke(row.lane,'rejected');
       return;
     }
-    if (!row.choice && row.tool && grant?.active && !awaitingProtection(row.lane) &&
+    if (!row.choice && (row.tool || row.review) && grant?.active && !awaitingProtection(row.lane) &&
         (grant.scope==='step' || grant.scope==='full' ||
           row.editRoot && row.editRoot===grant.editRoot)) {
       row.choice='allowed-once';
@@ -163,9 +134,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     if (!row.pending.has(row.key)) return;
     const {lane}=row, grant=lane.grant;
     const activate=grant?.origin===row.key && row.delivered && outcome==='allowed-once' && at<due(row);
-    const written=q.run(`UPDATE approval_log SET ended=?,outcome=?,ended_by=?,
-      grant_activated=coalesce(?,grant_activated) WHERE key=? AND ended IS NULL`,
-      at,outcome,source,activate?1:null,row.key);
+    const written=db.settle(row,outcome,at,source,activate);
     // A replacement host may already have closed this row during recovery.
     if (!written) {
       requireThat(lanes.get(lane.id)!==lane);
@@ -179,7 +148,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     if (grant) {
       if (source==='receipt-timeout') revoke(lane,'receipt-timeout');
       else if (at>=row.deadline) revoke(lane,'expired');
-      else if (row.reason==='protected' && grant.scope==='full') {
+      else if (!row.review && row.reason==='protected' && grant.scope==='full') {
         if (source!=='device' || !row.delivered || outcome!=='rejected') revoke(lane,'unconfirmed');
       }
       else if (outcome!=='allowed-once') revoke(lane,outcome);
@@ -211,7 +180,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         cancelled && !r.choice?'cancelled':'stopped';
       settle(r,'unconfirmed',Math.min(now,due(r)),source);
     }
-    q.run('UPDATE approval_log SET finished=? WHERE job=? AND step=? AND finished IS NULL',q.now(),lane.id,lane.step);
+    db.finish(lane);
   }
   function live(lane) {
     if (!lane || lanes.get(lane.id)!==lane) return false;
@@ -243,7 +212,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       for (const [key,item] of lane.uploads) if (item.until<=q.now()) lane.uploads.delete(key);
       refreshLane(lane,q.now());
     }
-    q.run('DELETE FROM approval_log WHERE job NOT IN (SELECT id FROM jobs)');
+    db.sweep();
   }
   async function remind(lane,row) {
     const {id:job,target,pending}=lane;
@@ -258,7 +227,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       if (closed || status==='skipped' && row.reminder ||
           row.reminder==='unconfirmed' && status!=='sent') return;
       row.reminder=status;
-      q.run('UPDATE approval_log SET reminder=? WHERE key=?',status,key);
+      db.remind(key,status);
     }
     // Same provider UUID on a single transport retry. Never queue another prompt
     // for an accepted, expired or already answered request.
@@ -304,8 +273,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     if (ending?.expired) settle(ending,'unconfirmed',ending.deadline,'timeout');
     if (lane.retired.has(key)) {
       if (kind==='end' && lane.retired.get(key)===null) {
-        q.run(`UPDATE approval_log SET late_at=?,late_outcome=?
-          WHERE key=? AND job=? AND step=? AND late_at IS NULL`,now,data.outcome,key,id,step);
+        db.late(now,data,key,id,step);
         lane.retired.set(key,data.outcome);
       }
       if (kind==='end' && lane.retired.get(key)!==data.outcome) {
@@ -313,8 +281,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         // conflicting report to switch automatic approval back on.
         lane.conflict=true;
         revoke(lane);
-        q.run(`UPDATE approval_log SET conflict_at=?,second_outcome=?
-          WHERE key=? AND job=? AND step=? AND conflict_at IS NULL`,now,data.outcome,key,id,step);
+        db.conflict(now,data,key,id,step);
         return {key,closed:true,conflict:true};
       }
       return {key,closed:true};
@@ -352,9 +319,13 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       kind='open';
     }
     if (kind==='open') {
-      const reason=data.reason;
+      const {reason,review,bytes,verified}=data;
+      const manual=ownerReview && exact(data,['kind','key','deadline','tool','args','reason','review','bytes',...(verified===true?['verified']:[])]) &&
+        data.tool===null && data.args===null && ['protected','oversize'].includes(reason) &&
+        ['read','write','edit','command','other'].includes(review) && Number.isSafeInteger(bytes) && bytes>0 &&
+        (reason==='oversize' ? bytes>detailLimit : bytes<=detailLimit);
       requireThat((digest || !uploads.has(key)) &&
-        (exact(data,['kind','key','deadline','tool','args']) ||
+        (manual || exact(data,['kind','key','deadline','tool','args']) ||
          (exact(data,['kind','key','deadline','tool','args','reason']) &&
           data.tool===null && data.args===null && hiddenReasons.includes(reason))) &&
         Number.isSafeInteger(data.deadline) && data.deadline<=lane.expires &&
@@ -366,8 +337,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         const waitLimit=lane.reserve ? (lane.waitStart??now)+lane.expires-lane.base : lane.expires;
         const deadline=Math.min(data.deadline,now+lane.windowMs,waitLimit);
         if (deadline<=now) return {key,closed:true};
-        q.run('INSERT INTO approval_log(key,job,step,started,opened,target,deadline) VALUES(?,?,?,?,?,?,?)',
-          key,id,step,lane.started,now,target,deadline);
+        db.open(lane,data,now,deadline);
         uploads.delete(key);
         row={...data,digest,editRoot,requested:data.deadline,deadline,
           lane,pending,retired:lane.retired,opened:now};
@@ -376,7 +346,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
         if (notify) void Promise.resolve().then(()=>remind(lane,row))
           .catch(()=>console.warn('[room] approval reminder unconfirmed'));
       }
-      requireThat(row.editRoot===editRoot && row.digest===digest && row.reason===reason && row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
+      requireThat(row.verified===verified && row.review===review && row.bytes===bytes && row.editRoot===editRoot && row.digest===digest && row.reason===reason && row.tool===data.tool && row.args===data.args && row.requested===data.deadline);
     } else if (kind==='end') {
       uploads.delete(key);
       if (row) settle(row,data.outcome,now);
@@ -393,14 +363,16 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       const until=Math.min(now+receiptWindow,row.deadline);
       q.tx(()=>{
         if (row.choice==='allowed-once' && (row.decision==='auto'||row.decision==='full')) recordDecision(row,row.decision);
-        requireThat(q.run('UPDATE approval_log SET receipt_deadline=? WHERE key=? AND ended IS NULL',until,key)===1);
+        db.delivered(until,key);
       });
       row.receiptDeadline=until;
       row.delivered=true;
       reschedule(lane,now);
     }
+    const first=row.last==null;
     row.last=now;
-    return {key,deadline:row.deadline,choice:row.choice||null};
+    if (first && !row.choice) onWait?.();
+    return {key,deadline:row.deadline,choice:row.choice||null,...(row.review && row.choice==='allowed-once'?{reviewed:true}:{})};
   }
   function stepPolicy(lane) {
     return {job:lane.id,step:lane.step,target:lane.target,mode:lane.mode,routine:lane.routine,...(lane.native?{native:true}:{}),
@@ -419,6 +391,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     // An owner opt-in never promotes a queued or running job retroactively.
     if (target==='mac' && policy?.mode==='full' && policy.device &&
         policy.since>0 && (policy.eligible===true || job.created>policy.since) && job.goal) {
+      lane.automatic=Number.isSafeInteger(automationSince) && automationSince>0 && job.created>automationSince;
       lane.grant={scope:'full',key:randomUUID().replaceAll('-',''),active:true,confirmed:0};
     }
     lanes.set(id,lane);
@@ -446,7 +419,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     }
     const row=lane.pending.get(key), now=q.now();
     requireThat(row && !row.choice && now<row.deadline && now-row.last<15000 &&
-      (choice==='rejected' || (['allowed-once','allow-task','allow-step'].includes(choice) && row.tool!==null)));
+      (choice==='rejected' || (row.review && choice==='allow-reviewed') || (['allowed-once','allow-task','allow-step'].includes(choice) && row.tool!==null)));
     if (choice==='allow-task'||choice==='allow-step') {
       const edits=choice==='allow-task';
       requireThat((!edits||row.editRoot) && !lane.grant && !lane.conflict && lane.goal && ![...lane.pending.values()].some(r=>r.choice==='rejected'));
@@ -456,6 +429,12 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       row.decision=edits?'task':'step';
       row.choice='allowed-once';
       return '已提交，正在等待原设备确认。';
+    }
+    if (choice==='allow-reviewed') {
+      recordDecision(row,'reviewed');
+      row.decision='reviewed';
+      row.choice='allowed-once';
+      return '已提交本次允许，等待原设备确认。';
     }
     recordDecision(row,choice==='rejected'?'reject':'once');
     if (choice==='rejected') revoke(lane,'rejected');
@@ -469,6 +448,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       for (const r of lane.pending.values()) {
         approvals.push({job:lane.id,step:lane.step,target:lane.target,key:r.key,tool:r.tool,args:r.args,...(r.reason?{reason:r.reason}:{}),
           deadline:due(r),choice:r.choice||null,expired:!!r.expired,connected:now-r.last<15000,
+          ...(r.review?{review:r.review,bytes:r.bytes}:{}),
           ...(r.editRoot?{editRoot:r.editRoot}:{}),
           ...(r.tool && !r.choice && !lane.grant && !lane.conflict && lane.goal &&
             ![...lane.pending.values()].some(x=>x.choice==='rejected') ? {stepGoal:lane.goal,...(r.editRoot?{taskGoal:lane.goal}:{})}:{}),
@@ -476,9 +456,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       }
     }
     // Only the bounded history window. Overlapping approvals suspend a single clock.
-    const history=jobs.length?q.db.prepare(`SELECT ${receiptColumns},a.started,a.finished
-      FROM approval_log a JOIN jobs j ON j.id=a.job AND j.step=a.step
-      WHERE a.job IN (${jobs.map(()=>'?').join(',')}) ORDER BY a.opened,a.rowid`).all(...jobs.map(j=>j.id)):[];
+    const history=db.timings(jobs);
     for (const j of jobs) {
       const rows=history.filter(r=>r.job===j.id);
       if (!rows.length) continue;
@@ -508,11 +486,7 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     }
     const lane=lanes.get(job);
     if (lane?.step===step && lane.target===target && live(lane)) refreshLane(lane,q.now());
-    const rows=q.db.prepare(`SELECT ${receiptColumns},a.rowid AS slot,coalesce(a.reminder,'unknown') AS reminder
-      FROM approval_log a JOIN jobs j ON j.id=a.job
-      WHERE a.job=? AND a.step=? AND a.target=? AND a.ended IS NOT NULL
-        AND (a.ended,a.rowid)<(?,?) ORDER BY a.ended DESC,a.rowid DESC LIMIT 41`)
-      .all(job,step,target,ended,slot);
+    const rows=db.historyFor(job,step,target,ended,slot);
     const edge=rows[39];
     return {rows:rows.slice(0,40).map(projectReceipt),next:rows.length>40?edge.ended+'-'+edge.slot:null};
   }
@@ -527,13 +501,8 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
     }
     // Checking liveness above may have closed a callback. Include that
     // receipt in this snapshot instead of waiting for a second refresh.
-    const approvalHistory=q.db.prepare(`SELECT ${receiptColumns},coalesce(a.reminder,'unknown') AS reminder
-      FROM approval_log a JOIN jobs j ON j.id=a.job
-      WHERE a.ended IS NOT NULL ORDER BY a.ended DESC,a.rowid DESC LIMIT ?`).all(q.options().approvalHistory??24).map(projectReceipt);
-    const blockedApprovals=q.db.prepare(`SELECT j.id AS job,j.step,j.target,j.updated
-      FROM jobs j JOIN step_reports s ON j.id=s.id AND j.step=s.step
-      WHERE j.state='paused' AND s.outcome='needs_approval' ORDER BY j.updated DESC LIMIT 16`).all();
-    return {approvalHistory,blockedApprovals,taskGrants,stepPolicies};
+    const {approvalHistory,blockedApprovals}=db.recent();
+    return {approvalHistory:approvalHistory.map(projectReceipt),blockedApprovals,taskGrants,stepPolicies};
   }
   function changeMode(){
     // Removing full access takes effect before the next request. Explicit
@@ -543,5 +512,14 @@ export function approvalHub(q,{notify,ready,retryMs=1200}) {
       else if(!lane.grant && !lane.reason)lane.reason='changed';
     }
   }
-  return {start,device,decide,state,history,historyFor,sweep,changeMode,close:()=>{closed=true;for(const l of lanes.values())stop(l)}};
+  // Consult live callbacks only. Progress text and history cannot add capacity.
+  function waiting(target) {
+    const now=q.now();
+    for(const lane of lanes.values()) if(lane.target===target) {
+      for(const row of lane.pending.values()) if(!row.choice && (row.tool || row.review) &&
+          now<row.deadline && now-row.last<15000 && live(lane)) return true;
+    }
+    return false;
+  }
+  return {start,device,decide,state,history,historyFor,sweep,changeMode,waiting,close:()=>{closed=true;for(const l of lanes.values())stop(l)}};
 }

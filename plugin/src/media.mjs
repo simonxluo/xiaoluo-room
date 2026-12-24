@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { digest, extensions, limit, name, validate } from './files.mjs';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 const exec = promisify(execFile);
 const movie = ext => ['mp4','m4v','mov','mkv','webm'].includes(ext);

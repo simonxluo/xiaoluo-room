@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { hash } from './queue.mjs';
+import { locallyVerifiable } from './privacy.mjs';
+import { hash } from './utils.mjs';
 import { approvalWindow, displayable, detailLimit, partSize } from './approval-hub.mjs';
 
 // An approval remains bound to the original in-process DSH callback. Never
@@ -43,7 +44,7 @@ async function reportEnd(exchange,receipt,deadline,signal) {
     }
   }
 }
-export function approvalsFor({session,calls,job,signal,exchange,details=false,interval=2000,windowMs=approvalWindow,clock}) {
+export function approvalsFor({session,calls,job,signal,exchange,ownerReview=false,details=false,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
   let closed=false,blocked=false;
   function done(r,outcome) {
@@ -65,18 +66,19 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     const r=pending.get(e.interactionId);
     if (r) done(r,e.outcome);
   }
-  function respond(r,choice) {
+  function respond(r,choice,reviewed=false) {
     if (pending.get(r.id)!==r || r.sent) return;
     r.sent=true;
     clearTimeout(r.timer);
     r.stop.abort();
-    const reply=submit(r,choice).finally(()=>responses.delete(reply));
+    const reply=submit(r,choice,reviewed).finally(()=>responses.delete(reply));
     responses.add(reply);
     return reply;
   }
-  async function submit(r,choice) {
+  async function submit(r,choice,reviewed) {
     const current=!r.capture || (!r.capture.signal?.aborted && calls?.get(r.interaction.payload.callId)===r.capture);
-    const allow=current && choice==='allowed-once' && r.tool!==null && r.deadline>Date.now() &&
+    const original=r.review && reviewed===true && r.matches();
+    const allow=current && choice==='allowed-once' && (r.tool!==null || original) && r.deadline>Date.now() &&
       !closed && !signal.aborted && !r.interaction.recovered;
     const outcome=allow?'allowed-once':'rejected';
     try {
@@ -93,6 +95,7 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
   async function run(r) {
     const {key,stop,tool,args}=r;
     let open={kind:'open',key,deadline:r.deadline,tool,args,...(r.reason?{reason:r.reason}:{})};
+    if (r.review) Object.assign(open,{review:r.review,bytes:r.bytes,...(r.verified?{verified:true}:{})});
     let bytes,index=0,total=0;
     if (details && args && Buffer.byteLength(args)>3000) {
       bytes=Buffer.from(args);
@@ -124,10 +127,10 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
           r.deadline=reply.deadline;
           arm(r);
         }
-        if (r.tool===null) return respond(r,'rejected');
-        if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice);
+        if (r.tool===null && !r.review) return respond(r,'rejected');
+        if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice,reply.reviewed);
       } catch (e) {
-        if (r.tool===null || e?.status===403 || e?.status===401) return respond(r,'rejected');
+        if ((!r.review && r.tool===null) || e?.status===403 || e?.status===401) return respond(r,'rejected');
       }
       await delay(interval,undefined,{signal:stop.signal}).catch(()=>{});
     }
@@ -155,17 +158,31 @@ export function approvalsFor({session,calls,job,signal,exchange,details=false,in
     let reason;
     if (details && !visible) {
       if (!raw) reason='unverified';
-      else if (Buffer.byteLength(raw)>detailLimit) reason='oversize';
       else {
         try {
           const obj=JSON.parse(raw);
-          reason=obj && typeof obj==='object' && !Array.isArray(obj)?'protected':'invalid';
+          reason=obj && typeof obj==='object' && !Array.isArray(obj)?(Buffer.byteLength(raw)>detailLimit?'oversize':'protected'):'invalid';
         } catch {reason='invalid'}
       }
     }
     const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
       tool:visible?p.toolName:null,args:visible?raw:null,reason,editRoot:visible?captured?.editRoot:undefined,
       capture:captured?.live?captured:undefined};
+    // Keep the original on its own device. Transmit a closed vocabulary
+    // only, including for custom tools whose names may contain private data.
+    if (ownerReview && (reason==='protected'||reason==='oversize') &&
+        typeof p.toolName==='string' && p.toolName && !e.recovered) {
+      const {toolName,callId}=p;
+      r.review=['read','write','edit'].includes(toolName.replace(/^files[.]/,''))?toolName.replace(/^files[.]/,''):
+        ['bash','shell','exec','pwsh'].includes(toolName)?'command':'other';
+      r.bytes=Buffer.byteLength(raw);
+      r.verified=!!captured?.live && Object.isFrozen(captured.args) && locallyVerifiable(toolName,raw);
+      // On hosts without a retirement event the map entry was consumed
+      // above. Recheck that one snapshot without making it reusable.
+      const original=captured && !captured.live ? new Map([[callId,captured]]) : calls;
+      r.matches=()=>e.payload===p && p.sessionId===session && p.approvalId===id &&
+        p.callId===callId && p.toolName===toolName && operation(p,e.toolCall,original)===raw;
+    }
     pending.set(id,r);
     if (pending.size>8 || e.recovered || deadline<=Date.now()) {
       void respond(r,'rejected');

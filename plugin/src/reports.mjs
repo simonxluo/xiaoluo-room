@@ -2,7 +2,7 @@ import { upload,spool } from './file-mac.mjs';
 import { open, rename, readFile, readdir, lstat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 import { safeText } from './privacy.mjs';
 import { validate,name as mediaName } from './files.mjs';
 

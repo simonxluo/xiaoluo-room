@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { permittedText } from './privacy.mjs';
 import { randomUUID } from 'node:crypto';
 import { limit, validate, verified, preflight } from './files.mjs';
-import { requireThat } from './queue.mjs';
+import { requireThat } from './utils.mjs';
 
 // Use one non-redirecting stream; never read a movie into a multipart Buffer.
 export function feishu({ appId, secret, recipient, request = fetch }) {

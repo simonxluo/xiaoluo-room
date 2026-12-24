@@ -1,5 +1,5 @@
 import {channel} from 'node:diagnostics_channel';
-import {requireThat,hash} from './queue.mjs';
+import {requireThat,hash} from './utils.mjs';
 import {approvalCapable} from './protocol.mjs';
 
 // This is the complete owner-editable vocabulary. No addresses, paths, keys,

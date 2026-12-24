@@ -147,7 +147,7 @@ export function receiptStatus(row) {
   const scope = {step:'本步授权', task:'常规编辑授权'}[decision];
   const source = scope ? scope + (row.grantActivated === true ? '曾生效' :
     row.grantActivated === false ? '未生效' : '是否生效未知') :
-    {full:'Full Access 自动批准', auto:'已自动允许', once:'已提交单次允许', reject:'已提交拒绝'}[decision];
+    {full:'Full Access 自动批准', auto:'已自动允许', once:'已提交单次允许', reviewed:'已核对原设备并单次允许', reject:'已提交拒绝'}[decision];
   if (outcome === 'allowed-once') {
     if (decision === 'reject') return timing + '已提交拒绝，但设备报告允许，请核对执行结果';
     if (scope) return timing + '已允许一次 · ' + source + (row.receiptExpired ? '，请核对执行结果' : '');
