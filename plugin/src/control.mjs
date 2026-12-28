@@ -1,3 +1,5 @@
+import {planIntent,statusText} from './intent.mjs';
+import {bindingOf} from './request-repository.mjs';
 import {protocol} from './features.mjs';
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
 import { checkRelease } from './release.mjs';
@@ -76,7 +78,7 @@ export function describe(state, resources=false) {
   }
   return lines.join('\n');
 }
-export function command(event, { owner, chat, allowed, room, report, natural=false }) {
+export function command(event, { owner, chat, allowed, room, report, natural=false, mediaGoal }) {
   const m=event?.message;
   if (m?.chat_type!=='p2p'||m.message_type!=='text'||event.sender?.sender_type!=='user') return false;
   let text;
@@ -88,16 +90,44 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   const inspect=/^\/协作\s+(?:进度|校验)\s+([0-9a-f]{8,32})\s*$/i.exec(text);
   const info=/^\/协作\s+(状态|资源)\s*$/.exec(text);
   const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:现在|目前)?\s*(?:在吗|(?:是否|是不是)\s*在线吗?|在线吗|状态|任务进度(?:怎么样了?)?|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
-  const route=!explicit && natural===true && room?.options?.().naturalMac!==false && !m.parent_id && !m.root_id && !m.thread_id && (status || quick || macIntent(text));
-  if (!explicit && !route) return false;
-  if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)
-    || !m.create_time || !(Math.abs(Date.now()-Number(m.create_time))<300000)) return true;
+  const direct=!explicit && natural===true && !m.parent_id && !m.root_id && !m.thread_id;
+  const enabled=direct && room?.options?.().naturalMac!==false;
+  const media=direct && room?.options?.().naturalMedia!==false && mediaGoal?.(text);
+  const match=/^\/协作\s+(mac|server|服务器|自动)(?:\s+([0-9]{1,3})m)?\s+([\s\S]+)$/i.exec(text);
+  const automatic=match?.[1]==='自动';
+  const plan=automatic?planIntent(match[3],{automatic:true}):enabled && room?.origin?planIntent(text):null;
+  const route=!!(media || enabled && (status||quick||(room?.origin?plan:macIntent(text))));
+  if (!explicit && !route && !room?.origin) return false;
+  if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)) return explicit||route;
+  const fresh=m.create_time && Math.abs(Date.now()-Number(m.create_time))<300000;
   const id='feishu-'+m.message_id;
-  const tell=(kind,text)=>void Promise.resolve().then(()=>report({id:hash(kind+id).slice(0,32),
-    msg_type:'text',content:{text}})).catch(()=>console.warn('[room] status receipt uncertain'));
-  const match=route ? [text,'mac',null,text] : /^\/协作\s+(mac|server|服务器|自动)(?:\s+([0-9]{1,3})m)?\s+([\s\S]+)$/i.exec(text);
+  let source,stamp;
+  const current=()=>{try{return chat()===m.chat_id && (!source||bindingOf(room.origin())===stamp)}catch{return false}};
+  const tell=(kind,text,job)=>void Promise.resolve().then(()=>{
+    const valid=recipient=>(recipient===undefined||recipient===m.chat_id) && current() && (!job || !room.accepted || room.accepted(job.id));
+    if(valid())return report({id:hash(kind+id).slice(0,32),msg_type:'text',content:{text},valid});
+  }).catch(()=>console.warn('[room] status receipt uncertain'));
   try {
-    if (!m.chat_id || chat()!==m.chat_id) return true;
+    if (!m.chat_id || chat()!==m.chat_id) return explicit||route;
+    if(room?.origin){
+      source=room.origin();
+      if(!source?.session || source.chat!==m.chat_id){
+        if(!fresh || !explicit && !route)return explicit||route;
+        source=null;
+        tell('error','当前会话未绑定，未提交任务。请先在这里建立对话。');
+        return true;
+      }
+      stamp=bindingOf(source);
+      const prior=room.inbound(id,source);
+      if(prior)return prior!=='im';
+      if(!fresh)return explicit||route;
+      if(!explicit && !route)return ![null,'im'].includes(room.inbound(id,source,'im'));
+    }
+    if(!fresh)return explicit||route;
+    const attach=source?{origin:source,localOnly:true}:{};
+    const isRead=inspect||info||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
+      (!quick && !match && !route);
+    if(source && isRead && room.inbound(id,source,'reply'))return true;
     if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
     else if (/^\/协作\s+(?:版本|检查更新)\s*$/.test(text)) {
       const {online,worker}=room.state();
@@ -108,22 +138,47 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
           ()=>tell('version',devices+'\n暂时无法核验项目索引。'));
       } else tell('version',devices);
     }
-    else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase()));
-    else if (quick) room.create({id,target:'mac',goal:quick,quick:true});
-    else if (info || status) tell('status',describe(room.state(),info?.[1]==='资源'));
-    else if (!match) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
+    else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase(),source));
+    else if (plan?.kind==='clarify') tell('clarify',plan.text);
+    else if (quick) {
+      if(source && /进程|读文件|读取|执行|渲染|检查|磁盘|日志|查看|查一下|分支|插件|命令|自查|写入|目录|重启|内存|剩余空间|接收器|自检|调度器|CPU|GPU/iu.test(quick)){
+        room.inbound(id,source,'reply');
+        tell('clarify','快问只能讨论文字。要核对设备，请直接说需要检查的内容。');
+      }else room.create({id,target:'mac',goal:quick,quick:true,...attach});
+    }
+    else if (source && (plan?.kind==='status'||direct&&status)) {
+      const target=plan?.target??'mac';
+      const pin=room.latest(source,target);
+      const snapshot=room.state(pin??null);
+      const job=pin?snapshot.jobs.find(j=>j.id===pin):null;
+      tell('status',statusText(snapshot,job??null,target));
+    }
+    else if (info || direct&&status || plan?.kind==='status') tell('status',describe(source?room.scopedState(source):room.state(),info?.[1]==='资源'));
+    else if (!match && !route) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
+    else if(plan?.kind==='compare' && !source)tell('error','当前会话未绑定，无法安全汇总两端结果。');
     else {
-      const goal=match[3].trim();
-      const target=match[1]==='自动'?placement(goal):match[1].toLowerCase()==='mac'?'mac':'server';
-      const minutes=Number(match[2]||room.requestMinutes?.(id,target)||room.options?.()[target+'Minutes']||(target==='mac'?180:10));
-      const job=room.create({id,target,minutes,goal});
-      if (target==='mac' && job?.first && report) {
-        const lane=room.state().dispatch.mac;
-        const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位'}[lane.status];
-        tell('accepted','Mac 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。');
+      const compare=plan?.kind==='compare';
+      const goal=compare?plan.steps.mac:media||plan?.goal||match?.[3]?.trim()||text.trim();
+      const target=compare?'mac':plan?.target??(automatic?placement(goal):!match||match[1].toLowerCase()==='mac'?'mac':'server');
+      const minutes=Number(match?.[2]||room.requestMinutes?.(id,target)||room.options?.()[target+'Minutes']||(target==='mac'?180:10));
+      const job=room.create({id,target,minutes,goal,...attach,...(compare?{compare:plan.steps.server}:{})});
+      if ((target==='mac'||source) && job?.first && report) {
+        const lane=room.state().dispatch[target];
+        const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位',pressure:'等待资源恢复'}[lane.status];
+        const who=compare?'双机':target==='mac'?'Mac':'服务器';
+        tell('accepted',who+' 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。',job);
       }
     }
   } catch (e) {
+    if(!explicit && !route){
+      try{return room?.handled?.(id)===true}catch{return false}
+    }
+    if(source && stamp && !e.refused){
+      try{
+        if(room.inbound(id,source))return true;
+        room.inbound(id,source,'reply');
+      }catch{return true}
+    }
     // Older hosts do not attach a submission hint.
     if (e.submissionHint) tell('error',e.submissionHint);
     else if (e.message==='请先在控制台配对 Mac。') tell('error','请先在控制台的双机协作中配对 Mac。');

@@ -78,7 +78,7 @@ test('old receivers sending mixed finish cannot trigger success, handoff, extens
 });
 
 test('quick replies may quote status examples. Diagnostics have no message delivery',t=>{
-  for (const extra of [{quick:true,handoffs:0},{diagnostic:true}]) {
+  for (const extra of [{quick:true,handoffs:0},{diagnostic:true,goal:'连接检查'}]) {
     const {q,id,step,row}=start(t,extra);
     q.submit('mac',{id,step,op:'finish',text:'示例 {"op":"failed"}'});
     assert.equal(row().execution,'reported');

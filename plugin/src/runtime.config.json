@@ -1,11 +1,11 @@
 {
-  "version": "2.13.1",
+  "version": "2.14.0",
   "desktop": {
     "home": ".dsh",
     "state": "Library/Application Support/XiaoluoRoom",
     "profile": "profiles/desktop",
     "releases": "xiaoluo-releases",
-    "imVersion": "5.14"
+    "imVersions": ["5.14", "5.16"]
   },
   "sqlite": {
     "busyMs": 1000,

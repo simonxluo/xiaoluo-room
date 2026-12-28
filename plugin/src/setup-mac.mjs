@@ -1,6 +1,7 @@
 import { access, readFile, realpath, writeFile, mkdir } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import {env} from './env.mjs';
+import {imClientPath,loadHarnessClient} from './im-adapter.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { init } from './mac.mjs';
@@ -16,11 +17,9 @@ export async function setup({ endpoint, root, workspace, im, state }) {
   await mkdir(local,{recursive:true,mode:0o700});
   const rel = relative(share,await realpath(local));
   requireThat(rel === '..' || rel.startsWith('../') || isAbsolute(rel),'private key directory must be local');
-  const client = join(await realpath(im),'src/channels/shared/harness-client.mjs');
+  const client = await imClientPath(im);
   const adapter = join(await realpath(im),'plugin-src/host/harness-connection.mjs');
-  const pkg = JSON.parse(await readFile(join(im,'package.json'),'utf8'));
-  requireThat(pkg.name === '@xmanrui/dsh-im' && pkg.version?.startsWith(env.imVersion+'.'),'expected dsh-im '+env.imVersion+'.x');
-  requireThat(typeof (await import(pathToFileURL(client))).HarnessClient === 'function');
+  await loadHarnessClient(client);
   requireThat(typeof (await import(pathToFileURL(adapter))).harnessConnection === 'function');
   const identity = await init(local);
   const config = {state:local,root:share,workspace:work,endpoint:url.href,client,output:join(work,'room-exports')};

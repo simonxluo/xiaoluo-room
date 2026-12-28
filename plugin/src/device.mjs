@@ -25,9 +25,15 @@ async function seesProbe(root,id) {
 
 export function deviceService({q,ready,options,prefs,settings,access,approvals,versions,signal,
   storage,root,send,waitMs,ownerReview}) {
-  let lastPoll=0,worker,wake,closed=false;
+  let lastContact=0,lastPollAt=0,worker,wake,closed=false;
   const cancellation=new Map();
-  const online=()=>!!lastPoll && Date.now()-lastPoll<options().offlineSeconds*1000;
+  const fresh=at=>{
+    const age=q.now()-at;
+    return !!at && age>=0 && age<options().offlineSeconds*1000;
+  };
+  const online=()=>fresh(lastContact);
+  const presence=()=>({lastContact,lastPollAt,pollFresh:fresh(lastPollAt),pollOpen:!!wake});
+  const advertised=()=>worker?.executorReady && !fresh(lastPollAt) ? {...worker,executorReady:false} : worker;
   const features=()=>receiverFeatures(worker);
   // A v2 receiver does not poll during an approval. After it reconnects
   // allow an explicit diagnostic past an unresolved job, never another job.
@@ -65,16 +71,17 @@ export function deviceService({q,ready,options,prefs,settings,access,approvals,v
     if (v3 && data.op==='approvalCapabilities') {
       requireThat(Object.keys(data).length===3 && online());
       worker.approvalCapabilities=checkReceiverApprovals(worker,data.capabilities);
+      lastContact=q.now();
       return {protocol,accepted:true};
     }
     if (v3 && data.op==='approval') {
       const response=approvals.device(data);
-      lastPoll=Date.now();
+      lastContact=q.now();
       return response;
     }
     if (v3 && data.op === 'settings') {
       const response = settings.report(data,worker);
-      lastPoll = Date.now();
+      lastContact=q.now();
       return response;
     }
     const terminal = ['finish','handoff','uncertain','needs_input','needs_approval','failed'];
@@ -92,33 +99,42 @@ export function deviceService({q,ready,options,prefs,settings,access,approvals,v
       requireThat(!data.artifact && (data.text===undefined || caps));
       const negotiated=receiverFeatures(caps);
       const extension = negotiated.settings ? {settingsVersion} : {};
-      if (negotiated.reports) {
-        if (online() && worker?.version===caps.version && worker.mode===caps.mode && worker.approvalCapabilities)
-          caps.approvalCapabilities=worker.approvalCapabilities;
-        if (data.op==='poll') {
-          extension.approvalCapabilities=1;
-          extension.reportedPolicy=caps.approvalCapabilities?.policy??null;
-        }
-      }
       if (negotiated.meeting) extension.meeting=prefs.meeting();
-      const negotiate = extension.settingsVersion && (!online() || !features().settings || worker.mode!==caps.mode);
-      if (data.op==='poll') requireThat(!wake,'only one listener');
-      else requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
-      lastPoll = Date.now();
-      worker = caps;
-      versions.observe(caps);
       if (data.op === 'status') {
+        requireThat(typeof data.id==='string' && /^[0-9a-f]{32}$/.test(data.id) && Number.isSafeInteger(data.step));
+        lastContact=q.now();
         const j = q.get(data.id);
-        const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>Date.now();
+        const active = j?.target==='mac' && j.step===data.step && j.state==='running' && j.expires>lastContact;
         if (!caps) return {active};
+        // A running step echoes the advertisement captured at claim. After a
+        // Host restart retain enough information for settings and diagnostics
+        // until the first poll, without claiming that the executor is ready.
+        if (active && !lastPollAt && !worker) worker={...caps,executorReady:false};
         if (active) q.heartbeat(data.id,data.step);
         if (active && j.diagnostic && root) extension.probeVisible=await seesProbe(root,j.id);
         return {active,protocol,...extension,closed:j?.target==='mac' && j.step===data.step &&
           ['done','cancelled'].includes(j.state),probe:q.offer('mac','diagnostic')};
       }
+      requireThat(!wake,'only one listener');
+      const freshPoll=fresh(lastPollAt);
+      const negotiate = extension.settingsVersion && (!freshPoll || !features().settings || worker.mode!==caps.mode);
+      if (negotiated.reports) {
+        if (freshPoll && worker?.version===caps.version && worker.mode===caps.mode && worker.approvalCapabilities)
+          caps.approvalCapabilities=worker.approvalCapabilities;
+        extension.approvalCapabilities=1;
+        extension.reportedPolicy=caps.approvalCapabilities?.policy??null;
+      }
+      lastContact=lastPollAt=q.now();
+      worker=caps;
+      versions.observe(caps);
       const next = () => versions.locked()?null:caps ? q.offer('mac','diagnostic') ||
         (caps.executorReady ? (negotiated.pool&&q.offer('mac','quick')) || q.offer('mac','work') : null) : q.offer('mac') || legacyProbe();
-      const timeout=versions.locked()?Math.min(waitMs??env.timing.updatePollMs,env.timing.updatePollMs):(waitMs??options().longPollSeconds*1000);
+      // If work is already queued, a waiting Host should check DSH again
+      // promptly. Leave healthy and idle long polls at their configured length.
+      const retry=versions.locked() || (negotiated.pool && !caps.executorReady &&
+        (q.offer('mac','quick') || q.offer('mac','work')));
+      const timeout=retry ? Math.min(waitMs??env.timing.updatePollMs,env.timing.updatePollMs)
+        : waitMs??options().longPollSeconds*1000;
       if (!next() && !cancellation.size && timeout > 0) {
         await new Promise(resolve => {
           // Register the first poll like any other, but advertise the new
@@ -149,7 +165,7 @@ export function deviceService({q,ready,options,prefs,settings,access,approvals,v
     const report=Object.hasOwn(data,'capabilities')?checkReceiverApprovals(worker,data.capabilities):null;
     const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     if (report) worker.approvalCapabilities=report;
-    lastPoll = Date.now();
+    lastContact=q.now();
     if (data.op !== 'progress') signal();
     // Only advertise a layout identifier. Never send or accept a remote path.
     const layout=data.fileV1===1 ? {fileV1:1,hasInputs:!!storage.inputs} : v3 && data.op==='claim' && root && basename(resolve(root))==='room-media' &&
@@ -177,16 +193,16 @@ export function deviceService({q,ready,options,prefs,settings,access,approvals,v
     return v3 ? {state,protocol,...layout} : {state};
   }
   return {
-    device,online,features,
-    get worker(){return worker;},
-    get lastPoll(){return lastPoll;},
-    current:()=>online()?worker:null,
+    device,online,features,presence,
+    get worker(){return advertised();},
+    get lastPoll(){return lastContact;}, // Legacy owner views use this for lastContact.
+    current:()=>online()?advertised():null,
     wake:()=>wake?.(),
     cancel(id,step) {
       if(cancellation.size>=32)cancellation.delete(cancellation.keys().next().value);
       cancellation.set(id,{id,step});
     },
-    reset(){lastPoll=0; worker=undefined; cancellation.clear();},
+    reset(){lastContact=lastPollAt=0; worker=undefined; cancellation.clear();},
     close(){closed=true; wake?.();}
   };
 }

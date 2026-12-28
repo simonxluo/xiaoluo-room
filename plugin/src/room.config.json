@@ -12,6 +12,7 @@
   "jobsPerMinute": {"value": 6, "min": 1, "max": 12},
   "naturalMac": {"value": true},
   "naturalMedia": {"value": true},
+  "compareWaitSeconds": {"value": 60, "min": 15, "max": 180},
   "longPollSeconds": {"value": 25, "min": 10, "max": 30},
   "offlineSeconds": {"value": 75, "min": 60, "max": 300},
   "staleMinutes": {"value": 2, "min": 1, "max": 60},

@@ -41,7 +41,7 @@ test('waiting work skips running, failed, paused, cancelled and mixed predecesso
 
 test('only a new explicit dependency is gated; immutable edges, valid roots, no quick or probe',()=>{
   const q=new Queue(':memory:');
-  const a=q.create(task()), probe=q.create(task({diagnostic:true})), quick=q.create(task({quick:true,handoffs:0}));
+  const a=q.create(task()), probe=q.create(task({diagnostic:true,goal:'连接检查'})), quick=q.create(task({quick:true,handoffs:0}));
   const child=task({after:a.id});
   for(const after of [null,'',id(),a.id.slice(0,8),child.id,probe.id,quick.id])
     assert.throws(()=>q.create({...child,after}));

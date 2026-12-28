@@ -432,7 +432,7 @@ test('real HTTP adapter accepts signed file checks only on a running negotiated 
   const server=createServer(room.handleFile);
   await new Promise(done=>server.listen(0,'127.0.0.1',done));
   t.after(()=>{server.closeAllConnections();server.close();});
-  const j=room.create({id:'probe-http',diagnostic:true,goal:'probe',target:'mac'});
+  const j=room.create({id:'probe-http',diagnostic:true,goal:'连接检查',target:'mac'});
   await call({op:'poll',text:'xl3/2.11.3/host/ready'});
   await call({protocol:3,op:'claim',id:j.id,step:0,fileV1:1});
   const req={method:'POST',headers:{'x-room-envelope':Buffer.from(envelope(key,{op:'probe',id:j.id,step:0})).toString('base64url')}};

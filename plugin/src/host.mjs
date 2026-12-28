@@ -1,3 +1,4 @@
+import {bindingOf} from './request-repository.mjs';
 import {embeddedChat} from './chat.mjs';
 import {track,witness} from './storage.mjs';
 import {fileHost,fileRoute} from './file-host.mjs';
@@ -23,7 +24,7 @@ function approvalPage(link) {
   return '\n'+url.href;
 }
 
-export function host({ storage, ownerReview=false, automationSince=0, approvalStandby=false, releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs }) {
+export function host({ origin, protectWrites=false, storage, ownerReview=false, automationSince=0, approvalStandby=false, releaseRoot, db, root, link, server, send, principal, ready: connected = () => true, waitMs, capacity, handoffs }) {
   // Bind the local queue to one authenticated app + owner, including across restarts.
   const identity = () => {
     const value = principal();
@@ -34,6 +35,14 @@ export function host({ storage, ownerReview=false, automationSince=0, approvalSt
   const ready = () => connected() && identity() === bound;
   const pace=storage?.receive?bandwidth():undefined;
   const q = new Queue(db);
+  function matches(id,chat){
+    const source=q.requests.route(id);
+    if(!source)return true;
+    try{
+      const current=origin();
+      return ready() && (chat===undefined || chat===current.chat) && source.binding===bindingOf(current);
+    }catch{return false;}
+  }
   let prefs;
   q.macPaired=()=>!!q.setting('mac');
   try {
@@ -49,6 +58,8 @@ export function host({ storage, ownerReview=false, automationSince=0, approvalSt
     }
     prefs=preferences(q,handoffs,db);
     q.recover();
+    if(protectWrites)q.protectWrites();
+    q.matches=matches;
   } catch (err) { q.close(); throw err; }
   const access=accessPolicy(q);
   const options=q.options=prefs.values;
@@ -57,7 +68,7 @@ export function host({ storage, ownerReview=false, automationSince=0, approvalSt
   const settings = deviceSettings(q);
   const approvals = approvalHub(q,{ownerReview,automationSince,onWait:approvalStandby?()=>signal():null,ready,notify:({id,target,job,deadline,needed,signal})=>{
     const time=new Date(deadline).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
-    return send({id,msg_type:'text',needed,signal,content:{
+    return send({id,msg_type:'text',valid:chat=>matches(job,chat),needed:()=>matches(job)&&(!needed||needed()),signal,content:{
       text:(target==='mac'?'Mac':'服务器')+' 任务 '+job.slice(0,8)+' 需要审批。请在北京时间 '+time+
         ' 前打开审批页核对操作。'+approvalPage(link)
     }});
@@ -66,9 +77,9 @@ export function host({ storage, ownerReview=false, automationSince=0, approvalSt
   const chat=storage?.chat ? embeddedChat(q,ready) : null;
   const roots=id=>q.files?.local(id)?storage.media:root;
   const versions=updates(q,catalog(releaseRoot),()=>receiver.current());
-  const shared={q,ready,options,prefs,settings,access,approvals,versions,signal};
+  const shared={q,origin,ready,options,prefs,settings,access,approvals,versions,signal};
   const receiver=deviceService({...shared,storage,root,send,waitMs,ownerReview});
-  const delivery=deliveryService({q,signal,options,roots,pace,link,send,split:storage?.splitDelivery});
+  const delivery=deliveryService({q,matches,signal,options,roots,pace,link,send,split:storage?.splitDelivery});
   const scheduler=schedulerService({q,signal,ready,options,prefs,approvals,approvalStandby,
     receiver,delivery,server,capacity,ownerReview});
   const owner=ownerService({...shared,receiver,capacity,roots,pace,storage});

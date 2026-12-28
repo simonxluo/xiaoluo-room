@@ -19,7 +19,7 @@ https://raw.githubusercontent.com/simonxluo/xiaoluo-room/main/market/index.json
 | execution | 适用场景 | 依赖 |
 |---|---|---|
 | meeting | 默认，仅使用会议室 | 设置下表中的会议地址，未设置时不连接 |
-| mac | macOS Desktop 上接收签名任务 | role 选 mac，使用已配对的本机状态目录和 Desktop 中的 `@xmanrui/dsh-im` 5.14.x |
+| mac | macOS Desktop 上接收签名任务 | role 选 mac，使用已配对的本机状态目录和 Desktop 中的 `@xmanrui/dsh-im` 5.14.x 或 5.16.x |
 | server | DSH Web 上运行任务调度 | role 选 server 或 server-lead，需要可信的本地 `xiaoluoBridge` 服务 |
 
 仅安装插件不会启用远程控制。Mac 模式读 `~/Library/Application Support/XiaoluoRoom/room.patch.yml` 中由 `src/setup-mac.mjs` 生成的 JSON 配对数据（目录 0700、文件 0600）。插件忽略旧入口与脚本路径，从 Desktop profile 解析 IM 适配器。已有旧接收器的机器先备份并验证独立恢复方式，空闲时解除旧入口，同次切换到 mac 模式。保留配置文件、设备密钥和回执数据库，禁止同时启动两份接收器。若仅有远程连接且无法回退，先保持 meeting 模式。

@@ -19,7 +19,7 @@ export function readEnv(source=process.env,home=homedir()) {
       defaultHome,dshHome,state:join(home,desktop.state),profile:join(dshHome,desktop.profile),
       defaultProfile:join(defaultHome,desktop.profile),releases:join(defaultHome,desktop.releases)
     }),
-    imVersion:desktop.imVersion,
+    imVersions:Object.freeze([...desktop.imVersions]),
     sqlite:Object.freeze({
       busyMs:integer('ROOM_SQLITE_BUSY_MS',sqlite.busyMs,0,5000),
       cacheKiB:integer('ROOM_SQLITE_CACHE_KIB',sqlite.cacheKiB,128,65536),

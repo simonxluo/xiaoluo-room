@@ -8,7 +8,7 @@ import { Queue } from '../src/queue.mjs';
 
 const id = n => n.toString(16).padStart(32,'0');
 const job = (n,opts={}) => ({id:id(n),target:'mac',goal:'fixture',...opts});
-const probe = n => job(n,{diagnostic:true});
+const probe = n => job(n,{diagnostic:true,goal:'连接检查'});
 const event = (n,op,opts={}) => ({id:id(n),step:0,op,...opts});
 const claim = (n,lane) => event(n,'claim',{lane});
 const finish = n => event(n,'finish',{text:'complete'});

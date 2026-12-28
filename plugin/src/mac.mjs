@@ -5,7 +5,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:cry
 import { readFile, writeFile, mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
 import {openDatabase} from './database.mjs';
-import { pathToFileURL } from 'node:url';
+import {loadHarnessClient} from './im-adapter.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './utils.mjs';
 import { envelope } from './auth.mjs';
@@ -331,7 +331,7 @@ function localHarness(config,connection) {
     },
     async check(signal) {
       if (!harness) {
-        const {HarnessClient}=await import(pathToFileURL(config.client));
+        const HarnessClient=await loadHarnessClient(config.client);
         harness=new HarnessClient({...(connection||{baseUrl:config.baseUrl}),workspace:config.workspace,
           autostart:false,rpcIdPrefix:'room',competitiveApprovals:true});
       }

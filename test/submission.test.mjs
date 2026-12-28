@@ -100,7 +100,7 @@ for(const reason of ['queue full','rate limited','diagnostic pending']){
     t.after(()=>q.close());
     const defaults=q.options();
     q.options=()=>({...defaults,maxJobs:reason==='queue full'?1:12,jobsPerMinute:reason==='rate limited'?1:6});
-    const task=()=>({id:randomUUID().replaceAll('-',''),target:'mac',goal:'test',diagnostic:reason==='diagnostic pending'});
+    const task=()=>({id:randomUUID().replaceAll('-',''),target:'mac',goal:reason==='diagnostic pending'?'连接检查':'test',diagnostic:reason==='diagnostic pending'});
     const first=q.create(task()),direct=task(),hosted=task();
     const submit=data=>q.create(data,{rejectUnresolved:true});
     assert.throws(()=>q.create(direct),new RegExp(reason));

@@ -198,7 +198,7 @@ test('a legacy mount root publishes to the negotiated directory and verifies it 
     await writeFile(join(out,'delivery.zip'),'test payload');
     return {op:'finish',text:'ok',filename:'delivery.zip'};
   }};
-  room.create({id:'check',target:'mac',goal:'test',diagnostic:true});
+  room.create({id:'check',target:'mac',goal:'连接检查',diagnostic:true});
   await once(opts);
   assert.match(room.state().jobs[0].text,/Mac 写入、服务器读取/);
   assert.deepEqual(await readdir(media),[]);

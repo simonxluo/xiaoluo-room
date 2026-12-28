@@ -21,14 +21,15 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
     ...(signal?{signal}:{}),
     headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(payload)
   });
-  return async ({ id, content, msg_type, upload, signal, needed, onStage }) => {
+  return async ({ id, content, msg_type, upload, signal, needed, valid, onStage }) => {
     onStage?.('prepare');
     const chat = recipient();
-    requireThat(/^oc_[a-z0-9]+$/i.test(chat));
+    requireThat(/^oc_[a-z0-9]+$/i.test(chat) && (!valid || valid(chat)));
     const auth = await json('auth/v3/tenant_access_token/internal',{app_id:appId,app_secret:secret()},undefined,signal);
     requireThat(!!auth.tenant_access_token);
     const headers = { Authorization:'Bearer ' + auth.tenant_access_token };
     if (upload) {
+      requireThat(recipient()===chat && (!valid || valid(chat)));
       onStage?.('upload');
       const {f,stream,image} = upload;
       const boundary = 'room-' + randomUUID();
@@ -50,7 +51,7 @@ export function feishu({ appId, secret, recipient, request = fetch }) {
       onStage?.('prepare');
     }
     if (needed && !needed()) throw Object.assign(new Error('reminder no longer needed'),{reminder:'skipped'});
-    requireThat(recipient() === chat);
+    requireThat(recipient() === chat && (!valid || valid(chat)));
     const message={receive_id:chat, msg_type,
       content:JSON.stringify(typeof content === 'function' ? content() : content), uuid:id};
     try {

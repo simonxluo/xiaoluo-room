@@ -1,3 +1,4 @@
+import {bindingOf} from './request-repository.mjs';
 import {schema} from './room-config.mjs';
 import {hash,requireThat} from './utils.mjs';
 import {publicKey} from './auth.mjs';
@@ -8,19 +9,45 @@ import {acceptParent,dependencyView,matchedReceipt} from './dependencies.mjs';
 import {dependencyLabel,deliveryLabel} from './console-view.mjs';
 import {resultState} from './results.mjs';
 
-export function ownerService({q,ready,options,prefs,settings,access,approvals,versions,signal,
+export function ownerService({q,origin,ready,options,prefs,settings,access,approvals,versions,signal,
   receiver,capacity,roots,pace,storage}) {
-  function create({id, target, goal, minutes, diagnostic, quick=false, after}) {
+  function scope(source){
+    requireThat(ready() && typeof origin==='function');
+    const key=bindingOf(source);
+    requireThat(key===bindingOf(origin()),'conversation changed');
+    return key;
+  }
+  function create({id,target,goal,minutes,diagnostic=false,quick=false,after,origin:source,localOnly=false,compare}) {
     requireThat(ready());
+    requireThat(!diagnostic || (!source && !compare && goal==='连接检查'),
+      'diagnostic accepts only a connection check');
     const key=hash(id).slice(0,32);
     const first=!q.jobs.hasRoot(key);
     if(!first && minutes==null)minutes=q.jobs.submission(key)?.minutes;
-    const job = q.create({id:key, target, goal,after,
-      quick,minutes:diagnostic||quick?schema.serverMinutes.min:minutes??options()[target+'Minutes'], diagnostic, handoffs:quick?0:options().handoffs},
-      {rejectUnresolved:true,quickAvailable:!quick || (receiver.online() && receiver.features().pool && receiver.worker.executorReady)});
-    if (job.state==='archived') return job;
+    const task={id:key,target,goal,after,quick,diagnostic,
+      minutes:diagnostic||quick?schema.serverMinutes.min:minutes??options()[target+'Minutes'],
+      handoffs:quick||localOnly||compare?0:options().handoffs,restricted:!!localOnly||!!compare};
+    const policy={rejectUnresolved:true,quickAvailable:!quick || (receiver.online() && receiver.features().pool && receiver.worker.executorReady)};
+    let job;
+    if(source){
+      const tasks=[task];
+      if(compare){
+        requireThat(!quick && !after && target==='mac' && typeof compare==='string');
+        tasks.push({...task,id:hash(id+'/server').slice(0,32),target:'server',goal:compare,minutes:Math.min(schema.serverMinutes.max,task.minutes)});
+      }
+      job=q.route(tasks,scope(source),policy);
+    }else{
+      requireThat(!compare && !q.requests.route(key));
+      job=q.create(task,policy);
+    }
+    if(job.state==='archived') return job;
     signal();
-    return {...job,first};
+    return {...job,first:job.first??first};
+  }
+  function inbound(id,source,handler) {
+    const binding=scope(source), key=hash(id).slice(0,32);
+    requireThat(handler===undefined||handler==='im'||handler==='reply');
+    return handler?q.requests.select(key,binding,handler):q.requests.identify(key,binding);
   }
   function owner(data) {
     const {op,id,value,step} = data;
@@ -60,6 +87,7 @@ export function ownerService({q,ready,options,prefs,settings,access,approvals,ve
     if (op==='new' || op==='newAfter' || op==='probe') {
       requireThat(op==='newAfter'?typeof data.after==='string':data.after===undefined);
       const diagnostic = op === 'probe';
+      requireThat(!diagnostic || (!data.quick && !data.goal && (!value || value==='连接检查')));
       const job = create({id,target:data.target,goal:diagnostic?'连接检查':value,minutes:data.minutes,diagnostic,quick:data.quick,after:data.after});
       if(job.state==='archived'){
         const record=q.jobs.submission(job.id);
@@ -79,13 +107,21 @@ export function ownerService({q,ready,options,prefs,settings,access,approvals,ve
   function approvalState(jobs) {
     requireThat(ready());
     const key=q.setting('mac'), contact=receiver.online();
-    return {access:access.state(),reviewPolicy:1,now:Date.now(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:receiver.lastPoll,
+    return {access:access.state(),reviewPolicy:1,now:Date.now(),presence:receiver.presence(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:receiver.lastPoll,
       features:receiverFeatures(contact?receiver.worker||{protocol:legacyProtocol}:null),
       approvalMinutes:{server:options().approvalMinutes,mac:contact?effectiveMinutes(receiver.worker,options().approvalMinutes):null},
       worker:contact?receiver.worker||{protocol:legacyProtocol}:null,approvals:approvals.state(jobs),...approvals.history()};
   }
   return {
     owner,create,
+    ...(origin?{origin,inbound,
+      handled:id=>{
+        const key=hash(id).slice(0,32),record=q.requests.route(key);
+        return record?record.route!=='im':q.jobs.hasRoot(key);
+      },
+      latest:(source,target)=>q.requests.latest(scope(source),target),
+      accepted:id=>{const j=q.get(id);return !!j&&['queued','running'].includes(j.state)}
+    }:{}),
     requestUpdate(data){ requireThat(ready()); return versions.request(data); },
     requestMinutes(id,target){
       requireThat(ready());
@@ -93,14 +129,29 @@ export function ownerService({q,ready,options,prefs,settings,access,approvals,ve
     },
     preferences(){
       requireThat(ready());
-      return {...prefs.state(receiver.current()),versions:versions.info(),online:receiver.online(),paired:!!q.setting('mac'),
+      return {...prefs.state(receiver.current()),presence:receiver.presence(),versions:versions.info(),online:receiver.online(),paired:!!q.setting('mac'),
         worker:receiver.current(),features:receiverFeatures(receiver.current())};
     },
-    inspect(prefix){
+    scopedState(source){
+      const binding=scope(source);
+      const snapshot=this.state();
+      const jobs=snapshot.jobs.filter(j=>{
+        const record=q.requests.route(j.id);
+        return record?record.binding===binding:['queued','running','paused','unknown','ready','sending'].includes(j.state);
+      }).map(j=>q.requests.route(j.id)?j:{id:j.id,target:j.target,state:j.state,step:j.step,updated:j.updated,diagnostic:j.diagnostic});
+      const visible=new Set(jobs.map(j=>j.id));
+      return {...snapshot,jobs,approvals:snapshot.approvals.filter(a=>visible.has(a.job))};
+    },
+    inspect(prefix,source){
       requireThat(ready() && typeof prefix==='string' && /^[a-f0-9]{8,32}$/.test(prefix));
       const matches=q.jobs.matching(prefix);
       if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
       const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
+      if(source){
+        const binding=scope(source), record=q.requests.route(j.id);
+        if(!record)return head+' · 未绑定会话，请从控制台核对进度与结果。';
+        if(record.binding!==binding)return '未找到唯一任务，请从控制台核对编号。';
+      }
       const issue=q.pairingIssue(j);
       if (issue) return head+' · '+issue+'。';
       if (j.state==='queued') {

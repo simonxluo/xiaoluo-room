@@ -1,7 +1,7 @@
 // Keep the default meeting-only install independent of SQLite, device files and the IM plugin.
 import {env} from './src/env.mjs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { realpath, readFile } from 'node:fs/promises'
+import { imClientPath } from './src/im-adapter.mjs'
 
 export async function receiverConfig(state, profile) {
   const { readPrivateJson } = await import('./src/standalone.mjs')
@@ -19,10 +19,8 @@ export async function receiverConfig(state, profile) {
   if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search || !url.pathname.endsWith('/'))
     throw Error('Invalid pairing endpoint')
   // Only use the IM adapter installed by the local Desktop profile, never a path from a remote job.
-  const im = await realpath(join(profile,'node_modules','@xmanrui','dsh-im'))
-  const pkg = JSON.parse(await readFile(join(im,'package.json'),'utf8'))
-  if (pkg.name !== '@xmanrui/dsh-im' || !pkg.version?.startsWith(env.imVersion+'.') || !/^\d+$/.test(pkg.version.slice(env.imVersion.length+1))) throw Error('Requires dsh-im '+env.imVersion+'.x')
-  return {state,root,workspace,output,...(mediaRoot?{mediaRoot}:{}),endpoint:url.href,client:join(im,'src/channels/shared/harness-client.mjs')}
+  const client = await imClientPath(join(profile,'node_modules','@xmanrui','dsh-im'))
+  return {state,root,workspace,output,...(mediaRoot?{mediaRoot}:{}),endpoint:url.href,client}
 }
 
 export async function bindServer(ctx, bridge) {

@@ -27,6 +27,7 @@ export function jobRepository(q) {
       UNION ALL SELECT 1 FROM approval_log WHERE target='mac' AND ended IS NULL LIMIT 1`);
   }
   function reschedule({id,step},expires,now,final) {
+    if(q.fenced && !q.db.isTransaction)return q.tx(()=>reschedule({id,step},expires,now,final));
     // A handoff may have raced a lost approval/end. Never transfer unused
     // approval credit to the next step or extend an already expired job.
     q.run("UPDATE jobs SET expires=? WHERE id=? AND step=? AND state='running' AND expires>?",expires,id,step,now);

@@ -95,7 +95,7 @@ test('owner decisions stay bound to simultaneous server and signed Mac sessions'
 test('old, headless and diagnostic claims never receive interactive leases',async t=>{
   const {room,call}=await fixture(t);
   for(const [n,text] of ['xl3/2.2.0/host/ready',hello('headless',true),hello('host',true)].entries()){
-    const {id}=room.create({id:'job-'+n,target:'mac',goal:'status',diagnostic:n===2});
+    const {id}=room.create({id:'job-'+n,target:'mac',goal:n===2?'连接检查':'status',diagnostic:n===2});
     await call({op:'poll',text});
     const claim=await call({protocol:3,op:'claim',id,step:0});
     assert.equal(claim.approvalLease,undefined);

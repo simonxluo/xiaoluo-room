@@ -54,7 +54,7 @@ test('update approval is device and release bound, one-shot and separate from jo
 test('cancel and expiry invalidate stale delivery, waiting for existing work does not lock',t=>{
   const {q,u,req,tick}=setup(t)
   u.exchange(check);u.request(req)
-  const j=q.create({id:'b'.repeat(32),target:'mac',goal:'check',diagnostic:true,minutes:10,handoffs:0})
+  const j=q.create({id:'b'.repeat(32),target:'mac',goal:'连接检查',diagnostic:true,minutes:10,handoffs:0})
   assert.equal(j.state,'queued')
   assert.deepEqual(u.exchange(check),{idle:true})
   assert.equal(u.locked(),false)

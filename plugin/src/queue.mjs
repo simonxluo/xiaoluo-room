@@ -1,3 +1,5 @@
+import {requestRepository,requestSchema} from './request-repository.mjs';
+import {configureFence} from './write-fence.mjs';
 import {defaults,schema} from './room-config.mjs';
 import { safeText } from './privacy.mjs';
 import { reviewRequired, resultState } from './results.mjs';
@@ -41,6 +43,7 @@ const outcomes = {
 
 export class Queue {
   jobs=jobRepository(this);
+  requests=requestRepository(this);
   dependencies=dependencyRepository(this);
   constructor(path, clock = Date.now) {
     this.now = clock;
@@ -57,10 +60,20 @@ export class Queue {
       chmodSync(path,0o600);
     }
     this.db = openDatabase(path,'queue');
-    try { this.tx(() => this.#migrate()); }
+    try {
+      this.fenced=!!this.one("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='room_guard_jobs_INSERT'");
+      this.tx(() => this.#migrate());
+    }
     catch (err) { this.db.close(); throw err; }
   }
+  protectWrites(){
+    if(!this.fenced) {
+      this.tx(()=>configureFence(this.db,true));
+      this.fenced=true;
+    }
+  }
   #migrate() {
+    this.db.exec(requestSchema);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS quick_jobs (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS retired_probes (id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -120,7 +133,9 @@ export class Queue {
     requireThat(fn.constructor.name!=='AsyncFunction','synchronous transaction required');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if(this.fenced)this.db.exec('INSERT INTO room_write_scope VALUES(1)');
       const value = fn();
+      if(this.fenced)this.db.exec('DELETE FROM room_write_scope');
       requireThat(typeof value?.then!=='function','synchronous transaction required');
       this.db.exec('COMMIT');
       return value;
@@ -146,6 +161,7 @@ export class Queue {
       AND state='running' AND expires>?`, now, id, step, now) === 1;
   }
   sweep() {
+    if(this.fenced && !this.db.isTransaction)return this.tx(()=>this.sweep());
     const now = this.now();
     this.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'unknown' ELSE 'expired' END,
       updated=? WHERE state IN ('running','queued','ready') AND expires<=?`, now, now);
@@ -159,6 +175,7 @@ export class Queue {
     this.run(`DELETE FROM jobs WHERE state IN ('done','cancelled') AND updated<?
       AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON d.job=c.id
         WHERE d.parent=jobs.id AND c.state NOT IN ('done','cancelled'))`, now - 7 * day);
+    this.requests.purge(now - 7 * day);
     this.run('DELETE FROM seen WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM worker_contact WHERE id NOT IN (SELECT id FROM jobs)');
     this.run('DELETE FROM step_reports WHERE id NOT IN (SELECT id FROM jobs)');
@@ -173,6 +190,7 @@ export class Queue {
   }
   // Only the single server host calls this at startup. A submitted action may have succeeded.
   recover() {
+    if(this.fenced && !this.db.isTransaction)return this.tx(()=>this.recover());
     this.run("UPDATE jobs SET state='unknown',updated=? WHERE state='sending' OR (target='server' AND state='running')", this.now());
     this.sweep();
   }
@@ -206,7 +224,45 @@ export class Queue {
     return {status:blocker?.status ?? fallback, blockerId:blocker?.id ?? null, queued,
       ...(this.limit(target)>1 || this.running(target)>1 ? {running:this.running(target),limit:this.limit(target)} : {})};
   }
-  create({ id, target, goal, minutes = defaults.serverMinutes, diagnostic = false, handoffs = schema.handoffs.max, quick = false, after }, {rejectUnresolved=false,quickAvailable=true}={}) {
+  create(task,options={}) {
+    const result=this.tx(()=>this.#insert(task,options));
+    if (result instanceof Error) throw result;
+    return result;
+  }
+  // The message binding and all requested steps commit together. A partial
+  // comparison must never be picked up before both placements are validated.
+  route(tasks,binding,options) {
+    requireThat(tasks.length===1||tasks.length===2);
+    const result=this.tx(()=>{
+      const main=tasks[0];
+      const prior=this.requests.identify(main.id,binding);
+      if(prior){
+        requireThat(prior==='work' && this.requests.route(main.id)?.binding===binding,'request already handled');
+        for(const task of tasks)requireThat(this.requests.route(task.id)?.binding===binding);
+        requireThat(!!this.requests.route(main.id).peer===(tasks.length===2));
+        const replay=tasks.map(task=>this.#insert(task,options));
+        return {...replay[0],first:false};
+      }
+      this.db.exec('SAVEPOINT placements');
+      let job;
+      for(const [i,task] of tasks.entries()){
+        requireThat(!task.diagnostic && !this.jobs.hasRoot(task.id),'request already handled');
+        const row=this.#insert(task,options);
+        if(row instanceof Error){
+          this.db.exec('ROLLBACK TO placements; RELEASE placements');
+          this.requests.remember(main.id,binding,'reply');
+          return Object.assign(row,{refused:true});
+        }
+        this.requests.remember(task.id,binding,'work',tasks[1-i]?.id);
+        job??=row;
+      }
+      this.db.exec('RELEASE placements');
+      return {...job,first:true};
+    });
+    if(result instanceof Error)throw result;
+    return result;
+  }
+  #insert({ id, target, goal, minutes = defaults.serverMinutes, diagnostic = false, handoffs = schema.handoffs.max, quick = false, after, restricted=false }, {rejectUnresolved=false,quickAvailable=true}={}) {
     requireThat(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && device(target) && validText(goal));
     requireThat(Number.isSafeInteger(minutes) && minutes>=schema.serverMinutes.min && minutes<=schema.serverMinutes.max && typeof diagnostic === 'boolean');
     requireThat(Number.isInteger(handoffs) && handoffs >= schema.handoffs.min && handoffs <= schema.handoffs.max);
@@ -215,55 +271,59 @@ export class Queue {
     requireThat(after===undefined || (!quick && !diagnostic && typeof after==='string' &&
       /^[a-f0-9]{32}$/.test(after) && after!==id));
     const origin = hash(JSON.stringify([target, goal, minutes, diagnostic,...(quick?['quick']:[]),...(after?[{after}]:[])]));
-    const result = this.tx(() => {
-      const old = this.one('SELECT origin FROM roots WHERE id=?', id);
-      if (old) {
-        requireThat(old.origin === origin, 'id conflict');
-        return this.get(id) || { id, state: 'archived' };
-      }
-      const now = this.now();
-      this.sweep();
-      if (after) checkDependency(this,id,after);
-      // Only explicit host refusals commit a digest. Malformed requests and
-      // infrastructure failures still roll back, as do direct Queue errors.
-      const refuse=error=>{
-        if (!rejectUnresolved) throw error;
-        this.run('INSERT INTO roots VALUES (?,?)',id,origin);
-        this.run('INSERT INTO submissions VALUES (?,?,0)',id,minutes);
-        if (submissionHints.has(error.message)) error.submissionHint=submissionHints.get(error.message);
-        return error;
-      };
-      if (target==='mac' && !this.macPaired()) return refuse(Error('请先在控制台配对 Mac。'));
-      if (quick && !quickAvailable) return refuse(Error('quick unavailable'));
-      if (rejectUnresolved && !diagnostic) {
-        const blocker = this.blocker(target,now);
-        if (blocker?.status==='review') return refuse(new DispatchHeld(target,blocker.id));
-      }
-      const issue=this.#capacityIssue(target,diagnostic);
-      if (issue) return refuse(Error(issue));
-      if (this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n >= this.options().jobsPerMinute)
-        return refuse(Error('rate limited'));
-      this.run('INSERT INTO roots VALUES (?,?)', id, origin);
-      this.run('INSERT INTO submissions VALUES (?,?,1)',id,minutes);
-      if(after)this.run('INSERT INTO job_dependencies(job,parent) VALUES (?,?)',id,after);
-      if(!quick && !diagnostic){
-        // Snapshot in the creation transaction, even when the first step is
-        // on the server. Queue order, extension and handoff cannot amend it.
-        const p=accessPolicy(this).state();
-        this.run('INSERT INTO job_access(job,device,revision,eligible) VALUES (?,?,?,?)',id,p.device,p.revision,+(p.mode==='full'));
-      }
-      if (quick) this.run('INSERT INTO quick_jobs VALUES (?)',id);
-      // Only pre-upgrade jobs without a grant can reset their budget on renewal.
-      this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
-      this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
-        VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
-      this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
-      return this.get(id);
-    });
-    if (result instanceof Error) throw result;
-    return result;
+    const old = this.one('SELECT origin FROM roots WHERE id=?', id);
+    if (old) {
+      requireThat(old.origin === origin, 'id conflict');
+      return this.get(id) || { id, state: 'archived' };
+    }
+    requireThat(!diagnostic || goal==='连接检查','diagnostic accepts only a connection check');
+    const now = this.now();
+    this.sweep();
+    if (after) checkDependency(this,id,after);
+    // Only explicit host refusals commit a digest. Malformed requests and
+    // infrastructure failures still roll back, as do direct Queue errors.
+    const refuse=error=>{
+      if (!rejectUnresolved) throw error;
+      this.run('INSERT INTO roots VALUES (?,?)',id,origin);
+      this.run('INSERT INTO submissions VALUES (?,?,0)',id,minutes);
+      if (submissionHints.has(error.message)) error.submissionHint=submissionHints.get(error.message);
+      return error;
+    };
+    if (target==='mac' && !this.macPaired()) return refuse(Error('请先在控制台配对 Mac。'));
+    if (quick && !quickAvailable) return refuse(Error('quick unavailable'));
+    if (rejectUnresolved && !diagnostic) {
+      const blocker = this.blocker(target,now);
+      if (blocker?.status==='review') return refuse(new DispatchHeld(target,blocker.id));
+    }
+    const issue=this.#capacityIssue(target,diagnostic);
+    if (issue) return refuse(Error(issue));
+    if (this.one('SELECT count(*) n FROM jobs WHERE created>?', now - 60000).n >= this.options().jobsPerMinute)
+      return refuse(Error('rate limited'));
+    this.run('INSERT INTO roots VALUES (?,?)', id, origin);
+    this.run('INSERT INTO submissions VALUES (?,?,1)',id,minutes);
+    if(after)this.run('INSERT INTO job_dependencies(job,parent) VALUES (?,?)',id,after);
+    if(!quick && !diagnostic){
+      // Snapshot in the creation transaction, even when the first step is
+      // on the server. Queue order, extension and handoff cannot amend it.
+      const p=accessPolicy(this).state();
+      this.run('INSERT INTO job_access(job,device,revision,eligible) VALUES (?,?,?,?)',id,p.device,p.revision,+(p.mode==='full' && !restricted));
+    }
+    if (quick) this.run('INSERT INTO quick_jobs VALUES (?)',id);
+    // Only pre-upgrade jobs without a grant can reset their budget on renewal.
+    this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
+    this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
+      VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
+    this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
+    return this.get(id);
   }
   // Peek does not consume a job. A worker persists the offer locally before claim.
+  #eligible(sql,...args) {
+    if(!this.matches)return this.one(sql+' LIMIT 1',...args)??null;
+    for(const row of this.db.prepare(sql).iterate(...args)){
+      if(this.matches(row.id))return row;
+    }
+    return null;
+  }
   offer(target, lane = 'any') {
     requireThat(device(target) && ['any','work','diagnostic','quick'].includes(lane));
     if (target === 'mac' && !this.macPaired()) return null;
@@ -274,18 +334,18 @@ export class Queue {
     if (blocker?.status==='review') return null;
     if (lane==='quick') {
       if (target!=='mac' || this.one("SELECT 1 FROM jobs WHERE id IN quick_jobs AND state='running'")) return null;
-      return this.one(`SELECT id,goal,target,note,step,left_count,expires,diagnostic,1 AS quick FROM jobs
-        WHERE id IN quick_jobs AND target='mac' AND state='queued' AND expires>? ORDER BY created,rowid LIMIT 1`,now)??null;
+      return this.#eligible(`SELECT id,goal,target,note,step,left_count,expires,diagnostic,1 AS quick FROM jobs
+        WHERE id IN quick_jobs AND target='mac' AND state='queued' AND expires>? ORDER BY created,rowid`,now);
     }
     if (blocker) return null;
     const probeBusy = this.one("SELECT 1 FROM jobs WHERE target=? AND diagnostic=1 AND state='running'", target);
     if (lane === 'diagnostic' && probeBusy) return null;
     const first = lane === 'diagnostic' ? 1 : 0;
     const last = lane === 'work' || probeBusy ? 0 : 1;
-    return this.one(`SELECT id,goal,target,note,step,left_count,expires,diagnostic FROM jobs
+    return this.#eligible(`SELECT id,goal,target,note,step,left_count,expires,diagnostic FROM jobs
       WHERE target=? AND state='queued' AND expires>? AND id NOT IN quick_jobs AND diagnostic BETWEEN ? AND ?
         AND ${dependencyReady}
-      ORDER BY created,rowid LIMIT 1`, target, now, first, last) ?? null;
+      ORDER BY created,rowid`, target, now, first, last);
   }
   transition(target, data) { return this.#apply(target, data, false); }
   // Only terminal reports can be retried. A duplicate claim can never authorize more work.
@@ -319,6 +379,7 @@ export class Queue {
       if (!quick && !j.diagnostic && (op==='finish'||op==='handoff'||op==='needs_input') && reviewRequired(text))
         outcome='needs_review';
       // Keep the original target and step. A later pairing must never inherit this report.
+      if (op==='finish' && artifact && this.requests.route(id)?.peer)outcome='needs_review';
       if (!outcome && op==='handoff' && target==='server' && !this.macPaired()) outcome='unpaired';
       if (record || outcome) {
         const digest = hash(JSON.stringify([target, op, text, artifact]));
@@ -426,7 +487,7 @@ export class Queue {
   #mixedDelivery(j) {
     return j.result && !j.diagnostic && !this.quick(j.id) && reviewRequired(JSON.parse(j.result).text);
   }
-  reserveDelivery(kind='any') {
+  reserveDelivery(kind='any',allowed=()=>true) {
     const filter=kind==='any'?'':kind==='file'?" AND json_type(result,'$.artifact') IS NOT NULL":
       " AND json_type(result,'$.artifact') IS NULL";
     return this.tx(() => {
@@ -434,7 +495,11 @@ export class Queue {
       let j;
       // A previous host may have staged a mixed answer before the upgrade.
       // Quarantine only unsent results, without rewriting historical receipts.
-      while ((j=this.one("SELECT * FROM jobs WHERE state='ready' AND expires>?"+filter+" ORDER BY updated LIMIT 1", now)) && this.#mixedDelivery(j)) {
+      const rows=this.db.prepare("SELECT * FROM jobs WHERE state='ready' AND expires>?"+filter+
+        " ORDER BY updated,rowid").all(now);
+      for(const row of rows) {
+        if(!this.#mixedDelivery(row))continue;
+        j=row;
         const {text,artifact}=JSON.parse(j.result);
         const digest=hash(JSON.stringify([j.target,'finish',text,artifact]));
         this.run(`INSERT INTO step_reports(id,step,digest,outcome) VALUES(?,?,?,'needs_review')
@@ -442,18 +507,40 @@ export class Queue {
         this.run("UPDATE jobs SET state='paused',progress=?,note=?,result=NULL,updated=? WHERE id=?",
           reviewReason,text,now,j.id);
       }
-      if (j) this.run("UPDATE jobs SET state='sending',updated=? WHERE id=?", now, j.id);
-      if(j)this.guard?.beforeAction();
-      return j;
+      for(const row of rows){
+        if(this.#mixedDelivery(row)||!allowed(row.id))continue;
+        const peer=this.requests.route(row.id)?.peer;
+        const other=peer && this.get(peer);
+        const pending=other && ['queued','running','sending'].includes(other.state);
+        if(pending && now-row.updated < this.options().compareWaitSeconds*1000 && row.expires-now>60000)continue;
+        const both=other?.state==='ready' && other.expires>now;
+        if(both && (!allowed(other.id)||this.#mixedDelivery(other)))continue;
+        const batch=both?[row,other]:[row];
+        for(const item of batch)
+          requireThat(this.run("UPDATE jobs SET state='sending',updated=? WHERE id=? AND state='ready'",now,item.id)===1);
+        this.guard?.beforeAction();
+        if(!peer)return row;
+        const parts=batch.map(item=>(item.target==='mac'?'Mac':'服务器')+' · '+JSON.parse(item.result).text);
+        if(!both)parts.push((row.target==='mac'?'服务器':'Mac')+(pending?' · 还在等待结果。':other?.state==='done'?' · 已单独回报。':' · 暂无可验证结果，请查询该端任务状态。'));
+        return {...row,deliveryIds:batch.map(item=>item.id),result:JSON.stringify({text:parts.join('\n\n')})};
+      }
+    });
+  }
+  deferDelivery(ids) {
+    this.tx(()=>{
+      for(const id of ids)
+        requireThat(this.run("UPDATE jobs SET state='ready' WHERE id=? AND state='sending'",id)===1);
     });
   }
   settle(id, receipt, issue=null) {
     this.tx(()=>{
-      requireThat(this.run("UPDATE jobs SET state=?,receipt=?,updated=? WHERE id=? AND state='sending'",
-        receipt ? 'done' : 'unknown', receipt || null, this.now(), id) === 1);
-      if (issue) {
-        requireThat(!receipt && ['missing','preflight','prepare','upload','rejected'].includes(issue));
-        this.run('INSERT INTO delivery_failures VALUES (?,?)',id,issue);
+      for(const key of Array.isArray(id)?id:[id]){
+        requireThat(this.run("UPDATE jobs SET state=?,receipt=?,updated=? WHERE id=? AND state='sending'",
+          receipt ? 'done' : 'unknown', receipt || null, this.now(), key) === 1);
+        if (issue) {
+          requireThat(!receipt && ['missing','preflight','prepare','upload','rejected'].includes(issue));
+          this.run('INSERT INTO delivery_failures VALUES (?,?)',key,issue);
+        }
       }
     });
   }
