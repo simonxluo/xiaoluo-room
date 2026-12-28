@@ -1,5 +1,6 @@
 import {hasMeetingTransport,provideMeetingTransport} from './conversation/meeting-transport.mjs';
 import {protocol as wireVersion,approvalVersion} from './features.mjs';
+import {env} from './env.mjs';
 import { binaryTransport,materialize,spool } from './worker/file-mac.mjs';
 import { progressBuffer } from './worker/progress.mjs';
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
@@ -50,7 +51,7 @@ export function transport(url,key,signal) {
   const send = async (data,requestSignal) => {
     const r = await fetch(endpoint,{
       method:'POST',headers:{'Content-Type':'application/json'},body:envelope(key,data),
-      redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(40000),signal,requestSignal].filter(Boolean))
+      redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(env.timing.deviceRequestMs),signal,requestSignal].filter(Boolean))
     });
     if (!r.ok) throw Object.assign(Error('device unavailable'),{status:r.status});
     return r.json();
@@ -126,7 +127,7 @@ export async function once(opts) {
   }
   // A new Desktop receiver must complete a real authenticated round trip
   // before its local installer commits. No job is claimed for this check.
-  if (available && mode==='host') await opts.onReady?.();
+  if (available && mode==='host' && opts.settings?.ready()!==false) await opts.onReady?.();
   if (!job) return false;
   if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
     await delay(5000,undefined,{signal:opts.signal});
@@ -148,8 +149,39 @@ export function deliveryRoot({root,workspace,mediaRoot},layout){
   return root;
 }
 
+function transientContact(err) {
+  if (err?.name==='AbortError') return false;
+  if (err?.status!==undefined) return [502,503,504].includes(err.status);
+  // Node fetch wraps socket and DNS failures in a TypeError with a cause.
+  return err?.name==='TimeoutError' || [
+    'UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT',
+    'ECONNRESET','ECONNREFUSED','ETIMEDOUT','EPIPE','EAI_AGAIN','ENOTFOUND','ENETDOWN','ENETUNREACH','EHOSTUNREACH'
+  ].includes(err?.cause?.code??err?.code);
+}
+
+// Only repeat the signed status query. The model has finished and no file has been staged yet.
+async function mediaStatus(call,{id,step},text,active) {
+  const signal=AbortSignal.any([active,AbortSignal.timeout(env.timing.deviceRequestMs)]);
+  const check=async()=>{
+    signal.throwIfAborted();
+    const reply=await call({op:'status',text,id,step,protocol:wireVersion},signal);
+    signal.throwIfAborted();
+    return reply;
+  };
+  try {return await check();}
+  catch (err) {
+    signal.throwIfAborted();
+    if (!transientContact(err)) throw err;
+  }
+  await delay(env.timing.mediaRetryMs,undefined,{signal});
+  return check();
+}
+
 async function execute(opts,job,accepted) {
   const {call,state,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
+  if (!job.diagnostic && opts.settings?.ready()===false) return false;
+  // Keep the approved selection for this offer through claim and input download.
+  const prepareModel=job.diagnostic || mode==='headless' ? undefined : opts.settings?.prepare();
   const {id,step}=job;
   requireThat(/^[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(step) && step>=0 &&
     job.target==='mac' && Number.isSafeInteger(job.expires) && job.expires>Date.now());
@@ -273,12 +305,13 @@ async function execute(opts,job,accepted) {
         else if (kind==='collecting') progress('后台作业已结束，正在核验产物');
         else if (kind==='resumed') buffer.urgent('审批已结束，任务执行中');
         else if (Date.now()-lastProgress>=30000) progress('DSH 有新输出');
-      },opts.settings?.prepare(),approval,approvalWindowMs);
+      },prepareModel,approval,approvalWindowMs);
       active.throwIfAborted();
       if (result.filename) {
         requireThat(result.op==='finish');
-        const r=await event({op:'status',text:hello(mode,available)});
-        requireThat(r.active);
+        const r=await mediaStatus(call,job,hello(mode,available),active);
+        active.throwIfAborted();
+        requireThat(r?.protocol===wireVersion && r.active===true);
         void opts.settings?.sync(r);
         progress('正在校验媒体');
         if(direct){
@@ -287,7 +320,9 @@ async function execute(opts,job,accepted) {
           mediaSignal=AbortSignal.any([cancel.signal,AbortSignal.timeout(remaining),...(signal?[signal]:[])]);
           await mkdir(root,{recursive:true,mode:0o700});
         }
-        result.artifact=await prepare({root,out,filename:result.filename,id,signal:mediaSignal??active,media});
+        const delivery=mediaSignal??active;
+        result.artifact=await prepare({root,out,filename:result.filename,id,signal:delivery,media});
+        delivery.throwIfAborted();
       }
     }
     checked({id,step,protocol:wireVersion,op:result.op,text:result.text,artifact:result.artifact});
@@ -345,7 +380,7 @@ async function receive(config,signal,connection,key,onReady) {
   if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
   const runner=mode==='headless' ? (await import('./worker/standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
-  const settings=await macSettings({state,call,client:()=>runner.harness,signal});
+  const settings=await macSettings({state,call,client:()=>runner.harness,signal,mode});
   // A different state directory may have completed startup during the awaits.
   requireThat(!hasMeetingTransport('mac'),'Mac receiver already active');
   const ledger=openLedger(join(state,'executed.sqlite'));
@@ -379,7 +414,8 @@ export async function pollReceiver(config,signal,{mode,runner,call,settings,onRe
         reviewing=reconcile(state,call).catch(()=>{}).finally(()=>{reviewing=undefined});
       }
       const deadline=AbortSignal.timeout(mode==='headless'?22000:6000);
-      const available=settings.ready() && await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false);
+      // A waiting receiver still needs the Harness to verify its model on the next poll.
+      const available=await runner.check(signal?AbortSignal.any([deadline,signal]):deadline).catch(()=>false) && settings.ready();
       if (signal?.aborted) break;
       // Even when all work slots are busy the single poll remains open for
       // a foreground question or probe. The server enforces the work cap.

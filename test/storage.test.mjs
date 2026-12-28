@@ -386,7 +386,7 @@ test('file transfer uses the reserved end of the job while execution is finished
   const {dir}=await env(t);
   const job={id,step:0,target:'mac',expires:Date.now()+1200};
   const call=async d=>d.op==='poll'?{protocol:3,job,fileV1:1}:d.op==='claim'?{state:'running',fileV1:1}:
-    d.op==='status'?{active:true}:{protocol:3,state:'ready'};
+    d.op==='status'?{protocol:3,active:true}:{protocol:3,state:'ready'};
   call.binding='near-expiry';
   call.file=async(d,b,signal)=>{
     if(d.op==='offset')return {offset:0};

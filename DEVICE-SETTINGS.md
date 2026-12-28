@@ -31,7 +31,9 @@ room.owner({
 | `applied` | 设备已保存，再核对新会话 |
 | `expired` / `rejected` / `conflict` | 刷新快照，核对选项和修订号 |
 
-新会话中，确认 `currentRevision === deviceRevision`，且 `current` 的提供方、模型和指定推理强度与选择一致。指定偏好无法验证时停止本次执行。要回退，用最新修订号提交原选项，或将 `selection` 设为 `null` 跟随默认，再核对设备回执。
+新会话中，确认 `currentRevision === deviceRevision`，且 `current` 的提供方、模型和指定推理强度与选择一致。跟随默认时也要回读到可用模型。要回退，用最新修订号提交原选项，或将 `selection` 设为 `null` 跟随默认。
+
+模型列表暂时不可用时，切换请求在有效期内等待下次同步，已确认的选择仍可使用。若同一配对的本地设置丢失或回退，接收器会暂停领取新任务。先核对配对地址和状态目录，恢复该配对最新的设置文件。已有任务结束后再重启接收器并检查回执。
 
 [服务端](plugin/src/server/device-settings.mjs)仅保留当前配对快照。[接收器](plugin/src/worker/mac-settings.mjs)按配对保存偏好及最近写入回执。日志勿记密钥或提供方对象。
 

@@ -10,7 +10,7 @@ import {envelope} from '../src/auth.mjs';
 import {flushReports} from '../src/worker/reports.mjs';
 import {command,placement} from '../src/control.mjs';
 import {hello,protocol,workerVersion} from '../src/protocol.mjs';
-import {answer} from '../src/agent.mjs';
+import {answer,dsh} from '../src/agent.mjs';
 
 async function until(fn) {
   for (let n=0;n<250;n++) {if (fn()) return;await delay(10);}
@@ -200,6 +200,68 @@ test('maintenance stays silent during long work, queueing, approval, and expiry'
   assert.equal(jobs().find(j=>j.id!==id).state,'expired');
   assert.equal(sent.length,0);
 });
+function quotaHarness(fault,server=false) {
+  const hooks=new Map(),jobs=[];
+  const scope={
+    on(name,fn){hooks.set(name,fn);return ()=>hooks.delete(name)},
+    get:name=>name==='jobs'?{list(){
+      if(fault==='registry' && attempts)throw Error('registry unavailable');
+      return jobs;
+    }}:undefined
+  };
+  let attempts=0;
+  const harness={
+    createSession:async()=>'owned',newPromptRpcId:()=>'room-test',
+    async ask(sessionId,prompt,{promptRpcId}){
+      assert.equal(++attempts,1,'must not retry the prompt');
+      let seq=0;
+      const turn=2;
+      const emit=(type,data={})=>hooks.get('session/event')({id:sessionId},
+        {seq:++seq,type,data:{turn,...data}});
+      const reason={kind:'error',error:{code:'ACCOUNT_QUOTA'}};
+      emit('turn/start');
+      emit('user/message',{source:{kind:'user',rpcId:promptRpcId},content:[{type:'text',text:prompt}]});
+      if(fault==='gap')seq++;
+      if(fault==='tool')emit('tool/call',{callId:'x',name:'write'});
+      if(fault==='native')await hooks.get('tools/pre-execute')({agent:{id:sessionId},callId:'x',name:'write'},()=>({kind:'deny'}));
+      if(fault==='dispatch')emit('tool/ptc-dispatch-start');
+      if(fault==='approval')emit('approval/asked',{id:'a'});
+      if(fault==='background')jobs.push({id:'new',owner:sessionId,status:'running'});
+      if(fault!=='missing')emit('turn/end',{reason:fault==='conflict'?{kind:'completed'}:reason});
+      const details={sessionId,turn,promptRpcId:fault==='foreign'?'another':promptRpcId};
+      throw Object.assign(Error('ACCOUNT_QUOTA private detail'),{code:'harness-turn-failed',
+        providerCode:fault==='text'?'OTHER':'ACCOUNT_QUOTA',reason,details});
+    }
+  };
+  return dsh(harness,'/work',null,null,{scope,requireToolApproval:!server,approval:async()=>assert.fail()});
+}
+
+test('confirmed quota denial pauses just this job and the next Mac task can run',async t=>{
+  const {mac,create,jobs,room}=await setup(t);
+  const first=create('quota'),second=create('next');
+  await once({...mac,ask:quotaHarness()});
+  const stopped=jobs().find(j=>j.id===first.id);
+  assert.equal(stopped.state,'paused');
+  assert.equal(stopped.outcome,'failed');
+  assert.match(stopped.outcomeNote,/额度不足/);
+  assert.doesNotMatch(JSON.stringify(stopped),/private detail/);
+  assert.equal(room.state().dispatch.mac.status,'ready');
+  await once({...mac,ask:async j=>{
+    assert.equal(j.id,second.id);
+    return {op:'finish',text:'ok'};
+  }});
+  await until(()=>jobs().some(j=>j.id===second.id && j.state==='done'));
+});
+
+test('quota needs a matching terminal receipt before any tool, approval or background work',async()=>{
+  for(const server of [true,false]){
+    const job={id:'f'.repeat(32),goal:'test',target:server?'server':'mac',expires:Date.now()+10000};
+    assert.equal((await quotaHarness(null,server)(job)).op,'failed');
+    for(const fault of ['gap','missing','foreign','conflict','text','tool','dispatch','approval','background','registry',...(server?[]:['native'])])
+      await assert.rejects(quotaHarness(fault,server)(job),/private detail/,fault);
+  }
+});
+
 test('a returning Host can diagnose an unresolved job without taking more work',async t=>{
   const {create,call,poll,probe,jobs,sent}=await setup(t);
   const {id}=create('old-work');

@@ -91,7 +91,9 @@ export function deviceSettings(q) {
         } else if (!canEdit(snapshot,worker) || (matching && ack.state === 'deferred')) {
           mark(change,'deferred',now);
         } else if (!available(snapshot,change.patch)) {
-          mark(change,'conflict',now);
+          // A failed catalog refresh can still allow resetting an override.
+          // An empty list is not evidence that a requested model was removed.
+          mark(change,snapshot.models.length ? 'conflict' : 'deferred',now);
         } else {
           const {id,baseRevision,expires,patch} = change;
           offer = {id,baseRevision,expires,patch};

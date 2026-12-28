@@ -9,6 +9,7 @@ const changeId = id => typeof id==='string' && /^[a-f0-9]{32}$/.test(id);
 const keys = (obj,names) => obj && typeof obj==='object' && !Array.isArray(obj) &&
   Object.keys(obj).length===names.length && names.every(k=>Object.hasOwn(obj,k));
 const same = (a,b) => a.provider===b.provider && a.model===b.model;
+const negotiated = reply => reply?.protocol===protocol && reply.settingsVersion===settingsVersion;
 const limit = (ms,signal) => AbortSignal.any([AbortSignal.timeout(ms),...(signal ? [signal] : [])]);
 
 // Only expose identifiers. In particular never forward provider names, descriptions,
@@ -62,11 +63,12 @@ async function read(path) {
 
 // The receiver lock serializes writers. A saved selection is tied to one paired
 // endpoint and device, and never edits the user's global DSH profile.
-export async function macSettings({state,call,client,signal}) {
+export async function macSettings({state,call,client,signal,mode='host'}) {
   requireThat(/^[a-f0-9]{64}$/.test(call.binding));
   const path=join(await realpath(state),'mac-settings-'+call.binding+'.local.json');
-  let saved;
-  let healthy=true, negotiated=false, pending, refreshAt=0, models=[], observed={current:null};
+  let saved, confirmed, pending, generation=0;
+  let healthy=true, refreshAt=0, models=[], observed={current:null};
+  const ready=()=>healthy && confirmed===saved;
   function unavailable() {
     // Never silently revert to the default provider on local storage errors.
     healthy=false;
@@ -76,23 +78,30 @@ export async function macSettings({state,call,client,signal}) {
 
   async function exchange() {
     const budget=limit(10000,signal);
-    const harness=client();
+    const harness=mode==='headless' ? undefined : client();
     const capable=['listModels','selectSessionModel','getSessionModels'].every(k=>typeof harness?.[k]==='function');
     if (capable && Date.now()>=refreshAt) {
       try {
-        models=catalog(await harness.listModels({signal:limit(5000,budget)}));
-        refreshAt=Date.now()+60000;
+        const discovery=limit(5000,budget);
+        const listing=await harness.listModels({signal:discovery});
+        discovery.throwIfAborted();
+        models=catalog(listing);
+        refreshAt=models.length ? Date.now()+60000 : 0;
       } catch { models=[]; }
     }
     const supported=capable && (models.length || saved.values.selection) ? ['selection'] : [];
-    const send=ack=>call({protocol,op:'settings',settings:validateMacSettings({
-      ...saved,supported,models:capable ? models : [],...observed,...(ack ? {ack} : {})
-    })},budget);
-    budget.throwIfAborted();
-    const reply=await send();
-    const change=reply?.change;
-    if (reply?.protocol!==protocol || reply.settingsVersion!==settingsVersion ||
-        !changeId(change?.id) || saved.ack?.id===change.id) return;
+    async function send(ack) {
+      budget.throwIfAborted();
+      const reply=await call({protocol,op:'settings',settings:validateMacSettings({
+        ...saved,supported,models:capable ? models : [],...observed,...(ack ? {ack} : {})
+      })},budget);
+      budget.throwIfAborted();
+      requireThat(negotiated(reply) && (reply.change===null || changeId(reply.change?.id)));
+      return reply.change;
+    }
+    const change=await send();
+    if (!change || saved.ack?.id===change.id)
+      return capable || (mode==='headless' && !saved.values.selection);
     const {id,baseRevision,expires,patch}=change;
     let selection;
     try {
@@ -123,24 +132,29 @@ export async function macSettings({state,call,client,signal}) {
       saved=stored;
     } catch (err) { unavailable(); throw err; }
     // If this reply is lost, the next exchange replays the durable ack, never the mutation.
-    await send();
+    const nextChange=await send();
+    return !nextChange || nextChange.id===id;
   }
 
   function sync(reply) {
-    if (!healthy || reply?.protocol!==protocol || reply.settingsVersion!==settingsVersion) return;
-    negotiated=true;
-    if (!pending) pending=exchange().catch(()=>{}).finally(()=>{pending=undefined});
+    // A poll advertises the protocol. Only acceptance of this exact snapshot
+    // rules out a missing or rolled-back local file for the same pairing.
+    if (!healthy || !negotiated(reply)) { generation++; confirmed=undefined; return; }
+    if (!pending) {
+      const started=generation;
+      pending=exchange().catch(()=>false)
+        .then(ok=>{confirmed=ok && started===generation ? saved : undefined})
+        .finally(()=>{pending=undefined});
+    }
     return pending;
   }
 
   // Capture the preference before opening a fresh collaboration session. A new
   // preference arriving during an approval or generation cannot modify that session.
   function prepare() {
-    if (!healthy) return async()=>false;
-    const {deviceRevision,values:{selection}}=saved;
-    if (!negotiated && !selection) return;
+    if (!ready()) return async()=>false;
+    const {deviceRevision,values:{selection}}=confirmed;
     return async (session,active)=>{
-      if (!healthy) return false;
       const harness=client();
       const options={signal:limit(12000,active)};
       observed={current:null};
@@ -159,12 +173,8 @@ export async function macSettings({state,call,client,signal}) {
         options.signal.throwIfAborted();
         observed={current,currentRevision:deviceRevision};
         return true;
-      } catch {
-        // When no override was requested, older Harness versions retain their
-        // normal behavior. Never fall back to a different provider for an override.
-        return selection===null;
-      }
+      } catch { return false; }
     };
   }
-  return {sync,prepare,ready:()=>healthy,drain:()=>pending};
+  return {sync,prepare,ready,drain:()=>pending};
 }

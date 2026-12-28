@@ -99,8 +99,6 @@ export function answer(raw,job) {
   if(job && relayStart(job) && (obj.op==='finish' || obj.op==='handoff' && !validRelaySummary(obj.text)))
     return reviewResult('接力首阶段未返回可传递的纯文字摘要，未派发下一阶段。');
   if(job?.left_count===0 && obj.op==='handoff')return reviewResult('本步骤限本机完成，未派发其他任务。');
-  if (obj.op==='finish' && !obj.filename && /[?？]$/.test(obj.text.trim()))
-    return {op:'needs_input',text:obj.text.slice(0,2800)};
   return {op:obj.op, text:obj.text, ...(obj.filename ? {filename:obj.filename} : {})};
 }
 // Passive observation only. Do not register an approval/request handler, capture
@@ -170,7 +168,9 @@ function requireReview(scope, session, signal, calls, workspace, tiered, evidenc
     const dispose=scope.on('tools/pre-execute',async (exec,next)=>{
       if (!local(exec)) return next();
       evidence.toolSeen=true;
-      evidence.resume?.native(exec.callId,exec.name);
+      const localRead=exec.name==='read' && !exec.host && !exec.parent &&
+        (!exec.definition || exec.definition.name==='read' && exec.definition.host==='bound');
+      evidence.resume?.native(exec.callId,exec.name,undefined,localRead?exec.arguments:null);
       const decision=await next();
       const review=tiered && decision?.kind==='allow' && exec.callId && !calls.has(exec.callId)
         ? await classify(exec,workspace,scope) : null;
@@ -291,12 +291,17 @@ async function runTurns({ask,prompt,opts,list,deadline,approvals,onUpdate,attemp
     try{
       raw=await ask(prompt,{...opts,...(promptRpcId?{promptRpcId}:{}),timeoutMs:Math.max(1,deadline-Date.now())});
     }catch(err){
-      if(err?.code!=='model-empty-response' || !resume?.completed)throw err;
+      if(turn===0 && promptRpcId && resume?.quotaRejected(err)){
+        let jobs;
+        try { jobs=list?.(); } catch { throw err; }
+        if(!jobs?.length)return {op:'failed',text:'本轮模型额度不足，尚未调用工具。请检查该模型的账户额度。'};
+      }
+      if(err?.code!=='model-empty-response' || !resume?.acceptsEmpty)throw err;
       raw='';
     }
     opts.signal.throwIfAborted();
     const result=answer(raw,job);
-    const interrupted=resume?.completed && typeof raw==='string' &&
+    const interrupted=resume?.interrupted && typeof raw==='string' &&
       /^(?:本轮处理已结束，没有文本回复|This turn has ended with no text reply|(?:已完成(?:上下文|自动)压缩|(?:上下文|自动)压缩(?:已)?完成))?[。.]?$/u.test(raw.trim());
     const progress=progressOnly(raw) || interrupted;
     const closing=progress || result.op==='finish' || result.op==='handoff';

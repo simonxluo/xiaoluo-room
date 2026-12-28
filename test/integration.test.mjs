@@ -239,7 +239,10 @@ test('a delayed shared file is verified before the single attempted send',async 
 test('Mac listener acquires its lock, polls the host and can restart on the same state',async t=>{
   const {room,dir}=await setup(t);
   const client=join(dir,'harness.mjs');
-  await writeFile(client,'export class HarnessClient {async ensureRunning(){} async ask(){} async createSession(){}}');
+  await writeFile(client,`export class HarnessClient {
+    async ensureRunning(){} async ask(){} async createSession(){}
+    async listModels(){return {groups:[]}} async selectSessionModel(){} async getSessionModels(){}
+  }`);
   t.mock.method(globalThis,'fetch',async (url,{body})=>{
     assert.equal(url.href,link+'device');
     return Response.json(await room.device(body));

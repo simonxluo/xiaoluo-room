@@ -33,6 +33,8 @@
   },
   "timing": {
     "chatPollMs": 12000,
+    "deviceRequestMs": 40000,
+    "mediaRetryMs": 500,
     "backgroundPollMs": 1000,
     "sweepMs": 30000,
     "managerFreshMs": 155000,

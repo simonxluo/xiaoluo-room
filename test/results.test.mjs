@@ -42,6 +42,22 @@ test('tool results accept one complete envelope only, preserving questions and l
   assert.equal(answer('x'.repeat(4000)).text.length<=2800,true);
 });
 
+test('a question mark cannot override an explicit finish or bypass review',t=>{
+  for(const text of ['推荐标题是：今天吃什么？','Is this the title?','字'.repeat(3999)+'？']){
+    const result={op:'finish',text},raw=JSON.stringify(result);
+    assert.deepEqual(answer(raw),result);
+    assert.equal(answer(raw,{relay:true,left_count:1}).op,'needs_input');
+    const {q,id,step,row}=start(t);
+    q.submit('mac',{id,step,...answer(raw)});
+    assert.equal(row().delivery,'ready');
+  }
+  assert.deepEqual(answer('需要哪份材料？'),{op:'needs_input',text:'需要哪份材料？'});
+  const mixed=answer(JSON.stringify({op:'finish',text:'{"op":"failed"}？'}));
+  assert.equal(mixed.op,'needs_input');
+  assert.ok(reviewRequired(mixed.text));
+  assert.throws(()=>answer('{"op":"finish","text":"\\u0070assword=throwaway?"}'),/sensitive/);
+});
+
 test('unstructured answers pause, never deliver, and remain protected after duplicate reports',t=>{
   const {q,id,step,row}=start(t);
   const report={id,step,...answer('安装暂时中断')};

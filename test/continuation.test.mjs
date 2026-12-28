@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {dsh} from '../src/agent.mjs';
+import {answer,dsh} from '../src/agent.mjs';
+import {reviewRequired} from '../src/domain/results.mjs';
 import {deliveryRoot} from '../src/mac.mjs';
 
 const finish='{"op":"finish","text":"已完成"}';
@@ -61,6 +62,38 @@ test('overflow recovery waits for a real completed turn and checks exactly once'
     assert.equal((await f.run()).op,'finish');
     assert.equal(f.messages.length,2);
     assert.equal(f.hooks.size,0);
+  }
+});
+test('an empty model response after same-turn injection is reviewable without another ask',async()=>{
+  for(const mode of ['plain','job','again'])for(const throws of [false,true]){
+    const f=fixture(async({compact,step,close,jobs,emit,turn})=>{
+      assert.equal((await step(compact)).messages.length,1);
+      if(mode==='job')jobs.push({id:'done',owner:'owned',status:'completed',exitCode:0});
+      if(mode==='again')for(const type of ['compaction/start','compaction/end'])
+        emit(type,{turn,compactionId:'next'});
+      close();
+      if(throws)throw Object.assign(Error('PRIVATE'),{code:'model-empty-response'});
+      return '';
+    });
+    const result=await f.run();
+    assert.equal(result.op,'needs_input');
+    assert.ok(reviewRequired(result.text));
+    assert.deepEqual(result,answer(''));
+    assert.equal(f.messages.length,1);
+    assert.equal(f.hooks.size,0);
+  }
+});
+test('model-empty-response cannot conceal an unrelated, unfinished or tool-using turn',async()=>{
+  for(const fault of ['unrelated','unfinished','tool','changed']){
+    const f=fixture(async({compact,step,close,emit,turn,user})=>{
+      if(fault!=='unrelated')await step(compact);
+      if(fault==='changed')user('另一条请求');
+      if(fault==='tool')emit('tool/call',{turn,callId:'x',name:'write'});
+      if(fault!=='unfinished')close();
+      throw Object.assign(Error('empty'),{code:'model-empty-response'});
+    });
+    await assert.rejects(f.run(),{code:'model-empty-response'});
+    assert.equal(f.messages.length,1);
   }
 });
 test('native compaction with repeated empty results is bounded',async()=>{

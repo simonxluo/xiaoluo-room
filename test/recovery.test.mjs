@@ -142,6 +142,65 @@ test('unresolved tools prohibit auto-collection even with a completed local back
   }
 });
 
+test('a later matching read can resolve a confirmed read error in a relay or compacted step',async()=>{
+  for(const server of [true,false])for(const relay of [true,false]){
+    const f=fixture(async({user,emit,step,compact,close,hooks})=>{
+      user();
+      for(const isError of [true,false]){
+        const args=isError?{file_path:'PRIVATE',limit:2}:{limit:2,file_path:'PRIVATE'};
+        const exec={agent:{id:'same'},name:'read',callId:isError?'missing':'ok',arguments:Object.freeze(args)};
+        if(server && !relay)emit('assistant/message',{message:{content:[
+          {type:'tool-call',id:exec.callId,name:'read',arguments:JSON.stringify(args)}
+        ]}});
+        else if(relay)emit('tool/call',{...exec,arguments:JSON.stringify(args)});
+        if(!server){
+          await hooks.get('tools/pre-execute')(exec,async()=>({kind:'ask'}));
+          hooks.get('tools/result')(exec,{isError});
+        }
+        if(server || relay)emit('tool/result',{message:{toolCallId:exec.callId,isError,content:'PRIVATE'}});
+      }
+      if(!relay){
+        const [hint]=await step(compact);
+        assert.match(hint,/读取 1 次/);
+        assert.doesNotMatch(hint,/停止执行|PRIVATE/);
+      }
+      close();return finish;
+    },{server});
+    assert.equal((await f.run({relay})).op,'finish');
+    assert.equal(f.prompts.length,1);
+  }
+});
+
+test('a successful read cannot resolve different, missing, conflicting or potentially mutating calls',async()=>{
+  for(const fault of ['write','bash','custom.read','missing','unknown','conflict','duplicate','renamed','parallel','alone',
+    'different-file','different-limit','no-args','malformed','changed-args','wrong-id','wrong-name','foreign']){
+    const f=fixture(async({user,emit,close,hooks})=>{
+      user();
+      const name=['write','bash','custom.read'].includes(fault)?fault:'read';
+      const args={file_path:'PRIVATE',limit:2};
+      const read=()=>emit('tool/call',{callId:'second',name:'read',arguments:{
+        file_path:fault==='different-file'?'other':args.file_path,limit:fault==='different-limit'?3:2}});
+      emit('tool/call',{callId:'first',name,arguments:fault==='no-args'?undefined:fault==='malformed'?'{':args});
+      if(fault==='foreign')await hooks.get('tools/pre-execute')(
+        {agent:{id:'same'},callId:'first',name,arguments:args,host:'remote'},async()=>({kind:'ask'}));
+      if(fault==='changed-args')emit('tool/call',{callId:'first',name,arguments:{file_path:'other'}});
+      if(fault==='renamed')emit('tool/call',{callId:'first',name:'edit'});
+      if(fault==='parallel')read();
+      if(fault!=='missing')emit('tool/result',{message:{toolCallId:'first',isError:fault==='unknown'?null:true,
+        source:fault==='wrong-id'?{callId:'other'}:undefined,toolName:fault==='wrong-name'?'edit':name}});
+      if(['duplicate','conflict'].includes(fault))
+        emit('tool/result',{message:{toolCallId:'first',isError:fault==='duplicate'}});
+      if(fault!=='alone'){
+        if(fault!=='parallel')read();
+        emit('tool/result',{message:{toolCallId:'second',isError:false}});
+      }
+      close();return finish;
+    });
+    assert.equal((await f.run({relay:true})).op,'needs_input',fault);
+    assert.equal(f.prompts.length,1);
+  }
+});
+
 test('legacy text binding keeps a single check, distinct steps do not inherit tool history or handoff notes',async()=>{
   const f=fixture(async({user,emit,step,compact,close,active})=>{
     user();

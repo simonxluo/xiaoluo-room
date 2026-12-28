@@ -1,18 +1,35 @@
 import {randomUUID} from 'node:crypto';
 import {env} from '../env.mjs';
+import {operationKey} from './refusals.mjs';
+
+function readKey(args){
+  try{
+    const value=typeof args==='string'?JSON.parse(args):args;
+    if(typeof value?.file_path==='string' && value.file_path.trim())
+      return operationKey('read',JSON.stringify(value));
+  }catch{/* Unverifiable arguments cannot identify a later read. */}
+  return null;
+}
 
 // Per invocation, never persisted or handed to the other device. Only retain
 // bounded call identities and a fixed vocabulary, not arguments or output.
 function toolHistory(){
-  const calls=new Map();
-  let incomplete=false;
-  function note(id,name,result,source='nativeError'){
+  const calls=new Map(),successfulReads=new Map();
+  let incomplete=false,order=0;
+  function note(id,name,args,result,source='nativeError'){
     if(typeof id!=='string'||!id||id.length>256){incomplete=true;return}
     let call=calls.get(id);
     if(!call){
       if(result!==undefined || calls.size>=env.facts.maxTools){incomplete=true;return}
-      call={kind:'其他'};calls.set(id,call);
+      call={kind:'其他',read:name==='read',started:++order};calls.set(id,call);
     }else if(result===undefined && call.result!==undefined)incomplete=true;
+    if(name && call.read!==(name==='read'))incomplete=true;
+    if(name==='read' && args!==undefined){
+      const key=readKey(args);
+      if(call.key && key && key!==call.key)incomplete=true;
+      // An unverified or nonlocal call cannot be upgraded by a later event.
+      if(call.key!==null)call.key=key;
+    }
     if(name)call.kind=['bash','shell','exec','pwsh'].includes(name)?'命令':
       ['read','grep','glob','files.read'].includes(name)?'读取':
       ['write','edit','apply_patch','files.write','files.edit'].includes(name)?'写入':'其他';
@@ -20,6 +37,12 @@ function toolHistory(){
       // The native hook and session log can each report one result. A
       // refusal must never explain a second failure from the same source.
       if(call.result!==undefined && call.result!==result)incomplete=true;
+      // Only an identical read started after a known failure can resolve
+      // it. A duplicate receipt or a parallel read cannot.
+      if(call.key && call.result===undefined){
+        if(result===true)successfulReads.set(call.key,Math.max(successfulReads.get(call.key)??0,call.started));
+        if(result===false)call.failed=++order;
+      }
       if(result===false){
         if(call[source])incomplete=true;
         call[source]=true;
@@ -35,16 +58,23 @@ function toolHistory(){
     },
     observe(type,data){
       if(type==='assistant/message'){
-        for(const block of data.message?.content??[])if(block.type==='tool-call')note(block.id,block.name);
-      }else if(type==='tool/call')note(data.callId,data.name);
+        for(const block of data.message?.content??[])if(block.type==='tool-call')note(block.id,block.name,block.arguments);
+      }else if(type==='tool/call')note(data.callId,data.name,data.arguments);
       else if(type==='tool/result'){
         const m=data.message;
-        note(m?.toolCallId??m?.source?.callId,undefined,
+        if(m?.toolCallId && m.source?.callId && m.toolCallId!==m.source.callId)incomplete=true;
+        note(m?.toolCallId??m?.source?.callId,m?.toolName,undefined,
           !data.error && typeof m?.isError==='boolean' ? !m.isError : null,'sessionError');
       }
     },
     get seen(){return incomplete||calls.size>0},
-    get uncertain(){return incomplete||[...calls.values()].some(c=>c.refused ? c.result!==false : c.result!==true)},
+    get uncertain(){
+      return incomplete || [...calls.values()].some(c=>{
+        if(c.refused)return c.result!==false;
+        if(c.key && c.result===false)return (successfulReads.get(c.key)??0)<=c.failed;
+        return c.result!==true;
+      });
+    },
     summary(){
       const done=new Map();
       for(const {kind,result} of calls.values())if(result)done.set(kind,(done.get(kind)??0)+1);
@@ -61,15 +91,17 @@ function toolHistory(){
 // step. Overflow compaction runs inside an already admitted request's retry.
 // Neither event by itself may start a turn or cause another RPC.
 export function continuation({session,scope,signal,allowed,update,reminder,canRecover}) {
-  let expected,rpc,turn,owned,admitted,otherInput,compacting,beforeAdmission,pending,completed,dispose;
+  let expected,rpc,turn,owned,admitted,otherInput,compacting,beforeAdmission,pending,injected,completed,dispose;
   let fallbackUsed=false,blocked='',lastSeq=-1;
+  let cleanTrace=false,quotaEnd=false;
   const block=reason=>{blocked ||= reason};
   const changed='会话输入或轮次已变化';
   const unconfirmed='压缩过程未能完整核对';
   const tools=toolHistory(),seen=new Set();
   function reset(number){
     turn=number;
-    owned=admitted=otherInput=beforeAdmission=pending=completed=false;
+    cleanTrace=quotaEnd=false;
+    owned=admitted=otherInput=beforeAdmission=pending=injected=completed=false;
     compacting=undefined;
     seen.clear();
   }
@@ -79,6 +111,8 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
     m.content[0].type==='text' && m.content[0].text===expected;
   function observe({seq,type,data}){
     if(signal.aborted)return;
+    if(!Number.isSafeInteger(seq) || seq!==lastSeq+1 || typeof type!=='string' || type.startsWith('tool/') || type==='approval/asked')
+      cleanTrace=false;
     if(Number.isSafeInteger(seq)){
       if(seq<=lastSeq)return;
       if((owned || admitted) && lastSeq>=0 && seq!==lastSeq+1)block('会话事件不连续');
@@ -88,7 +122,9 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
     if(type==='turn/start'){
       if(data.turn===turn)return;
       if(owned||admitted)block(changed);
-      reset(data.turn);return;
+      reset(data.turn);
+      cleanTrace=Number.isSafeInteger(seq);
+      return;
     }
     if(type==='user/message' && data.source?.kind==='user'){
       if(data.turn!==undefined && data.turn!==turn){
@@ -133,10 +169,13 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
         break;
       case 'turn/end':
         if(seen.size && (!admitted || compacting))block(unconfirmed);
+        // A provider rejection only settles an identified, tool-free turn.
+        quotaEnd=cleanTrace && !blocked && admitted && data.reason?.kind==='error' &&
+          (data.reason.error??data.reason.failure)?.code==='ACCOUNT_QUOTA';
         if((data.reason?.kind??data.reason)!=='completed')block('本轮未正常结束');
-        completed=!blocked && admitted && pending;
+        completed=!blocked && admitted;
         expected=undefined;
-        owned=pending=false;
+        owned=false;
         break;
     }
   }
@@ -161,6 +200,7 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
     // bounded check available if the turn subsequently ends without a reply.
     if(entering || !Array.isArray(decision.messages) || decision.messages.some(m=>m.source?.kind==='user'))return decision;
     pending=false;
+    injected=true;
     const message=Object.freeze({
       role:'user',id:randomUUID(),source:Object.freeze({kind:'xiaoluo-room'}),
       content:Object.freeze([Object.freeze({type:'text',text:hint()})])
@@ -170,11 +210,17 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
   try{dispose=scope.on('agent/pre-step',preStep,{global:true,prepend:true})}
   catch{/* Older Hosts can still report a completed turn. */}
   return {begin,observe,refused:tools.refused,
-    native(id,name,result){
+    quotaRejected(err){
+      const details=err?.details;
+      return quotaEnd && cleanTrace && !tools.seen && !signal.aborted && allowed() &&
+        err?.code==='harness-turn-failed' && err.providerCode==='ACCOUNT_QUOTA' &&
+        details?.sessionId===session && details.turn===turn && rpc && details.promptRpcId===rpc;
+    },
+    native(id,name,result,args){
       // The gate is scoped to this exact session. Its execution can arrive
       // before the corresponding session event or on a legacy host without it.
       if(beforeAdmission && result===undefined)pending=false;
-      tools.note(id,name,result);
+      tools.note(id,name,args,result);
     },
     get reminder(){return hint()},
     get compacted(){return seen.size>0},
@@ -186,10 +232,13 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
     },
     get unsafeResult(){return !!(blocked || otherInput || (seen.size && this.issue))},
     get completed(){return completed && !blocked && !signal.aborted && allowed()},
+    // A consumed reminder permits a reviewable empty answer, never a new ask.
+    get acceptsEmpty(){return (injected ? !tools.seen : pending) && this.completed},
+    get interrupted(){return pending && !injected && this.completed},
     recover(){
       // Tool-only turns may have committed side effects. Leave these to the
       // existing job registry checks, never replay the original operation.
-      if(fallbackUsed || tools.seen || !this.completed || !canRecover())return false;
+      if(fallbackUsed || tools.seen || !this.interrupted || !canRecover())return false;
       fallbackUsed=true;
       return true;
     },
