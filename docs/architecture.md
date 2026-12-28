@@ -35,6 +35,12 @@ sequenceDiagram
 
 普通聊天分支记录处理归属。在开启自然语言派工的已绑定私聊中，[上下文解析](../plugin/src/conversation/context.mjs)可从紧邻的上一条消息提取一个公开网页对象。[请求仓储](../plugin/src/persistence/request-repository.mjs)在派工事务中复核绑定、时效和来源编号。设备和执行意图必须来自当前消息。`room_facts` 提供会话内的只读快照，`xiaoluo_room` 提供会议读写。目前没有让普通对话 Agent 追加派工的工具。直接修改队列表会破坏去重和授权边界。跨端接力只传文字摘要。
 
+## 前项验收与工具审批
+
+有依赖的普通任务通过 `newAfter` 提交，`after` 指向前项编号。控制台依据 `jobs[].dependency.canAccept` 显示验收入口。所有者核对产物后提交 `accept`，带新请求编号、`check: true`、报告步骤和 `value: {job, digest}`。领取事务重新校验前项，验收只放行直接后项。诊断和快问不参与依赖。
+
+工具操作单独走[审批接口](approval-reference.md)。接受前项结果不会授予工具权限，拒绝某次操作也不会取消独立任务。
+
 ## 会议与派工共用连接
 
 Mac 面板经 [进程内通道](../plugin/src/conversation/meeting-transport.mjs) 调用已配对接收器。服务器面板在本进程直接调用 [会议服务](../plugin/src/server/chat.mjs)。两条调用在同一个 [消息仓储](../plugin/src/persistence/chat-repository.mjs) 汇合。作者由入口确定。会议请求只能收发消息，不能领取任务或批准操作。等待新消息期间不占用任务执行槽和数据库事务。

@@ -76,7 +76,7 @@ test('task grant activates on native receipt, covers concurrent and later tools 
   assert.doesNotMatch(JSON.stringify(meta),/example.md|install demo/);
 });
 
-test('one-shot remains one-shot, hidden arguments never get approved and a refusal ends the grant',t=>{
+test('one-shot remains one-shot and refusing a hidden request preserves the edit grant',t=>{
   const {start,hub}=fixture(t),m=start();
   const a=m.open();
   m.decide(a,'allowed-once');m.poll(a);m.end(a);
@@ -88,9 +88,11 @@ test('one-shot remains one-shot, hidden arguments never get approved and a refus
   assert.throws(()=>m.decide(hidden));
   assert.throws(()=>m.open('write','{"file":".env"}'));
   m.decide(hidden,'rejected');
-  assert.deepEqual(hub.history().taskGrants,[]);
+  assert.deepEqual(hub.history().taskGrants,[grant]);
+  assert.equal(m.poll(hidden).choice,'rejected');
   m.end(hidden,'rejected');
-  assert.equal(m.open().choice,null);
+  assert.deepEqual(hub.history().taskGrants,[grant]);
+  assert.equal(m.open().choice,'allowed-once');
 });
 
 test('missing or adverse receipt, expiry and withdrawal cannot activate a grant',t=>{

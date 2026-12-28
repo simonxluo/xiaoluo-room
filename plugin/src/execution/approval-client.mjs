@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { locallyVerifiable } from '../domain/privacy.mjs';
+import {operationKey} from './refusals.mjs';
 import { hash } from '../utils.mjs';
 import { approvalWindow, displayable, detailLimit, partSize } from '../domain/approval-payload.mjs';
 
@@ -44,12 +45,27 @@ async function reportEnd(exchange,receipt,deadline,signal) {
     }
   }
 }
-export function approvalsFor({session,calls,job,signal,exchange,ownerReview=false,details=false,interval=2000,windowMs=approvalWindow,clock}) {
+export function approvalsFor({session,calls,workspace,job,signal,exchange,onRefusal,ownerReview=false,details=false,interval=2000,windowMs=approvalWindow,clock}) {
   const seen=new Set(),pending=new Map(),reports=new Set(),responses=new Set();
+  const refused=new Set(),refusedCalls=new Set();
+  const isolated=r=>!r.interaction.recovered &&
+    (r.tool!==null || !!r.review || ['protected','repeat'].includes(r.reason));
+  const repeated=r=>refusedCalls.has(r.callId) || refused.has(r.operation);
+  const related=(callId,operation)=>[...pending.values()].filter(x=>
+    callId && x.callId===callId || operation && x.operation===operation);
+  function remember(r) {
+    if (r.callId) refusedCalls.add(r.callId);
+    if (r.operation) refused.add(r.operation);
+  }
   let closed=false,blocked=false;
   function done(r,outcome) {
     if (pending.get(r.id)!==r) return;
-    if (outcome!=='allowed-once') blocked=true;
+    if (outcome!=='allowed-once') remember(r);
+    if (outcome==='rejected' && r.refusal && Date.now()<r.deadline) {
+      // Only a verified live call can explain a tool error in this turn.
+      if (r.capture && r.operation) onRefusal?.(r.callId);
+    } else if (outcome!=='allowed-once') blocked=true;
+    r.settled.resolve();
     pending.delete(r.id);
     if (!pending.size) clock?.waiting(false);
     clearTimeout(r.timer);
@@ -64,7 +80,10 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
   function resolved(e) {
     if (e?.kind!=='approval' || e.sessionId!==session) return;
     const r=pending.get(e.interactionId);
-    if (r) done(r,e.outcome);
+    if (r) {
+      if (!r.sent && e.outcome==='rejected') r.refusal=isolated(r);
+      done(r,e.outcome);
+    }
   }
   function respond(r,choice,reviewed=false) {
     if (pending.get(r.id)!==r || r.sent) return;
@@ -78,9 +97,10 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
   async function submit(r,choice,reviewed) {
     const current=!r.capture || (!r.capture.signal?.aborted && calls?.get(r.interaction.payload.callId)===r.capture);
     const original=r.review && reviewed===true && r.matches();
-    const allow=current && choice==='allowed-once' && (r.tool!==null || original) && r.deadline>Date.now() &&
+    const allow=current && !repeated(r) && choice==='allowed-once' && (r.tool!==null || original) && r.deadline>Date.now() &&
       !closed && !signal.aborted && !r.interaction.recovered;
     const outcome=allow?'allowed-once':'rejected';
+    if (!allow) remember(r);
     try {
       const result=await r.interaction.respond({ok:true,value:{sessionId:session,approvalId:r.id,outcome}},
         {signal:AbortSignal.timeout(5000),timeoutMs:5000});
@@ -92,7 +112,15 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
     r.timer=setTimeout(()=>void respond(r,'rejected'),Math.max(1,r.deadline-Date.now()));
     r.timer.unref();
   }
-  async function run(r) {
+  async function run(r,prior) {
+    // Only identical requests share a wait. Different calls keep all eight slots.
+    if (prior.length) await Promise.all(prior.map(x=>x.settled.promise));
+    if (r.stop.signal.aborted) return;
+    if (repeated(r)) {
+      r.tool=r.args=null;
+      r.editRoot=r.review=undefined;
+      r.reason='repeat';
+    }
     const {key,stop,tool,args}=r;
     let open={kind:'open',key,deadline:r.deadline,tool,args,...(r.reason?{reason:r.reason}:{})};
     if (r.review) Object.assign(open,{review:r.review,bytes:r.bytes,...(r.verified?{verified:true}:{})});
@@ -127,6 +155,7 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
           r.deadline=reply.deadline;
           arm(r);
         }
+        r.refusal=reply.choice==='rejected' && isolated(r);
         if (r.tool===null && !r.review) return respond(r,'rejected');
         if (reply.choice!==null || r.deadline<=Date.now()) return respond(r,reply.choice,reply.reviewed);
       } catch (e) {
@@ -165,7 +194,9 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
         } catch {reason='invalid'}
       }
     }
-    const r={id,deadline,interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
+    const operationId=operationKey(p.toolName,raw,workspace);
+    const prior=related(p.callId,operationId);
+    const r={id,deadline,callId:p.callId,operation:operationId,settled:Promise.withResolvers(),interaction:e,key:randomUUID().replaceAll('-',''),stop:new AbortController(),
       tool:visible?p.toolName:null,args:visible?raw:null,reason,editRoot:visible?captured?.editRoot:undefined,
       capture:captured?.live?captured:undefined};
     // Keep the original on its own device. Transmit a closed vocabulary
@@ -190,7 +221,7 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
     }
     if (pending.size===1) clock?.waiting(true);
     arm(r);
-    void run(r).catch(()=>respond(r,'rejected'));
+    void run(r,prior).catch(()=>respond(r,'rejected'));
   }
   function close() {
     if (closed) return;
@@ -200,6 +231,15 @@ export function approvalsFor({session,calls,job,signal,exchange,ownerReview=fals
   }
   signal.addEventListener('abort',close,{once:true});
   return {onInteraction:received,onInteractionResolved:resolved,close,
+    requiresReview(exec) {
+      if (!calls?.size && !pending.size && !refusedCalls.size && !refused.size) return false;
+      const key=operationKey(exec.name,JSON.stringify(exec.arguments),workspace);
+      if (repeated({callId:exec.callId,operation:key}) || related(exec.callId,key).length) return true;
+      // A native ask can be pending before its approval callback reaches us.
+      for (const c of calls?.values()??[]) if (c?.name===exec.name &&
+        operationKey(c.name,JSON.stringify(c.args),workspace)===key) return true;
+      return false;
+    },
     canContinue:()=>!closed && !blocked && !pending.size && !signal.aborted,
     async drain(){
       // The turn may finish just before the Host response receipt arrives.

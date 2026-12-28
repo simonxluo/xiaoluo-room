@@ -6,7 +6,7 @@ import {env} from '../env.mjs';
 function toolHistory(){
   const calls=new Map();
   let incomplete=false;
-  function note(id,name,result){
+  function note(id,name,result,source='nativeError'){
     if(typeof id!=='string'||!id||id.length>256){incomplete=true;return}
     let call=calls.get(id);
     if(!call){
@@ -17,28 +17,40 @@ function toolHistory(){
       ['read','grep','glob','files.read'].includes(name)?'读取':
       ['write','edit','apply_patch','files.write','files.edit'].includes(name)?'写入':'其他';
     if(result!==undefined){
+      // The native hook and session log can each report one result. A
+      // refusal must never explain a second failure from the same source.
       if(call.result!==undefined && call.result!==result)incomplete=true;
+      if(result===false){
+        if(call[source])incomplete=true;
+        call[source]=true;
+      }
       call.result=result;
     }
   }
   return {
     note,
+    refused(id){
+      const call=calls.get(id);
+      if(call)call.refused=true;
+    },
     observe(type,data){
       if(type==='assistant/message'){
         for(const block of data.message?.content??[])if(block.type==='tool-call')note(block.id,block.name);
       }else if(type==='tool/call')note(data.callId,data.name);
       else if(type==='tool/result'){
         const m=data.message;
-        note(m?.toolCallId??m?.source?.callId,undefined,m?.isError===false&&!data.error);
+        note(m?.toolCallId??m?.source?.callId,undefined,
+          !data.error && typeof m?.isError==='boolean' ? !m.isError : null,'sessionError');
       }
     },
     get seen(){return incomplete||calls.size>0},
-    get uncertain(){return incomplete||[...calls.values()].some(c=>!c.result)},
+    get uncertain(){return incomplete||[...calls.values()].some(c=>c.refused ? c.result!==false : c.result!==true)},
     summary(){
       const done=new Map();
       for(const {kind,result} of calls.values())if(result)done.set(kind,(done.get(kind)??0)+1);
       return [
         done.size?'本步骤工具已返回（不代表任务成功）'+[...done].map(([k,n])=>k+' '+n+' 次').join('、')+'。':'',
+        [...calls.values()].some(c=>c.refused)?'已拒绝的操作及依赖步骤不得重试，只继续已授权的独立工作。':'',
         this.uncertain?'存在失败或未确认的工具操作。停止执行，返回 needs_input 说明待核对事项。':''
       ].join('');
     }
@@ -157,7 +169,7 @@ export function continuation({session,scope,signal,allowed,update,reminder,canRe
   };
   try{dispose=scope.on('agent/pre-step',preStep,{global:true,prepend:true})}
   catch{/* Older Hosts can still report a completed turn. */}
-  return {begin,observe,
+  return {begin,observe,refused:tools.refused,
     native(id,name,result){
       // The gate is scoped to this exact session. Its execution can arrive
       // before the corresponding session event or on a legacy host without it.

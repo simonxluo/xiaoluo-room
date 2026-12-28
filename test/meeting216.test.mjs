@@ -49,16 +49,16 @@ test('a policy is the exact owner-editable meeting subset with the same bounds a
     assert.equal(validMeetingPolicy(policy),false);
 });
 
-test('only 2.16+ protocol 3 Hosts support relay and it grants no approval by itself',()=>{
+test('only eligible protocol 3 Hosts support relay and it grants no approval by itself',()=>{
   const caps=(version,mode='host',wire=protocol)=>receiverFeatures({version,mode,protocol:wire});
-  for(const version of ['2.16.0','2.100.0']){
+  for(const version of ['2.17.1','2.17.20','2.18.0','2.100.0']){
     assert.equal(caps(version).relay,true);
     assert.equal(caps(version).tiered,false);
     for(const mode of ['local','headless','unknown'])assert.equal(caps(version,mode).relay,false);
     assert.equal(caps(version,'host',2).relay,false);
   }
   for(const version of ['0.4.1','2.15.99','2.16','3.16.0',null])assert.equal(caps(version).relay,false);
-  for(const v of ['2.15.99','2.3.0','2.4.0'])assert.equal(caps(v).known,false);
+  for(const v of ['2.16.99','2.17.0','2.15.99','2.3.0','2.4.0'])assert.equal(caps(v).known,false);
 });
 
 test('a limit notice uses the shared authenticated envelope and excludes meeting content',async t=>{

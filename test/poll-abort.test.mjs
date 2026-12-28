@@ -68,7 +68,7 @@ test('a disconnect during cancellation leaves the notice for the next live poll'
 test('a version change in the same mode promptly renegotiates approval capabilities',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const {room,poll,call}=fixture(t);
-  const old=call({op:'poll',text:'xl'+protocol+'/2.16.1/host/ready'});
+  const old=call({op:'poll',text:'xl'+protocol+'/2.100.0/host/ready'});
   t.mock.timers.tick(env.timing.firstPollMs);
   await old;
   await call({op:'approvalCapabilities',capabilities:receiverApprovals('host','strict')});

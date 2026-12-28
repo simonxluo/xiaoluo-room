@@ -96,7 +96,7 @@ test('unsupported receivers cannot subscribe or claim a queued approval session'
   const {room,call}=await fixture(t);
   const {id}=room.create({id:'queued',target:'mac',goal:'work'});
   const claim={op:'claim',protocol,id,step:0,capabilities:receiverApprovals('host')};
-  for(const text of ['xl2/2.16.0/host/ready','xl3/2.2.0/host/ready','xl3/2.15.99/host/ready']){
+  for(const text of ['xl2/2.16.0/host/ready','xl3/2.2.0/host/ready','xl3/2.15.99/host/ready','xl3/2.17.0/host/ready']){
     await assert.rejects(call({op:'poll',text}),/unsupported receiver/);
     await assert.rejects(call(claim),/receiver must poll before claim/);
     assert.deepEqual(room.approvalState().stepPolicies,[]);

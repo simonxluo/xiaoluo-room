@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {dsh} from '../src/agent.mjs';
 
-function fixture(work) {
+function fixture(work,ttl=90000) {
   const jobs=[{id:'old',owner:'own',status:'running'},{id:'foreign',owner:'other',status:'running'}];
   const hooks=new Map(),prompts=[],events=[],abort=new AbortController();
   const scope={get:name=>name==='jobs'?{list:id=>{assert.equal(id,'own');return jobs}}:null,
@@ -15,8 +15,8 @@ function fixture(work) {
     }};
   }};
   const ask=dsh(harness,'/tmp',abort.signal,k=>events.push(k),
-    {scope,approval:async r=>({key:r.key,choice:'rejected',deadline:r.deadline}),requireToolApproval:true});
-  const run=()=>ask({id:'task',target:'mac',goal:'render',expires:Date.now()+5000,
+    {scope,approval:async r=>r.kind==='end'?{key:r.key,closed:true}:{key:r.key,choice:'rejected',deadline:r.deadline},requireToolApproval:true});
+  const run=()=>ask({id:'task',target:'mac',goal:'render',expires:Date.now()+ttl,
     stepPolicy:{grant:'full',active:true}},'/tmp/output');
   return {run,events,prompts,hooks};
 }
@@ -84,20 +84,41 @@ test('only canonical sandbox denial is labelled, never a command printing an err
     assert.equal(f.prompts.length,1);
   }
 });
-test('rejection on the original callback prevents automated follow-up',async()=>{
-  const f=fixture(async({jobs,opts})=>{
-    jobs.push({id:'new',owner:'own',status:'completed'});
-    const payload={callId:'x',sessionId:'own',approvalId:'a',type:'approval/requested',toolName:'bash'};
-    const received=Promise.withResolvers();
-    opts.onInteraction({kind:'approval',sessionId:'own',interactionId:'a',rpcId:'r',payload,
-      toolCall:{callId:'x',name:'bash',arguments:'{"command":"true"}'},
-      respond:({value})=>{received.resolve(value.outcome);return {accepted:true}}});
-    assert.equal(await received.promise,'rejected');
-    await new Promise(resolve=>setImmediate(resolve));
-    return progress;
-  });
-  assert.equal((await f.run()).op,'needs_input');
-  assert.equal(f.prompts.length,1);
+test('a confirmed refusal permits independent collection but cannot excuse other failures',async()=>{
+  for(const fault of [null,'expired','unconfirmed','missing','malformed','conflict','reused','duplicate','other']){
+    const f=fixture(async({jobs,opts,hooks,turn,prompt})=>{
+      if(turn===2)return finish;
+      jobs.push({id:'new',owner:'own',status:'completed',exitCode:0});
+      const exec={agent:{id:'own'},callId:'x',name:'bash',arguments:Object.freeze({command:'true'})};
+      const start=e=>hooks.get('tools/pre-execute')(e,()=>({kind:'allow'}));
+      const result=hooks.get('tools/result');
+      const emit=(type,data)=>hooks.get('session/event')({id:'own'},{type,data:{turn,...data}});
+      emit('turn/start');
+      emit('user/message',{source:{kind:'user'},content:[{type:'text',text:prompt}]});
+      assert.equal((await start(exec)).kind,'ask');
+      const payload={callId:'x',sessionId:'own',approvalId:'a',type:'approval/requested',toolName:'bash'};
+      const received=Promise.withResolvers();
+      opts.onInteraction({kind:'approval',sessionId:'own',interactionId:'a',rpcId:'r',payload,
+        toolCall:{callId:'x',name:'bash',arguments:'{"command":"true"}'},
+        respond:({value})=>{received.resolve(value.outcome);return {accepted:fault!=='unconfirmed'}}});
+      assert.equal(await received.promise,'rejected');
+      await new Promise(resolve=>setImmediate(resolve));
+      if(fault!=='missing'){
+        result(exec,fault==='malformed'?{}:{isError:true});
+        emit('tool/result',{message:{toolCallId:'x',isError:fault!=='conflict'}});
+      }
+      if(fault==='duplicate')result(exec,{isError:true});
+      if(fault==='reused'||fault==='other'){
+        const next={...exec,callId:fault==='other'?'y':'x'};
+        await start(next);
+        result(next,{isError:true});
+      }
+      emit('turn/end',{reason:'completed'});
+      return progress;
+    },fault==='expired'?5000:90000);
+    assert.equal((await f.run()).op,fault?'needs_input':'finish',fault);
+    assert.equal(f.prompts.length,fault?1:2,fault);
+  }
 });
 
 test('reports a native background start during ask only for a new job owned by this session',async()=>{

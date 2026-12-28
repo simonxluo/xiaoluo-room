@@ -136,7 +136,7 @@ export function receiptStatus(row) {
   const timing = (row.receiptExpired ? '设备回执超时 · ' : row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '') +
     (row.lateAt != null ? '迟到回执 · ' : '');
   const blocked = {'blocked-unverified':'无法核对原始调用','blocked-protected':'参数含受保护内容',
-    'blocked-oversize':'参数超出上限','blocked-invalid':'参数格式无效'}[decision];
+    'blocked-repeat':'本步拦截重复申请','blocked-oversize':'参数超出上限','blocked-invalid':'参数格式无效'}[decision];
   if (blocked) return timing + blocked + (outcome === 'rejected' ? ' · 系统拒绝，无需审批' :
     outcome === 'allowed-once' ? ' · 设备报告允许，请核对执行结果' : ' · 系统已拦截，设备未确认拒绝');
   const scope = {step:'本步授权', task:'常规编辑授权'}[decision];
@@ -148,6 +148,8 @@ export function receiptStatus(row) {
     if (scope) return timing + '已允许一次 · ' + source + (row.receiptExpired ? '，请核对执行结果' : '');
     return timing + (decision === 'once' || !source ? '已允许一次' : source);
   }
+  if (outcome === 'rejected' && decision === 'reject') return timing + '控制台拒绝本次操作 · 设备已确认';
+  if (outcome === 'rejected' && !decision) return timing + '设备已拒绝';
   const result = {rejected:'已拒绝', cancelled:'审批已撤销', unavailable:'审批不可用'}[outcome];
   if (result) return timing + (source && decision !== 'reject' ? source + ' · 设备' : '') + result;
   const note = source ? source + '，设备未确认结果' : '审批已结束，设备未确认结果';

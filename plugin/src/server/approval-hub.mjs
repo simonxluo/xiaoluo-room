@@ -17,7 +17,7 @@ const outcomes = ['allowed-once','rejected','cancelled','unavailable','unconfirm
 const receiptWindow = 60000;
 const due = row=>row.receiptDeadline??row.deadline;
 export {approvalVersion};
-const hiddenReasons=['unverified','oversize','protected','invalid'];
+const hiddenReasons=['unverified','oversize','protected','invalid','repeat'];
 
 // Project the same receipt in both the inbox and the task view. Cancellation
 // closes a callback, but is not a receipt from the device or proof of execution.
@@ -70,8 +70,8 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
   // A task grant belongs only to this in-memory execution lane. The signed
   // receiver still consumes one decision for one native DSH callback.
   function recordDecision(row,decision) { db.decide(row.key,decision); }
-  const awaitingProtection=lane=>lane.grant?.scope==='full' &&
-    [...lane.pending.values()].some(r=>r.reason==='protected' && !r.review);
+  const awaitingRefusal=lane=>
+    [...lane.pending.values()].some(r=>r.choice==='rejected');
   function automatic(row) {
     const {grant}=row.lane;
     // A masked request is never covered by step or editing grants. Only
@@ -80,12 +80,12 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     if (!row.choice && row.reason && !row.tool && !row.review) {
       recordDecision(row,'blocked-'+row.reason);
       row.choice='rejected';
-      // A protected request is refused in isolation only under persistent
-      // Full Access. Hold other automatic decisions until its device receipt.
-      if (row.reason!=='protected' || grant?.scope!=='full') revoke(row.lane,'rejected');
+      // A local repeat is refused without transmitting its arguments.
+      // Wait for refusal receipts before delivering new automatic decisions.
+      if (row.reason!=='protected' && row.reason!=='repeat') revoke(row.lane,'rejected');
       return;
     }
-    if (!row.choice && (row.tool || row.review) && grant?.active && !awaitingProtection(row.lane) &&
+    if (!row.choice && (row.tool || row.review) && grant?.active && !awaitingRefusal(row.lane) &&
         (grant.scope==='step' || grant.scope==='full' ||
           row.editRoot && row.editRoot===grant.editRoot)) {
       row.choice='allowed-once';
@@ -120,9 +120,12 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     if (grant) {
       if (source==='receipt-timeout') revoke(lane,'receipt-timeout');
       else if (at>=row.deadline) revoke(lane,'expired');
-      else if (!row.review && row.reason==='protected' && grant.scope==='full') {
-        if (source!=='device' || !row.delivered || outcome!=='rejected') revoke(lane,'unconfirmed');
-      }
+      else if (source==='device' && outcome==='rejected') {
+        // A refusal closes only its callback, including an independent
+        // device refusal before delivery. A failed grant origin or a receipt
+        // contradicting a delivered allow must still stop automation.
+        if (grant.origin===row.key || (row.delivered && row.choice!=='rejected')) revoke(lane,'rejected');
+      } else if (row.choice==='rejected') revoke(lane,'unconfirmed');
       else if (outcome!=='allowed-once') revoke(lane,outcome);
       else if (grant.origin===row.key) {
         // An independent Desktop response must not activate a queued grant
@@ -189,7 +192,7 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     const {key,deadline}=row;
     const id=hash('approval:'+key).slice(0,32);
     // A parallel call can arrive just before the initial receipt.
-    if (row.tool && lane.grant && (!lane.grant.active || awaitingProtection(lane)))
+    if ((row.tool || row.verified) && lane.grant && (!lane.grant.active || awaitingRefusal(lane)))
       await delay(6000,undefined,{ref:false}); // One poll plus the receipt retry budget.
     const needed=()=>!closed && pending.has(key) && !row.choice && ready() && live(lane) && q.now()<deadline;
     function record(status) {
@@ -327,11 +330,13 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     refresh(row,now);
     if (!pending.has(key)) return {key,closed:true};
     automatic(row);
-    if (row.choice && !row.expired && !row.delivered) {
+    const automaticChoice=row.choice==='allowed-once' && ['auto','full'].includes(row.decision);
+    // A refusal can arrive after a parallel choice was preselected.
+    const choice=automaticChoice && !row.delivered && awaitingRefusal(lane) ? null : row.choice||null;
+    if (choice && !row.expired && !row.delivered) {
       // A grant may preselect a parallel operation solely to suppress a
       // reminder. Don't attribute a local response to an unpolled grant.
       const until=Math.min(now+receiptWindow,row.deadline);
-      const automaticChoice=row.choice==='allowed-once' && ['auto','full'].includes(row.decision);
       db.delivered(until,key,automaticChoice?row.decision:null);
       row.receiptDeadline=until;
       row.delivered=true;
@@ -339,8 +344,8 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     }
     const first=row.last==null;
     row.last=now;
-    if (first && !row.choice) onWait?.();
-    return {key,deadline:row.deadline,choice:row.choice||null,...(row.review && row.choice==='allowed-once'?{reviewed:true}:{})};
+    if (first && !choice) onWait?.();
+    return {key,deadline:row.deadline,choice,...(row.review && choice==='allowed-once'?{reviewed:true}:{})};
   }
   function stepPolicy(lane) {
     return {job:lane.id,step:lane.step,target:lane.target,mode:lane.mode,routine:lane.routine,...(lane.native?{native:true}:{}),
@@ -405,7 +410,6 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
       return '已提交本次允许，等待原设备确认。';
     }
     recordDecision(row,choice==='rejected'?'reject':'once');
-    if (choice==='rejected') revoke(lane,'rejected');
     row.choice=choice;
     return '决定已提交，等待原设备确认。';
   }

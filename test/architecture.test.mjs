@@ -83,7 +83,7 @@ test('automatic decision and receipt deadline commit together',t=>{
 test('only supported hosts with an explicit tiered report enable tiered handling',()=>{
   const read=(version,mode='host')=>capabilities('xl3/'+version+'/'+mode+'/ready');
   assert.equal(capabilities(['xl3/'+workerVersion+'/host/ready']),undefined);
-  for(const version of ['2.16.1',workerVersion,'2.100.0']){
+  for(const version of [workerVersion,'2.100.0']){
     for(const mode of ['host','local','headless']){
       const worker=read(version,mode);
       for(const policy of [undefined,'strict','tiered'])
@@ -91,7 +91,7 @@ test('only supported hosts with an explicit tiered report enable tiered handling
           mode==='host'&&policy==='tiered');
     }
   }
-  for(const v of ['2.2.0','2.3.0','2.3.1','2.9.0','2.15.99','3.10.0']){
+  for(const v of ['2.2.0','2.3.0','2.3.1','2.9.0','2.15.99','2.16.100','2.17.0','3.10.0']){
     const worker=read(v);
     assert.equal(receiverFeatures({...worker,approvalCapabilities:{policy:'tiered'}}).tiered,false);
     assert.equal(receiverFeatures(worker).known,false);

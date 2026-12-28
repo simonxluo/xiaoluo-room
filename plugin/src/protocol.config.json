@@ -3,5 +3,6 @@
   "approvalVersion": 1,
   "settingsVersion": 1,
   "receiverMajor": 2,
-  "receiverMinor": 16
+  "receiverMinor": 17,
+  "receiverPatch": 1
 }

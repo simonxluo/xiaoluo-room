@@ -23,7 +23,7 @@ test('group the recent window by full job, step and target, preserving server or
 });
 
 test('browser and Host limit pooling to supported Host advertisements', () => {
-  for (const [version,supported] of [['1.9.0',false],['2.15.99',false],['2.16.0',true],
+  for (const [version,supported] of [['1.9.0',false],['2.15.99',false],['2.16.0',false],['2.17.0',false],
     [workerVersion,true],['2.100.9',true],['3.16.0',false]]) {
     for (const mode of ['host', 'headless', 'local']) {
       for (const ready of ['waiting', 'ready']) {

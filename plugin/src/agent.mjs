@@ -67,7 +67,7 @@ export function instruction(job, out, review = false) {
       '等待 DSH 审批，不要在聊天中重复索要授权。除非有明确证据，不要把审批失败归咎于用户拒绝。',
       '启动后台渲染或写入共享目录前，先核对输入可读、输出及资源锁目录可写。若预知需要工作区外的写入权限，且工具支持原生预先申请，请在首次执行前说明涉及的目录和目的，按最小范围申请。请区分共享盘属主权限、本机沙箱和审批结果。',
       '若 DSH 原生沙箱明确提示 escalation available，且已确认操作未生效、没有在跑的副本，仅对原操作按工具规范申请一次最小必要的 sandbox_permissions 和 justification。说明目标及原因，等待 DSH 审批。普通输出、EPERM 或用户拒绝都不是该提示。',
-      '审批被拒绝、失效或遇到系统权限限制，停止并说明已完成部分、受阻目标和原因。不要重试。'
+      '单项被拒后，停止该操作及依赖它的步骤，不得改写、重试或绕过。继续已获授权的独立工作。必要操作受阻时，用 needs_approval 说明已完成部分、受阻目标和原因。审批失效或遇到系统权限限制时停止。'
     ] : []),
     job.trackJobs ? '保留原生标准错误和退出码供 DSH 判断沙箱状态。长命令使用 DSH 原生 run_in_background，勿用 nohup 或自行脱离会话。核验退出状态和产物后再完成。仍在运行时可以单独返回 {"op":"progress","text":"后台作业运行中"}，不要重启同一作业。' : '等待后台作业结束并核验产物，再给出最终结果。',
     outputRules(job,out),
@@ -142,7 +142,7 @@ function requireReview(scope, session, signal, calls, workspace, tiered, evidenc
   try {
     retire=scope.on('tools/result',(exec,result)=>{
       if(!local(exec))return;
-      evidence.resume?.native(exec.callId,exec.name,result?.isError===false);
+      evidence.resume?.native(exec.callId,exec.name,typeof result?.isError==='boolean' ? !result.isError : null);
       if (exec.name==='bash' && calls.get(exec.callId)?.name==='bash' &&
           result?.isError===false) {
         const value=result.value;
@@ -175,7 +175,7 @@ function requireReview(scope, session, signal, calls, workspace, tiered, evidenc
       const review=tiered && decision?.kind==='allow' && exec.callId && !calls.has(exec.callId)
         ? await classify(exec,workspace,scope) : null;
       if(decision?.kind==='allow' && (signal.aborted || exec.signal?.aborted))return {kind:'cancel'};
-      if(review?.kind==='routine')return decision;
+      if(review?.kind==='routine' && !evidence.approvals?.requiresReview(exec))return decision;
       // The pipeline snapshots JSON before pre-execute. Keep that exact call
       // within this session only. The IM event can be late or omit arguments.
       if (exec.callId && exec.name && ['ask','allow'].includes(decision?.kind)) {
@@ -361,8 +361,10 @@ export function dsh(harness, workspace, parent, onUpdate, {prepare,scope,approva
     const release=requireToolApproval && typeof approval==='function' && requireReview(scope,session,signal,calls,workspace,tiered,evidence);
     if (requireToolApproval && !release)
       return {op:'failed',text:'Mac 工具审批通道不可用，未启动操作。请检查接收器和 DSH Host。'};
-    const approvals=approval && approvalsFor({session,calls,ownerReview:job.ownerReview===true,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+    const approvals=approval && approvalsFor({session,calls,workspace,ownerReview:job.ownerReview===true,details:job.approvalDetails===1,job:job.clock?{expires:job.clock.ceiling}:job,signal,exchange:approval,
+      onRefusal:id=>evidence.resume?.refused(id),
       clock:job.clock,windowMs:job.clock?job.approvalWindowMs:job.target==='mac'?approvalWindowMs:undefined});
+    evidence.approvals=approvals;
     const observesTools=!!release && evidence.observesTools;
     const resume=scope?.on && (release || job.target==='server') && continuation({
       session,scope,signal,update:onUpdate,allowed:()=>currentWork(session)?.signal===signal &&

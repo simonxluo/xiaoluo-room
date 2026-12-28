@@ -29,12 +29,12 @@ async function run(t,work,opts={}) {
       const result=await gate(exec,()=>({kind}));
       return {...result,callId,name};
     };
-    const approve=async({callId,name})=>{
+    const approve=async({callId,name},expected='allowed-once')=>{
       const response=Promise.withResolvers();
       callbacks.onInteraction({kind:'approval',rpcId:'rpc'+callId,sessionId:sid,interactionId:callId,
         payload:{type:'approval/requested',approvalId:callId,sessionId:sid,toolName:name,callId},
         respond:({value})=>{response.resolve(value.outcome);return {accepted:true}}});
-      assert.equal(await response.promise,'allowed-once');
+      assert.equal(await response.promise,expected);
       await new Promise(setImmediate);
     };
     await work({root,cwd,execute,approve,prompt,hub});
@@ -45,7 +45,7 @@ async function run(t,work,opts={}) {
     if(request.kind==='open'||request.kind==='details'){
       const row=hub.state().find(r=>r.key===request.key);
       if(!reply.choice){
-        const choice=row.taskGoal?'allow-task':'allowed-once';
+        const choice=opts.declineRead && row.tool==='read'?'rejected':row.taskGoal?'allow-task':'allowed-once';
         hub.decide({op:'decide',id:'b'.repeat(32),value:{key:request.key,job:job.id,choice},step:0,check:true});
         return exchange({kind:'poll',key:request.key});
       }
@@ -115,4 +115,20 @@ test('an explicit request policy and a legacy host do not opt in',async t=>{
       await approve(await execute('write',{file_path:'a.md',content:'test'}));
       assert.equal(hub.history().taskGrants.length,0);
     },opts);
+});
+
+test('a native refusal takes precedence over routine workspace reads of the same file',async t=>{
+  await run(t,async({root,execute,approve,hub})=>{
+    const original=await execute('read',{file_path:'notes.md'},'ask');
+    await approve(original,'rejected');
+    for(const file_path of ['./notes.md',join(root,'notes.md'),'assets/../notes.md']){
+      const retried=await execute('read',{file_path});
+      assert.equal(retried.kind,'ask');
+      await approve(retried,'rejected');
+    }
+    await writeFile(join(root,'other.md'),'independent');
+    assert.equal((await execute('read',{file_path:'other.md'})).kind,'allow');
+    const rows=hub.history().approvalHistory;
+    assert.equal(rows.filter(r=>r.decision==='blocked-repeat').length,3);
+  },{declineRead:true});
 });
