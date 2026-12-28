@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,realpath,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {imClientPath,loadHarnessClient} from '../src/im-adapter.mjs';
+import {imClientPath,loadHarnessClient} from '../src/execution/im-adapter.mjs';
 import {setup} from '../src/setup-mac.mjs';
 import {receiverConfig} from '../plugin/runtime.js';
 

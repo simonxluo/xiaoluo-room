@@ -1,6 +1,6 @@
 import {registerServerFacts} from './src/facts-tool.mjs'
-import {safeText} from './src/privacy.mjs'
-import {invitations,exposeMeetingFacts,meetingGap,meetingReader,meetingSession,meetingWindow} from './src/meeting-facts.mjs'
+import {safeText} from './src/domain/privacy.mjs'
+import {invitations,exposeMeetingFacts,meetingGap,meetingReader,meetingSession,meetingWindow} from './src/conversation/meeting-facts.mjs'
 import {limiter,file,notify,subscribe} from './rate.js'
 import Schema from '@deepseek-ai/schemastery'
 import { TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'

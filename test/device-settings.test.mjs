@@ -4,8 +4,8 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { setImmediate as tick } from 'node:timers/promises';
 import { envelope } from '../src/auth.mjs';
 import { host } from '../src/host.mjs';
-import { Queue } from '../src/queue.mjs';
-import { deviceSettings } from '../src/device-settings.mjs';
+import { Queue } from '../src/persistence/queue.mjs';
+import { deviceSettings } from '../src/server/device-settings.mjs';
 import { capabilities, hello, validateMacSettings, validateSelection } from '../src/protocol.mjs';
 
 const a = {provider:'demo',model:'family/fast',reasoningEffort:'low'};

@@ -1,6 +1,6 @@
 import profile from './protocol.config.json' with {type:'json'};
 import {env} from './env.mjs';
-import { safeText } from './privacy.mjs';
+import { safeText } from './domain/privacy.mjs';
 
 // The v2 endpoint accepts a text field on poll/status. A v2 host ignores it.
 // A receiver switches to the new features only after an explicit positive reply.

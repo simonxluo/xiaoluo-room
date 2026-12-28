@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {command,describe} from '../src/control.mjs';
-import {planIntent} from '../src/intent.mjs';
-import {meetingText,factsText} from '../src/facts-service.mjs';
-import {exposeMeetingFacts} from '../src/meeting-facts.mjs';
+import {planIntent} from '../src/conversation/intent.mjs';
+import {meetingText,factsText} from '../src/conversation/facts-service.mjs';
+import {exposeMeetingFacts} from '../src/conversation/meeting-facts.mjs';
 
 const source={chat:'oc_local',session:'original',workspace:'workspace'};
 const state={jobs:[],dispatch:{mac:{status:'ready'},server:{status:'ready'}}};

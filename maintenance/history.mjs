@@ -21,11 +21,14 @@ export async function setup(mysql) {
 export function sync(q,guard,mysql,options) {
   return guard.single('sync',()=>run(q,guard,mysql,options));
 }
-async function run(q,guard,mysql,{limit=200,batches=64,before}={}) {
+async function run(q,guard,mysql,{limit=200,batches=64,loadSnapshots}={}) {
   const {source}=guard;
   guard.check();
   requireThat(!q.setting('room-frozen'),'recovery audit pending');
-  before?.();
+  // A broken optional panel/group export must not starve the main task feed.
+  // Surface the failure after committing valid rows, without logging private input.
+  let snapshotsFailed=false;
+  try {loadSnapshots?.();} catch {snapshotsFailed=true;}
   await mysql.execute('INSERT IGNORE INTO room_cursor(source) VALUES(?)',[source]);
   let count=0;
   for(let n=0;n<batches;n++){
@@ -68,6 +71,7 @@ async function run(q,guard,mysql,{limit=200,batches=64,before}={}) {
     });
     if(!rows.length)break;
   }
+  if(snapshotsFailed)throw Error('optional snapshot import failed; inspect ROOM_SNAPSHOTS and source data');
   return count;
 }
 

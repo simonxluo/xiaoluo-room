@@ -11,9 +11,9 @@ import {once,init} from '../src/mac.mjs';
 import {dsh} from '../src/agent.mjs';
 import {describe} from '../src/control.mjs';
 import {hello} from '../src/protocol.mjs';
-import {approvalHub,displayable} from '../src/approval-hub.mjs';
-import {approvalsFor} from '../src/approval-client.mjs';
-import {Queue} from '../src/queue.mjs';
+import {approvalHub,displayable} from '../src/server/approval-hub.mjs';
+import {approvalsFor} from '../src/execution/approval-client.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 
 const token=()=>randomUUID().replaceAll('-','');
 const decision=(a,choice='allowed-once')=>({op:'decide',id:randomUUID(),check:true,step:a.step,
@@ -395,8 +395,8 @@ test('bounded audit records retain operation and receipt without document bodies
 });
 
 test('one privacy classifier for keyword documentation, protected values and CRLF audit text',async()=>{
-  const {locallyVerifiable}=await import('../src/privacy.mjs');
-  const {auditSnapshot}=await import('../src/approval-audit.mjs');
+  const {locallyVerifiable}=await import('../src/domain/privacy.mjs');
+  const {auditSnapshot}=await import('../src/domain/approval-audit.mjs');
   for(const content of ['private_key=demo','credential=sample','run --api-key fixture','--private-key test','secret: abc']){
     assert.equal(locallyVerifiable('write',JSON.stringify({content})),false);
     assert.equal(displayable('write',JSON.stringify({content})),false);

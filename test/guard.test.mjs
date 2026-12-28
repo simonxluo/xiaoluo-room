@@ -4,12 +4,12 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate as tick} from 'node:timers/promises';
-import {accessPolicy} from '../src/access.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {accessPolicy} from '../src/domain/access.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 import {command} from '../src/control.mjs';
 import {feishu} from '../src/feishu.mjs';
 import {host} from '../src/host.mjs';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 
 const mac={id:'a'.repeat(32),target:'mac',goal:'first measurement',restricted:true,handoffs:0,minutes:180};
 const server={...mac,id:'b'.repeat(32),target:'server',goal:'second measurement'};

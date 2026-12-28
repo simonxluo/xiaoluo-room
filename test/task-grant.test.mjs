@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {Queue} from '../src/queue.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 
 const token=()=>randomUUID().replaceAll('-','');
 const tick=()=>new Promise(r=>setImmediate(r));

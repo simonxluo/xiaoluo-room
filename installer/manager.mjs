@@ -7,7 +7,7 @@ import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
 import {existsSync,lstatSync,readFileSync,writeFileSync,realpathSync,mkdtempSync,
   mkdirSync,renameSync,unlinkSync,rmSync} from 'node:fs'
-import {hash,requireThat as check} from '../plugin/src/queue.mjs'
+import {hash,requireThat as check} from '../plugin/src/utils.mjs'
 import {workerVersion} from '../plugin/src/protocol.mjs'
 import {versionOK,newer,official} from '../plugin/src/update-release.mjs'
 import {privateKey,transport} from '../plugin/src/mac.mjs'

@@ -1,7 +1,7 @@
 import { access, readFile, realpath, writeFile, mkdir } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import {env} from './env.mjs';
-import {imClientPath,loadHarnessClient} from './im-adapter.mjs';
+import {imClientPath,loadHarnessClient} from './execution/im-adapter.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { init } from './mac.mjs';
@@ -37,7 +37,7 @@ if (import.meta.main) {
   requireThat(endpoint && root,'usage: node src/setup-mac.mjs HTTPS_PANEL/ SHARED_MEDIA [WORKSPACE] [DSH_IM_DIR]');
   const state = env.paths.state;
   const result = await setup({endpoint,root,workspace,im,state});
-  console.log('配对公钥',result.publicKey,'\n指纹',result.fingerprint,'\n在原 DSH 启动命令的 profile 参数后添加 --patch',JSON.stringify(result.overlay));
+  console.log('配对公钥',result.publicKey,'\n指纹',result.fingerprint,'\nDesktop 组合插件请选择 Mac 执行模式，无需 --patch。仅旧版 Web 启动方式在 profile 参数后添加 --patch',JSON.stringify(result.overlay));
   for (const bin of ['ffmpeg','ffprobe']) {
     try { execFileSync(bin,['-version'],{stdio:'ignore',timeout:5000}); }
     catch { console.warn('当前 PATH 里缺少',bin,'，请在处理视频前补齐。'); }

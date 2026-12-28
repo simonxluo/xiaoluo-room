@@ -1,16 +1,51 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {Queue} from '../src/queue.mjs';
-import {approvalRepository} from '../src/approval-repository.mjs';
+import {readFileSync,readdirSync} from 'node:fs';
+import {dirname,join,normalize} from 'node:path';
+import {Queue} from '../src/persistence/queue.mjs';
+import {approvalRepository} from '../src/persistence/approval-repository.mjs';
 import {capabilities,receiverFeatures} from '../src/protocol.mjs';
-import {effectiveMinutes} from '../src/preferences.mjs';
+import {effectiveMinutes} from '../src/server/preferences.mjs';
 
-test('orchestration has no raw SQLite calls or version thresholds',()=>{
-  for(const name of ['host','device','owner','scheduler','delivery','approval-hub','updates','dependencies','preferences','console-view']) {
-    const source=readFileSync(new URL('../src/'+name+'.mjs',import.meta.url),'utf8');
-    assert.doesNotMatch(source,/\bq\.(?:db|run|one)\b|\.version\.split\(|\b(?:FROM|UPDATE|INTO)\s+jobs\b/,name);
+const root=new URL('../plugin/src/',import.meta.url);
+const modules=readdirSync(root,{recursive:true}).filter(path=>path.endsWith('.mjs'));
+const sources=new Map(modules.map(path=>[path,readFileSync(new URL(path,root),'utf8')]));
+
+test('only persistence modules access SQLite, including the local receiver ledger',()=>{
+  for(const [name,source] of sources) {
+    if(name.startsWith('persistence/'))continue;
+    assert.doesNotMatch(source,/\bq\.(?:db|run|one)\b|node:sqlite|\bopenDatabase\(|\bBEGIN IMMEDIATE\b|\b(?:FROM|UPDATE|INTO)\s+jobs\b|\.version\.split\(/,name);
   }
+});
+
+test('check the import graph of each runtime including dynamic imports and re-exports',()=>{
+  function walk(file,seen=new Set()){
+    if(seen.has(file))return seen;
+    seen.add(file);
+    const source=sources.get(file);
+    assert.ok(source,'unresolved module '+file);
+    for(const [,spec] of source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\bnew\s+URL\s*\(\s*)['"](\.[^'"]+\.mjs)['"]/g))
+      walk(normalize(join(dirname(file),spec)),seen);
+    return seen;
+  }
+  for(const name of sources.keys()){
+    const imports=[...walk(name)];
+    if(name.startsWith('worker/'))assert.deepEqual(imports.filter(x=>x.startsWith('server/')),[],name);
+    if(name.startsWith('server/'))assert.deepEqual(imports.filter(x=>x.startsWith('worker/')),[],name);
+    if(name.startsWith('execution/'))assert.deepEqual(imports.filter(x=>x.startsWith('conversation/')),[],name);
+    if(name.startsWith('conversation/'))
+      assert.deepEqual(imports.filter(x=>x.startsWith('execution/') && x!=='execution/work-scope.mjs'),[],name);
+    if(name.startsWith('domain/') || name.startsWith('persistence/'))
+      assert.deepEqual(imports.filter(x=>/^(server|worker|conversation|execution)\//.test(x)),[],name);
+    if(name.startsWith('domain/') || name.startsWith('conversation/') || name.startsWith('execution/') ||
+       ['control.mjs','agent.mjs','facts-tool.mjs','console-view.mjs'].includes(name))
+      assert.deepEqual(imports.filter(x=>/^(server|worker|persistence)\//.test(x)),[],name);
+  }
+  const mac=[...walk('mac.mjs')];
+  assert.deepEqual(mac.filter(x=>x.startsWith('server/')),[]);
+  assert.deepEqual(mac.filter(x=>x.startsWith('persistence/')).sort(),
+    ['persistence/database.mjs','persistence/execution-ledger.mjs']);
+  assert.deepEqual([...walk('host.mjs')].filter(x=>x.startsWith('worker/')||x==='mac.mjs'),[]);
 });
 
 test('pairing and all dependent settings roll back as a unit',t=>{

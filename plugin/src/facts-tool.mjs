@@ -1,5 +1,5 @@
 import {channel} from 'node:diagnostics_channel';
-import {currentWork} from './work-scope.mjs';
+import {currentWork} from './execution/work-scope.mjs';
 import {env} from './env.mjs';
 
 const local=channel('xiaoluo-room.bound-facts.v1');

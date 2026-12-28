@@ -4,12 +4,12 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate as tick} from 'node:timers/promises';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 import {host} from '../src/host.mjs';
-import {ownerService} from '../src/owner.mjs';
-import {approvalRepository} from '../src/approval-repository.mjs';
-import {bindingOf} from '../src/request-repository.mjs';
-import {taskFactsText} from '../src/task-facts.mjs';
+import {ownerService} from '../src/server/owner.mjs';
+import {approvalRepository} from '../src/persistence/approval-repository.mjs';
+import {bindingOf} from '../src/persistence/request-repository.mjs';
+import {taskFactsText} from '../src/conversation/task-facts.mjs';
 import {env} from '../src/env.mjs';
 
 const source={chat:'oc_room',session:'one',workspace:'project'};

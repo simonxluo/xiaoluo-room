@@ -7,12 +7,12 @@ import {command} from '../src/control.mjs';
 import {envelope} from '../src/auth.mjs';
 import {hello,protocol,receiverApprovals} from '../src/protocol.mjs';
 import {env} from '../src/env.mjs';
-import {planIntent} from '../src/intent.mjs';
-import {meetingText} from '../src/facts-service.mjs';
+import {planIntent} from '../src/conversation/intent.mjs';
+import {meetingText} from '../src/conversation/facts-service.mjs';
 import {registerMacFacts,registerServerFacts,serverEvents} from '../src/facts-tool.mjs';
-import {exposeMeetingFacts} from '../src/meeting-facts.mjs';
-import {bindWork} from '../src/work-scope.mjs';
-import {classify} from '../src/permissions.mjs';
+import {exposeMeetingFacts} from '../src/conversation/meeting-facts.mjs';
+import {bindWork} from '../src/execution/work-scope.mjs';
+import {classify} from '../src/execution/permissions.mjs';
 
 function fixture(t){
   const now=Date.now();

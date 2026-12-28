@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Queue } from '../src/queue.mjs';
+import { Queue } from '../src/persistence/queue.mjs';
 
 const id = n => n.toString(16).padStart(32,'0');
 const job = (n,opts={}) => ({id:id(n),target:'mac',goal:'fixture',...opts});

@@ -1,10 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {dsh,instruction,answer} from '../src/agent.mjs';
-import {isTerminal,isModelResult,readResult,resultState,validRelaySummary} from '../src/results.mjs';
+import {isTerminal,isModelResult,readResult,resultState,validRelaySummary} from '../src/domain/results.mjs';
 import {jobSection,policySummary,receiptStatus} from '../src/console-view.mjs';
 import {env} from '../src/env.mjs';
-import {currentWork} from '../src/work-scope.mjs';
+import {currentWork} from '../src/execution/work-scope.mjs';
 
 const task={id:'ab'.repeat(16),target:'mac',step:4,goal:'比较两端的耗时',left_count:0};
 const summary='本机测量完成，耗时 4.5 秒。';

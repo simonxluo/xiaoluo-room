@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
@@ -6,13 +7,13 @@ import {mkdtemp,realpath,mkdir,rm,readFile,writeFile,readdir} from 'node:fs/prom
 import {createPrivateKey,randomBytes} from 'node:crypto';
 import {backup,DatabaseSync} from 'node:sqlite';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Queue,hash} from '../src/queue.mjs';
-import {enroll,witness,track,quarantine} from '../src/storage.mjs';
+import {Queue,hash} from '../src/persistence/queue.mjs';
+import {enroll,witness,track,quarantine,inspectStorage} from '../src/persistence/storage.mjs';
 import {host} from '../src/host.mjs';
 import {once,init} from '../src/mac.mjs';
 import {envelope} from '../src/auth.mjs';
-import {flushReports} from '../src/reports.mjs';
-import {progressBuffer} from '../src/progress.mjs';
+import {flushReports} from '../src/worker/reports.mjs';
+import {progressBuffer} from '../src/worker/progress.mjs';
 import {name} from '../src/files.mjs';
 import {archive,restore,readManifest,collect} from '../maintenance/archive.mjs';
 import {sync,setup,importSnapshot,connect} from '../maintenance/history.mjs';
@@ -261,7 +262,7 @@ test('cancel between long polls is returned on the next contact',async t=>{
   await assert.rejects(call.file({op:'list',id:j.id,step:0}));
 });
 test('concurrent readers can cancel independently and missing grants fail closed',async t=>{
-  const {materialize}=await import('../src/file-mac.mjs');
+  const {materialize}=await import('../src/worker/file-mac.mjs');
   const {dir}=await env(t);
   const a=join(dir,'a'),b=join(dir,'b');await mkdir(a);await mkdir(b);
   const gate=Promise.withResolvers(),started=Promise.withResolvers(),data=Buffer.from('fixture');
@@ -282,7 +283,7 @@ test('concurrent readers can cancel independently and missing grants fail closed
   await assert.rejects(materialize(dir,call,{id:'c'},a),/revoked/);
 });
 test('upload retry does not block text, 403 resolves only through terminal protocol',async t=>{
-  const {report}=await import('../src/reports.mjs');
+  const {report}=await import('../src/worker/reports.mjs');
   const {dir}=await env(t);
   const off=async()=>{throw Error('offline');};
   off.file=off;off.binding='demo';
@@ -300,7 +301,7 @@ test('upload retry does not block text, 403 resolves only through terminal proto
 });
 test('embedded chat commits before SSE, deduplicates stable nonces and replays across restart',async t=>{
   const {createServer}=await import('node:http');
-  const {embeddedChat}=await import('../src/chat.mjs');
+  const {embeddedChat}=await import('../src/server/chat.mjs');
   const {q,db}=await env(t);
   let chat=embeddedChat(q,()=>true);
   const server=createServer((req,res)=>chat.handle(req,res,'mac'));
@@ -345,7 +346,7 @@ test('multiple processes share the lock; archive cannot hold sync or freeze a va
   second.guard.check();assert.equal(s.attempts,1);
 });
 test('failed cache fetch frees its slot even with a single cancelled consumer',async t=>{
-  const {materialize}=await import('../src/file-mac.mjs');
+  const {materialize}=await import('../src/worker/file-mac.mjs');
   const {dir}=await env(t);
   const data=Buffer.from('cached'),f={ext:'pdf',size:data.length,version:'a',sha:hash(data)};
   const begin=Promise.withResolvers(),ctl=new AbortController();
@@ -421,7 +422,7 @@ test('queued downloader immediately releases its slot on disconnect',async()=>{
 });
 test('sync lock covers snapshot import even on a manual second invocation',async t=>{
   const {q}=await env(t);
-  const result=await q.guard.single('sync',()=>sync(q,q.guard,{}, {before(){assert.fail('overlap');}}));
+  const result=await q.guard.single('sync',()=>sync(q,q.guard,{}, {loadSnapshots(){assert.fail('overlap');}}));
   assert.equal(result,'busy');
 });
 test('real HTTP adapter accepts signed file checks only on a running negotiated claim',async t=>{
@@ -450,7 +451,7 @@ test('archive-only and sync-only run without shared transaction lock',async t=>{
 
 test('audit fields migrate once, export a bounded summary, and keep payloads out of the change feed',async t=>{
   const {q}=await env(t);
-  const {approvalHub}=await import('../src/approval-hub.mjs');
+  const {approvalHub}=await import('../src/server/approval-hub.mjs');
   const hub=approvalHub(q,{ownerReview:true,ready:()=>true});
   track(q);
   q.create({id,goal:'save report',target:'mac'});
@@ -466,4 +467,82 @@ test('audit fields migrate once, export a bounded summary, and keep payloads out
   assert.doesNotMatch(JSON.stringify(rows),/do-not-export/);
   track(q);assert.equal(events().length,2);
   hub.close();
+});
+
+test('restoring a queued task after cancellation is detected before the next sync',async t=>{
+  const {q,dir,guard}=await env(t);
+  q.protectWrites();
+  q.create({id,target:'mac',goal:'cancel me'});
+  const old=join(dir,'before-cancel');
+  await backup(q.db,old);
+  q.control(id,0,'cancel');
+  q.close();
+  assert.throws(()=>inspectStorage(old,guard),/rollback/);
+  const copy=new Queue(old);
+  t.after(()=>copy.close());
+  assert.throws(()=>{copy.guard=witness(copy,guard);},/rollback/);
+});
+
+test('reviewed recovery starts a new snapshot baseline with write protection enabled',async t=>{
+  const {q,db,guard}=await env(t);
+  q.protectWrites();
+  const src=new DatabaseSync(':memory:');
+  t.after(()=>src.close());
+  src.exec("CREATE TABLE logs(id text primary key,body text);INSERT INTO logs VALUES('a','unchanged')");
+  const spec={name:'group',table:'logs',key:'id',columns:['body']};
+  assert.equal(importSnapshot(q,src,spec),1);
+  q.guard.close(); q.guard=undefined;
+  const source=quarantine(q,guard,q.setting('room-source'));
+  q.close();
+  const resume=spawnSync(process.execPath,['maintenance/room-maint.mjs','resume-reviewed',source],
+    {env:{...process.env,ROOM_DB:db,ROOM_WITNESS:guard},encoding:'utf8'});
+  assert.equal(resume.status,0,resume.stderr);
+  const copy=new Queue(db);
+  t.after(()=>copy.close());
+  copy.guard=witness(copy,guard);
+  assert.ok(!copy.setting('room-frozen'));
+  assert.equal(importSnapshot(copy,src,spec),1);
+  assert.equal(importSnapshot(copy,src,spec),0);
+});
+
+test('maintenance status checks an unenrolled queue without migrating or creating a witness',async t=>{
+  const {q,db,dir,guard}=await env(t);
+  const old=join(dir,'legacy.sqlite'),external=join(dir,'missing.sqlite');
+  const legacy=new DatabaseSync(old);
+  legacy.exec('CREATE TABLE settings(k TEXT PRIMARY KEY,v TEXT)');
+  legacy.close();
+  const before=await readFile(old);
+  const probe=spawnSync(process.execPath,['maintenance/room-maint.mjs','status'],
+    {env:{...process.env,ROOM_DB:old,ROOM_WITNESS:external},encoding:'utf8'});
+  assert.equal(probe.status,0,probe.stderr);
+  assert.match(probe.stdout,/enrolled: false/);
+  assert.deepEqual(await readFile(old),before);
+  assert.ok(!(await readdir(dir)).includes('missing.sqlite'));
+  q.create({id,target:'mac',goal:'test'});
+  assert.throws(()=>inspectStorage(old,guard),/reconcile before enrollment/);
+  const state=inspectStorage(db,guard);
+  assert.equal(state.enrolled,true);
+  assert.equal(state.changes,1);
+  assert.ok(state.high>state.ack);
+  assert.throws(()=>inspectStorage(db,external),/ROOM_WITNESS/);
+});
+
+test('an invalid optional snapshot reports a failure without blocking the MySQL task feed',
+ {skip:!process.env.ROOM_TEST_MYSQL_PORT},async t=>{
+  const {q}=await env(t);
+  const c=await connect({host:'127.0.0.1',port:Number(process.env.ROOM_TEST_MYSQL_PORT),user:'root',database:'room'});
+  t.after(()=>c.end());
+  await setup(c);
+  q.create({id,target:'mac',goal:'preserve task history'});
+  const src=new DatabaseSync(':memory:');
+  t.after(()=>src.close());
+  src.exec("CREATE TABLE logs(id TEXT,body TEXT);INSERT INTO logs VALUES('a',hex(zeroblob(65536)))");
+  const loadSnapshots=()=>importSnapshot(q,src,{name:'panel',table:'logs',key:'id',columns:['body']});
+  await assert.rejects(sync(q,q.guard,c,{loadSnapshots}),/optional snapshot import failed/);
+  const rows=async()=> (await c.execute('SELECT kind FROM room_history WHERE source=? ORDER BY kind',[q.guard.source]))[0].map(r=>r.kind);
+  assert.deepEqual(await rows(),['jobs']);
+  assert.equal(q.one('SELECT count(*) n FROM room_changes').n,0);
+  src.exec("UPDATE logs SET body='corrected'");
+  assert.equal(await sync(q,q.guard,c,{loadSnapshots}),1);
+  assert.deepEqual(await rows(),['jobs','panel']);
 });

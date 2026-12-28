@@ -36,3 +36,5 @@ export function roomDefaults(handoffs=defaults.handoffs) {
   requireThat(valid('handoffs',handoffs));
   return Object.freeze({...defaults,handoffs});
 }
+
+export const mediaKeys=['previewSeconds','previewWidth','previewThreads'];

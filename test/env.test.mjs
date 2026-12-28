@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {env,readEnv,maintenanceEnv,takeListenerConfig} from '../src/env.mjs';
-import {openDatabase} from '../src/database.mjs';
+import {openDatabase} from '../src/persistence/database.mjs';
 import {workerVersion,hello,capabilities} from '../src/protocol.mjs';
 
 test('environment selects only known bounded fields and keeps release identity immutable',()=>{

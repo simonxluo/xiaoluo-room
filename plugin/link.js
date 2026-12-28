@@ -1,7 +1,7 @@
 import WebSocket from 'ws'
 import { randomUUID } from 'node:crypto'
 import {checkpoint,message,windowOfMessages,retryMs} from './session.js'
-import {meetingWindow} from './src/meeting-facts.mjs'
+import {meetingWindow} from './src/conversation/meeting-facts.mjs'
 import {request,backfill} from './legacy.js'
 import { readFileSync, lstatSync } from 'node:fs'
 import { isAbsolute } from 'node:path'

@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {host} from '../src/host.mjs';
-import {Queue,hash} from '../src/queue.mjs';
+import {Queue,hash} from '../src/persistence/queue.mjs';
 
 test('receipt survives pruning and restart without treating blocked roots as accepted',t=>{
   const dir=mkdtempSync(join(tmpdir(),'submission-'));

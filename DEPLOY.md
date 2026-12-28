@@ -22,6 +22,10 @@ const room = host({
   root: '/mnt/agent/room-media',
   link: 'https://console.example.org/xiaoluo/',
   principal: () => JSON.stringify([getBotAppId(), getOwnerOpenId()]),
+  origin: () => ({
+    chat: getOwnersPrivateChat(), session: getCurrentSessionId(), workspace: getWorkspace()
+  }),
+  protectWrites: true,
   ready: isOriginalOwnerAndBotConnected,
   server: job => dsh(getHarness(), getWorkspace(), getRuntimeSignal())(job),
   send
@@ -30,13 +34,13 @@ const room = host({
 function onVerifiedFeishuMessage(event) {
   const consumed = command(event, {
     owner: getOwnerOpenId(), chat: getOwnersPrivateChat,
-    allowed: canOwnerRunCommands(), room, report: send
+    allowed: canOwnerRunCommands(), natural: true, room, report: send
   });
   if (!consumed) return passToOriginalChatHandler(event);
 }
 ```
 
-处理原始的、已验证的飞书事件时调用一次。只有本应用的真实私聊用户事件可接入。避免把合成事件、群聊、模型输出或旧版消息送入这条路径。运行时更换后重新获取绑定，所有者变化时须停用旧实例并重新配对。
+示例显式开启了自然语言派工和写入围栏。宿主省略 `natural` 时只启用显式指令路由。会话绑定及房间开关见[配置说明](CONFIG.md#会话绑定与等待时间)。处理原始的、已验证的飞书事件时调用一次。只有本应用的真实私聊用户事件可接入。避免把合成事件、群聊、模型输出或旧版消息送入这条路径。运行时更换后重新获取绑定，所有者变化时须停用旧实例并重新配对。
 
 ## HTTP 接口映射
 

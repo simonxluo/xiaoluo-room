@@ -6,7 +6,7 @@ import {chmodSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {prepare,plist} from '../scripts/mac-worker.mjs';
-import {readWorkerConfig,standalone} from '../src/standalone.mjs';
+import {readWorkerConfig,standalone} from '../src/worker/standalone.mjs';
 
 // Real process pipes, synthetic CLI. No real user files, model, login service or network.
 async function fixture(t) {

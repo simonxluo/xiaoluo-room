@@ -8,7 +8,7 @@ import {generateKeyPairSync} from 'node:crypto';
 import {setImmediate as tick} from 'node:timers/promises';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 const id = 'a'.repeat(32);
 const task = {id,target:'mac',goal:'demo'};
 const at = (step, op, text) => ({id,step,op,text});
@@ -170,7 +170,7 @@ test('two SQLite clients racing 1000 claims win exactly once',async t=>{
         const q=new Queue(workerData.file);let wins=0;
         for(let i=0;i<500;i++)try{q.transition('mac',{id:workerData.id,op:'claim',step:0});wins++}catch{}
         q.close();parentPort.postMessage(wins);
-      })`,{eval:true,workerData:{url:new URL('../src/queue.mjs',import.meta.url).href,file,id}});
+      })`,{eval:true,workerData:{url:new URL('../src/persistence/queue.mjs',import.meta.url).href,file,id}});
     w.once('error',reject);w.once('message',resolve);
   });
   const wins=await Promise.all([run(),run()]);

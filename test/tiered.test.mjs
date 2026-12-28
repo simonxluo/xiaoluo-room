@@ -4,8 +4,8 @@ import {mkdtemp,realpath,rm,writeFile,symlink,link,mkdir} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {dsh} from '../src/agent.mjs';
-import {Queue} from '../src/queue.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 
 async function run(t,work,opts={}) {
   const root=await realpath(await mkdtemp(join(tmpdir(),'room-tiers-')));

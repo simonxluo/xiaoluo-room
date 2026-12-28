@@ -20,6 +20,6 @@ export function authenticate(q, raw) {
   requireThat(Number.isSafeInteger(time) && Math.abs(now-time)<60000 && /^[a-f0-9-]{36}$/.test(nonce));
   requireThat(typeof body === 'string' && typeof sig === 'string' && sig.length===86);
   requireThat(verify(null,signed(time,nonce,body),key,Buffer.from(sig,'base64url')));
-  requireThat(q.run('INSERT OR IGNORE INTO nonces VALUES(?,?)',nonce,now+120000) === 1);
+  requireThat(q.consumeNonce(nonce,now+120000));
   return JSON.parse(body);
 }

@@ -1,23 +1,23 @@
 import {protocol as wireVersion,approvalVersion} from './features.mjs';
-import { binaryTransport,materialize,spool } from './file-mac.mjs';
-import { progressBuffer } from './progress.mjs';
+import { binaryTransport,materialize,spool } from './worker/file-mac.mjs';
+import { progressBuffer } from './worker/progress.mjs';
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { readFile, writeFile, mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
-import {openDatabase} from './database.mjs';
-import {loadHarnessClient} from './im-adapter.mjs';
+import {openLedger,executed,recordExecution,withReceiverLock} from './persistence/execution-ledger.mjs';
+import {loadHarnessClient} from './execution/im-adapter.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireThat, hash } from './utils.mjs';
 import { envelope } from './auth.mjs';
 import { dsh } from './agent.mjs';
 import {channel} from 'node:diagnostics_channel';
-import {valid,mediaKeys} from './preferences.mjs';
-import {approvalClock} from './approval-clock.mjs';
-import { extendedApprovalWindow } from './approval-hub.mjs';
-import { macSettings } from './mac-settings.mjs';
+import {valid,mediaKeys} from './room-config.mjs';
+import {approvalClock} from './execution/approval-clock.mjs';
+import { extendedApprovalWindow } from './domain/approval-payload.mjs';
+import { macSettings } from './worker/mac-settings.mjs';
 import { hello, runUntil, workerVersion, receiverApprovals } from './protocol.mjs';
-import { checked, report, flushReports, reconcile, requireNoReport, save } from './reports.mjs';
-import { prepare } from './media.mjs';
+import { checked, report, flushReports, reconcile, requireNoReport, save } from './worker/reports.mjs';
+import { prepare } from './worker/media.mjs';
 
 export async function privateKey(dir) {
   const st = await lstat(dir);
@@ -160,7 +160,7 @@ async function execute(opts,job,modern,accepted) {
   const event=data=>call(wrap(data));
   await requireNoReport(state,job);
   const mark=call.binding && !job.diagnostic?hash(JSON.stringify([call.binding,id,step])):null;
-  if(mark && opts.ledger?.prepare('SELECT 1 FROM executed WHERE mark=?').get(mark))throw Error('step already executed');
+  if(mark && executed(opts.ledger,mark))throw Error('step already executed');
   await journal('offered');
   const claimed=await event({op:'claim',...(opts.fileV1?{fileV1:1}:{}),...(opts.capabilities?{capabilities:opts.capabilities}:{})});
   requireThat(claimed.state==='running');
@@ -261,7 +261,7 @@ async function execute(opts,job,modern,accepted) {
       }
       active.throwIfAborted();
       if(direct && claimed.hasInputs)job.inputs=await materialize(state,call,{id,step},out,active);
-      if(mark)opts.ledger?.prepare('INSERT INTO executed VALUES (?,?)').run(mark,Date.now());
+      if(mark)recordExecution(opts.ledger,mark);
       await journal('started');
       progress(job.quick?'Mac 子代理正在分析':'已启动本机任务');
       result=await ask({...job,expires:until,clock,reviewPolicy:claimed.reviewPolicy,approvalDetails:claimed.approvalDetails,
@@ -347,31 +347,17 @@ function localHarness(config,connection) {
 
 export async function listen(config,signal,connection,onReady) {
   const key=await privateKey(config.state);
-  // An OS-managed lock dies with the receiver. A stale PID file cannot prevent reconnect.
-  const lock=openDatabase(join(config.state,'receiver.sqlite'),'lock');
-  try {
-    // A legacy receiver releases this SQLite lock asynchronously on HMR.
-    // Never block the event loop that still has to finish its disposal.
-    for (let i=0;;i++) {
-      signal?.throwIfAborted();
-      try { lock.exec('BEGIN IMMEDIATE'); break; }
-      catch (e) {
-        if (e.errcode!==5 || i>=40) throw e;
-        await delay(250,undefined,{signal});
-      }
-    }
-    await receive(config,signal,connection,key,onReady);
-  } finally { lock.close(); }
+  return withReceiverLock(join(config.state,'receiver.sqlite'),signal,
+    ()=>receive(config,signal,connection,key,onReady));
 }
 async function receive(config,signal,connection,key,onReady) {
   const {state,endpoint,baseUrl}=config;
   const mode=config.runner==='headless'?'headless':connection?'host':'local';
   if (mode==='local') requireThat(['127.0.0.1','[::1]'].includes(new URL(baseUrl).hostname));
-  const runner=mode==='headless' ? (await import('./standalone.mjs')).standalone(config) : localHarness(config,connection);
+  const runner=mode==='headless' ? (await import('./worker/standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
-  const ledger=openDatabase(join(state,'executed.sqlite'),'ledger');
-  ledger.exec('CREATE TABLE IF NOT EXISTS executed(mark TEXT PRIMARY KEY,at INTEGER) WITHOUT ROWID');
+  const ledger=openLedger(join(state,'executed.sqlite'));
   try{await pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger});}
   finally{ledger.close();}
 }
@@ -423,7 +409,7 @@ if (import.meta.main) {
   const [cmd,path]=process.argv.slice(2);
   if (cmd==='init' && path) console.log(await init(resolve(path)));
   else if (cmd==='listen' && path) {
-    const config=basename(path)==='worker.local.json' ? await (await import('./standalone.mjs')).readWorkerConfig(resolve(path))
+    const config=basename(path)==='worker.local.json' ? await (await import('./worker/standalone.mjs')).readWorkerConfig(resolve(path))
       : JSON.parse(await readFile(path,'utf8'));
     requireThat(config.runner===undefined || (config.runner==='headless' && basename(path)==='worker.local.json'));
     const controller=new AbortController();

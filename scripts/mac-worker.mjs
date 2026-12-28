@@ -4,8 +4,8 @@ import {lstat, mkdir, readFile, readdir, realpath, unlink, writeFile} from 'node
 import {homedir} from 'node:os';
 import {dirname, isAbsolute, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {requireThat} from '../src/queue.mjs';
-import {local,privateEntry,readPrivateJson,readWorkerConfig,standalone,validate,workerPath} from '../src/standalone.mjs';
+import {requireThat} from '../src/utils.mjs';
+import {local,privateEntry,readPrivateJson,readWorkerConfig,standalone,validate,workerPath} from '../src/worker/standalone.mjs';
 
 const label = 'io.github.simonxluo.xiaoluo-worker';
 const entry = fileURLToPath(new URL('../src/mac.mjs',import.meta.url));

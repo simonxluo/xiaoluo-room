@@ -107,7 +107,7 @@ function snapshot(profile,backup) {
 function sameReceiver(a,b) {
   if(a===b)return true
   if(!existsSync(a)||!existsSync(b))return false
-  const files=readdirSync(dirname(b)).filter(k=>k.endsWith('.mjs'))
+  const files=readdirSync(dirname(b),{recursive:true}).filter(k=>k.endsWith('.mjs')||k.endsWith('.config.json'))
   return files.includes('plugin.mjs') && files.every(k=>{
     const old=join(dirname(a),k)
     return existsSync(old) && readFileSync(old).equals(readFileSync(join(dirname(b),k)))

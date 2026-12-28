@@ -6,9 +6,9 @@ import {host} from '../src/host.mjs';
 import {command,describe} from '../src/control.mjs';
 import {envelope} from '../src/auth.mjs';
 import {hello,protocol,receiverApprovals} from '../src/protocol.mjs';
-import {checkRollback} from '../src/job-repository.mjs';
-import {bindingOf} from '../src/request-repository.mjs';
-import {Queue} from '../src/queue.mjs';
+import {checkRollback} from '../src/persistence/job-repository.mjs';
+import {bindingOf} from '../src/persistence/request-repository.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 
 const source={chat:'oc_one',session:'one',workspace:'/one'};
 const legacy='xl3/2.15.0/host/ready';

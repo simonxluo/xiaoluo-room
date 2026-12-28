@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 
 const task=(n,target='mac')=>({id:n.toString(16).padStart(32,'0'),target,goal:'核对第 '+n+' 项'});
 function fixture(t) {

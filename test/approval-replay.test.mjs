@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {approvalsFor} from '../src/approval-client.mjs';
+import {approvalsFor} from '../src/execution/approval-client.mjs';
 test('immediate rejection tombstones the ninth approval through replay',async()=>{
 const session='local'; const answers=[], opens=[];
 const bridge=approvalsFor({session,job:{expires:Date.now()+60000},signal:new AbortController().signal,exchange:req=>{

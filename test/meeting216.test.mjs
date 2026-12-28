@@ -7,8 +7,8 @@ import {join} from 'node:path';
 import {limiter,notify,subscribe} from '../plugin/rate.js';
 import {authenticate} from '../src/auth.mjs';
 import {protocol,receiverFeatures} from '../src/features.mjs';
-import {preferences} from '../src/preferences.mjs';
-import {Queue} from '../src/queue.mjs';
+import {preferences} from '../src/server/preferences.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 import {meetingKeys,meetingDefaults,meetingPolicy,schema,validMeetingPolicy} from '../src/room-config.mjs';
 
 test('the original v1 meeting tag and field order survive unrelated owner edits',t=>{

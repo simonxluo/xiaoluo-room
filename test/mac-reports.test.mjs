@@ -4,9 +4,9 @@ import {mkdtemp,readFile,readdir,realpath,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 import {once,pollReceiver} from '../src/mac.mjs';
-import {report,flushReports,save} from '../src/reports.mjs';
+import {report,flushReports,save} from '../src/worker/reports.mjs';
 
 const id='a'.repeat(32);
 const finish={id,step:0,protocol:3,op:'finish',text:'ready'};

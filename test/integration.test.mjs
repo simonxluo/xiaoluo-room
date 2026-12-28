@@ -6,11 +6,11 @@ import {createPrivateKey, generateKeyPairSync} from 'node:crypto';
 import {mkdir,readdir,mkdtemp,readFile,realpath,writeFile,rm,symlink,unlink} from 'node:fs/promises';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
-import {init,once} from '../src/mac.mjs';
+import {init,once,listen} from '../src/mac.mjs';
 import {name,verified} from '../src/files.mjs';
 import {feishu,deliver} from '../src/feishu.mjs';
 import {command} from '../src/control.mjs';
-import {hash} from '../src/queue.mjs';
+import {hash} from '../src/persistence/queue.mjs';
 import {answer,dsh} from '../src/agent.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -223,4 +223,21 @@ test('a delayed shared file is verified before the single attempted send',async 
   }}),/lost receipt/);
   await writing;
   assert.equal(sends,1);
+});
+
+test('Mac listener acquires its lock, polls the host and can restart on the same state',async t=>{
+  const {room,dir}=await setup(t);
+  const client=join(dir,'harness.mjs');
+  await writeFile(client,'export class HarnessClient {async ensureRunning(){} async ask(){} async createSession(){}}');
+  t.mock.method(globalThis,'fetch',async (url,{body})=>{
+    assert.equal(url.href,link+'device');
+    return Response.json(await room.device(body));
+  });
+  for(let i=0;i<2;i++){
+    const controller=new AbortController();
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(4000)]);
+    await listen({state:dir,root:dir,output:dir,endpoint:link,client,workspace:dir},signal,{},()=>controller.abort());
+    assert.equal(controller.signal.aborted,true,'signed poll must reach onReady');
+  }
+  assert.equal(room.state().jobs.length,0);
 });

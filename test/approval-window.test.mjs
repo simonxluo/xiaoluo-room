@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {once} from '../src/mac.mjs';
 import {dsh} from '../src/agent.mjs';
-import {approvalsFor} from '../src/approval-client.mjs';
+import {approvalsFor} from '../src/execution/approval-client.mjs';
 import {workerVersion} from '../src/protocol.mjs';
 
 function interaction(respond) {

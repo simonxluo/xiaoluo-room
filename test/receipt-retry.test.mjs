@@ -2,9 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
-import {Queue} from '../src/queue.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
-import {approvalsFor} from '../src/approval-client.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
+import {approvalsFor} from '../src/execution/approval-client.mjs';
 
 const token=()=>randomUUID().replaceAll('-','');
 function fixture(t){

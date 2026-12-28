@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, chmodSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { host } from '../src/host.mjs';
-import { Queue } from '../src/queue.mjs';
+import { Queue } from '../src/persistence/queue.mjs';
 import { answer } from '../src/agent.mjs';
 import { init } from '../src/mac.mjs';
 import { validate } from '../src/files.mjs';

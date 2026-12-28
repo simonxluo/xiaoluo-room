@@ -8,7 +8,7 @@ import { host } from '../src/host.mjs';
 import { envelope } from '../src/auth.mjs';
 import { init, once } from '../src/mac.mjs';
 import { dsh } from '../src/agent.mjs';
-import { catalog, macSettings } from '../src/mac-settings.mjs';
+import { catalog, macSettings } from '../src/worker/mac-settings.mjs';
 
 const negotiated={protocol:3,settingsVersion:1};
 const choice={provider:'demo',model:'test/alpha',reasoningEffort:'high'};

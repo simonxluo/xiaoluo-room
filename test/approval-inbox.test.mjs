@@ -2,11 +2,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,generateKeyPairSync} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 import {host} from '../src/host.mjs';
 import {feishu} from '../src/feishu.mjs';
 import {envelope} from '../src/auth.mjs';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 
 const token=()=>randomUUID().replaceAll('-','');
 const open=deadline=>({kind:'open',key:token(),deadline,tool:'read',args:'{"file":"private.md"}'});

@@ -50,6 +50,20 @@ function staged(dir,sha){
   ensure(owned(receipt).isFile() && readFileSync(receipt,'utf8')===digest(folder,sha),'Release integrity check failed')
   return folder
 }
+// The helper is copied outside the package, so keep the layout check self-contained.
+// Accept legacy flat sources and one module directory below src.
+const maxArchiveEntries=256
+export function validPluginArchive(names){
+  if(!names.length || names.length>maxArchiveEntries || new Set(names).size!==names.length)return false
+  return names.every(name=>{
+    const parts=name.split('/')
+    const file=parts.pop()
+    if(parts.length && parts[0]!=='src' && parts[0]!=='locale')return false
+    if(parts.length>(parts[0]==='src'?2:1))return false
+    if(parts.length===2 && !/^[a-z][a-z0-9-]*$/.test(parts[1]))return false
+    return file==='' ? parts.length>0 : /^[\w-][\w.-]*$/.test(file)
+  })
+}
 function stage(dir,sha) {
   ensure(commit.test(sha))
   if(pathExists(join(dir,sha)))return staged(dir,sha)
@@ -65,7 +79,7 @@ function stage(dir,sha) {
     const folder=join(scratch,sha)
     mkdirSync(folder,{mode:0o700})
     const names=run('tar',['-tzf',archive]).split('\n')
-    ensure(names.length<80 && names.every(n=>/^(?:(?:locale|src)\/)?[\w-][\w.-]*$/.test(n)||['locale/','src/'].includes(n)))
+    ensure(validPluginArchive(names),'Unexpected plugin archive layout')
     run('tar',['--no-same-owner','--no-same-permissions','-xzf',archive,'-C',folder])
     for(const name of names)ensure(name.endsWith('/')?owned(join(folder,name)).isDirectory():owned(join(folder,name)).isFile())
     digest(folder,sha)

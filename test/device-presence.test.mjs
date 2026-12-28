@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomUUID} from 'node:crypto';
-import {approvalHub} from '../src/approval-hub.mjs';
-import {accessPolicy} from '../src/access.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
+import {accessPolicy} from '../src/domain/access.mjs';
 import {envelope} from '../src/auth.mjs';
-import {deviceSettings} from '../src/device-settings.mjs';
-import {deviceService} from '../src/device.mjs';
+import {deviceSettings} from '../src/server/device-settings.mjs';
+import {deviceService} from '../src/server/device.mjs';
 import {env} from '../src/env.mjs';
 import {host} from '../src/host.mjs';
 import {hello,protocol,receiverApprovals,settingsVersion} from '../src/protocol.mjs';
-import {Queue} from '../src/queue.mjs';
-import {defaults,preferences} from '../src/preferences.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {defaults,preferences} from '../src/server/preferences.mjs';
 
 const key=()=>randomUUID().replaceAll('-','');
 function fixture(t,{long=false}={}) {

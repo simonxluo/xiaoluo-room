@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {Queue} from '../src/queue.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
 import {dsh} from '../src/agent.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 import {receiptStatus} from '../src/console-view.mjs';
 
 const tick=()=>new Promise(r=>setImmediate(r));

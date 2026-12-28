@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync,writeFileSync,statSync,readdirSync,unlinkSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Queue} from '../src/queue.mjs';
-import {roomConfigRepository} from '../src/room-config-repository.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {roomConfigRepository} from '../src/persistence/room-config-repository.mjs';
 import {host} from '../src/host.mjs';
 import {randomUUID} from 'node:crypto';
 

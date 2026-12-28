@@ -1,13 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { permittedText } from './privacy.mjs';
+import { permittedText } from './domain/privacy.mjs';
 import { hash, requireThat } from './utils.mjs';
-import { classify } from './permissions.mjs';
-import { continuation } from './continuation.mjs';
-import {bindWork,currentWork} from './work-scope.mjs';
+import { classify } from './execution/permissions.mjs';
+import { continuation } from './execution/continuation.mjs';
+import {bindWork,currentWork} from './execution/work-scope.mjs';
 import {env} from './env.mjs';
-import { approvalsFor } from './approval-client.mjs';
-import { isModelResult, reviewRequired, reviewResult, validRelaySummary } from './results.mjs';
+import { approvalsFor } from './execution/approval-client.mjs';
+import { isModelResult, reviewRequired, reviewResult, validRelaySummary } from './domain/results.mjs';
 
 function identity(job) {
   const step=Number.isSafeInteger(job.step)?'，第 '+(job.step+1)+' 步':'';

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {planIntent,statusText} from '../src/intent.mjs';
+import {planIntent,statusText,quickIntent} from '../src/conversation/intent.mjs';
 import {command} from '../src/control.mjs';
 
 test('conversation about the Mac queue only reads the owner snapshot',()=>{
@@ -128,4 +128,14 @@ test('the authenticated bridge cannot fall back to older work routing for refuse
   assert.equal(jobs[0].target,'mac');
   assert.equal(jobs[0].origin,source);
   assert.ok(!jobs[0].diagnostic && !jobs[0].quick);
+});
+
+test('mixed Chinese and Latin requests keep device boundaries and the original goal',()=>{
+  for(const goal of ['检查 Mac CPU','查看 Mac    ffmpeg 版本','检查 Mac\tGPU 占用']){
+    assert.deepEqual(planIntent(goal),{kind:'work',target:'mac',goal});
+  }
+  for(const text of ['检查 Mac 地址','检查 MAC address','检查 MacBook CPU','检查 iMac CPU'])
+    assert.equal(planIntent(text),null,text);
+  assert.equal(planIntent('不要用 Mac ffmpeg').kind,'clarify');
+  assert.equal(quickIntent('不要用 Mac ffmpeg').kind,'clarify');
 });

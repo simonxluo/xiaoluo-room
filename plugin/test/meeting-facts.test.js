@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {channel} from 'node:diagnostics_channel'
 import {meeting} from '../index.js'
-import {meetingFacts,exposeMeetingFacts,meetingWindow} from '../src/meeting-facts.mjs'
+import {meetingFacts,exposeMeetingFacts,meetingWindow} from '../src/conversation/meeting-facts.mjs'
 import {fixture,until} from './fixture.js'
 
 const row=id=>({id,t:id*1000,text:'private '+id,who:id%2?'server':'mac',nonce:'not exported'})

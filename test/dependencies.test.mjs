@@ -4,11 +4,11 @@ import {randomUUID,generateKeyPairSync} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Queue} from '../src/queue.mjs';
-import {accessPolicy} from '../src/access.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {accessPolicy} from '../src/domain/access.mjs';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
-import {acceptParent} from '../src/dependencies.mjs';
+import {acceptParent} from '../src/domain/dependencies.mjs';
 
 const id=()=>randomUUID().replaceAll('-','');
 const task=(props={})=>({id:id(),target:'mac',goal:'ordinary',...props});

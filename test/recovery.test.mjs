@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {dsh} from '../src/agent.mjs';
-import {currentWork} from '../src/work-scope.mjs';
+import {currentWork} from '../src/execution/work-scope.mjs';
 import {env} from '../src/env.mjs';
 
 const job={target:'mac',id:'ab'.repeat(16),step:2,goal:'核验样片',note:'上一步已导出，尚待核验',left_count:0};

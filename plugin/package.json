@@ -38,8 +38,8 @@
     "session.js",
     "legacy.js",
     "runtime.js",
-    "src/*.mjs",
-    "src/*.config.json",
+    "src/**/*.mjs",
+    "src/**/*.config.json",
     "update-room.mjs"
   ],
   "dsh": {

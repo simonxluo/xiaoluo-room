@@ -1,10 +1,10 @@
 // Keep the default meeting-only install independent of SQLite, device files and the IM plugin.
 import {env} from './src/env.mjs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { imClientPath } from './src/im-adapter.mjs'
+import { imClientPath } from './src/execution/im-adapter.mjs'
 
 export async function receiverConfig(state, profile) {
-  const { readPrivateJson } = await import('./src/standalone.mjs')
+  const { readPrivateJson } = await import('./src/worker/standalone.mjs')
   // setup-mac writes a private JSON overlay. Read data only, never load its old plugin path.
   const overlay = await readPrivateJson(join(state, 'room.patch.yml'))
   const rows = overlay?.[0]?.insert

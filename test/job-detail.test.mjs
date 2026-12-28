@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Queue} from '../src/queue.mjs';
-import {ownerService} from '../src/owner.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {ownerService} from '../src/server/owner.mjs';
 
 const id=n=>n.toString(16).padStart(32,'0');
 function fixture(t){

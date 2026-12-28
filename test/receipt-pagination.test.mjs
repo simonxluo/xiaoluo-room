@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Queue} from '../src/queue.mjs';
-import {approvalHub} from '../src/approval-hub.mjs';
+import {Queue} from '../src/persistence/queue.mjs';
+import {approvalHub} from '../src/server/approval-hub.mjs';
 
 test('lookup beyond the global window is stable across tied timestamps, devices and steps',t=>{
   const q=new Queue(':memory:');

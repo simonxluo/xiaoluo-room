@@ -7,7 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {host} from '../src/host.mjs';
 import {once,init} from '../src/mac.mjs';
 import {envelope} from '../src/auth.mjs';
-import {flushReports} from '../src/reports.mjs';
+import {flushReports} from '../src/worker/reports.mjs';
 import {command,placement} from '../src/control.mjs';
 import {workerVersion} from '../src/protocol.mjs';
 import {answer} from '../src/agent.mjs';

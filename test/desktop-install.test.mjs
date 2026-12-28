@@ -158,3 +158,18 @@ test('real Cordis keeps an old fiber on path-only writes, remounts on upgrade an
   assert.throws(()=>migrate(f.source+'- id: xiaoluo-room-next\n  disabled: true\n',f.entry))
   assert.equal(parse(migrate(updated,f.original).updated,{logLevel:'silent'})[1].insert[0].id,'xiaoluo-room')
 })
+
+for(const path of ['worker/reports.mjs','runtime.config.json']){
+  test('receiver comparison includes '+path, async t=>{
+    const f=fixture(t);
+    for(const entry of [f.original,f.entry]){
+      const dir=join(entry,'..');
+      mkdirSync(join(dir,'worker'),{recursive:true});
+      write(entry,'same plugin bootstrap');
+      write(join(dir,path),'same');
+    }
+    assert.equal(await f.run({}),'already-selected');
+    write(join(f.entry,'..',path),'changed');
+    assert.equal(await f.run({}),'deferred-busy');
+  });
+}

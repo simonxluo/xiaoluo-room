@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCapacity, sampleLinux } from '../src/capacity.mjs';
+import { createCapacity, sampleLinux } from '../src/server/capacity.mjs';
 
 const linux = {
   platform: 'linux', memory: () => 1024 ** 3, parallelism: () => 2, load: () => [0.5, 8, 16]
