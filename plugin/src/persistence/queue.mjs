@@ -1,6 +1,6 @@
 import {DispatchHeld} from '../domain/dispatch-held.mjs';
 export {DispatchHeld};
-import {migrateQueue} from './queue-schema.mjs';
+import {initializeQueue} from './queue-schema.mjs';
 import {requestRepository} from './request-repository.mjs';
 import {configureFence} from './write-fence.mjs';
 import {defaults,schema} from '../room-config.mjs';
@@ -59,7 +59,7 @@ export class Queue {
     this.db = openDatabase(path,'queue');
     try {
       this.fenced=!!this.one("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='room_guard_jobs_INSERT'");
-      this.tx(() => migrateQueue(this));
+      this.tx(() => initializeQueue(this));
     }
     catch (err) { this.db.close(); throw err; }
   }
@@ -90,9 +90,7 @@ export class Queue {
   policyFor(id,policy){
     if(policy.mode!=='full')return policy;
     const birth=this.one('SELECT * FROM job_access WHERE job=?',id);
-    // Pre-migration jobs retain the original strict wall-clock boundary.
-    const eligible=birth ? !!birth.eligible && birth.device===policy.device && birth.revision===policy.revision
-      : this.get(id)?.created>policy.since;
+    const eligible=birth?.eligible===1 && birth.device===policy.device && birth.revision===policy.revision;
     if(eligible)return {...policy,eligible:true};
     const scoped=birth && !birth.eligible && birth.device===policy.device &&
       birth.revision===policy.revision && !!this.requests.route(id);
@@ -197,6 +195,14 @@ export class Queue {
         const replay=tasks.map(task=>this.#insert(task,options));
         return {...replay[0],first:false};
       }
+      const context=options?.context;
+      if(context?.ref!==undefined && !(this.options().naturalMac && tasks.length===1 &&
+          main.restricted && !main.handoffs && !main.quick && !main.after &&
+          this.requests.authorizes(main,binding,context))){
+        this.requests.remember(main.id,binding,'reply',null,context);
+        return Object.assign(Error('context unavailable'),{refused:true,
+          submissionHint:'上条只读对象已失效或已被使用。请重新发链接和要查看的内容。未派发任务。'});
+      }
       this.db.exec('SAVEPOINT placements');
       let job;
       for(const [i,task] of tasks.entries()){
@@ -204,12 +210,12 @@ export class Queue {
         const row=this.#insert(task,options);
         if(row instanceof Error){
           this.db.exec('ROLLBACK TO placements; RELEASE placements');
-          this.requests.remember(main.id,binding,'reply');
+          this.requests.remember(main.id,binding,'reply',null,context);
           if(row instanceof DispatchHeld && this.matches && !this.matches(row.blocker))
             row.submissionHint='设备有执行结果待核对，本次未排队。请从控制台核对。';
           return Object.assign(row,{refused:true});
         }
-        this.requests.remember(task.id,binding,'work',tasks[1-i]?.id);
+        this.requests.remember(task.id,binding,'work',tasks[1-i]?.id,context);
         job??=row;
       }
       this.db.exec('RELEASE placements');
@@ -266,8 +272,7 @@ export class Queue {
     }
     if (relay) this.run('INSERT INTO relay_jobs VALUES (?)',id);
     if (quick) this.run('INSERT INTO quick_jobs VALUES (?)',id);
-    // Only pre-upgrade jobs without a grant can reset their budget on renewal.
-    this.run('INSERT INTO job_limits VALUES (?,?)', id, handoffs);
+    this.run('INSERT INTO job_limits(id,handoffs,origin_target) VALUES (?,?,?)',id,handoffs,target);
     this.run(`INSERT INTO jobs(id,origin,target,goal,created,expires,updated,diagnostic,left_count)
       VALUES(?,?,?,?,?,?,?,?,?)`, id, origin, target, goal, now, now + minutes * 60000, now, +diagnostic, handoffs);
     this.run('INSERT INTO seen VALUES (?,?)', id, fingerprint(target, goal));
@@ -412,12 +417,12 @@ export class Queue {
     // Renewing an existing result resumes delivery only. No device can claim it.
     if (!j.result && target === 'mac' && !this.macPaired()) return unpairedHandoff;
     const budget = j.budget === undefined
-      ? this.one('SELECT handoffs FROM job_limits WHERE id=?',j.id)?.handoffs ?? null : j.budget;
-    const legacy = budget === null;
+      ? this.one('SELECT handoffs FROM job_limits WHERE id=?',j.id)?.handoffs : j.budget;
+    if(!Number.isSafeInteger(budget))return {error:'handoff limit missing'};
     const before = j.left_count;
-    const after = legacy ? 4 : Math.min(budget,before) - Number(paused);
+    const after = Math.min(budget,before) - Number(paused);
     if (after < 0) return {error:'handoff limit reached'};
-    return {target, renewal:{before,after,legacy}};
+    return {target, renewal:{before,after}};
   }
   canExtend(j) { return !!this.#renewal(j).renewal; }
   pairingIssue(j,plan=this.#renewal(j)) {

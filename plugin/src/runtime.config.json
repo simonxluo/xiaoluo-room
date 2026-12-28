@@ -1,5 +1,5 @@
 {
-  "version": "2.16.2",
+  "version": "2.17.0",
   "desktop": {
     "home": ".dsh",
     "state": "Library/Application Support/XiaoluoRoom",
@@ -23,6 +23,8 @@
     "meetingWindow": 100,
     "macWakeNames": "mac,mac小罗,小罗(mac),苹果电脑",
     "meetingMaxAgeMs": 86400000,
+    "contextTtlMs": 600000,
+    "inboundMaxAgeMs": 300000,
     "requestMs": 5000,
     "validForMs": 15000,
     "maxTools": 64,
@@ -30,6 +32,7 @@
     "timeZone": "Asia/Shanghai"
   },
   "timing": {
+    "chatPollMs": 12000,
     "backgroundPollMs": 1000,
     "sweepMs": 30000,
     "managerFreshMs": 155000,

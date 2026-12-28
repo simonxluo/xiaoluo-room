@@ -5,7 +5,7 @@ import {schema} from '../room-config.mjs';
 import {hash,requireThat} from '../utils.mjs';
 import {publicKey} from '../auth.mjs';
 import {download,validate} from '../files.mjs';
-import {legacyProtocol,receiverFeatures} from '../features.mjs';
+import {receiverFeatures} from '../features.mjs';
 import {effectiveMinutes} from './preferences.mjs';
 import {acceptParent,dependencyView,matchedReceipt} from '../domain/dependencies.mjs';
 import {dependencyLabel,deliveryLabel} from '../console-view.mjs';
@@ -23,8 +23,10 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     return options().handoffs>0 && !!q.setting('mac') && receiver.presence().pollFresh &&
       receiver.features().relay && receiver.current()?.executorReady===true;
   }
-  function create({id,target,goal,minutes,diagnostic=false,quick=false,after,origin:source,localOnly=false,compare,relay=false}) {
+  const canContinue=(id,source)=>/^feishu-om_[a-z0-9_-]+$/i.test(id) && !!source?.workspace?.trim() && options().naturalMac;
+  function create({id,target,goal,minutes,diagnostic=false,quick=false,after,origin:source,localOnly=false,compare,relay=false,context}) {
     requireThat(ready());
+    if(context?.ref!==undefined)requireThat(source && localOnly && !relay && !compare && !after && !quick && !diagnostic);
     requireThat(!diagnostic || (!source && !compare && goal==='连接检查'),
       'diagnostic accepts only a connection check');
     const key=hash(id).slice(0,32);
@@ -43,7 +45,9 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
         requireThat(!quick && !after && target==='mac' && typeof compare==='string');
         tasks.push({...task,id:hash(id+'/server').slice(0,32),target:'server',goal:compare,minutes:Math.min(schema.serverMinutes.max,task.minutes)});
       }
-      job=q.route(tasks,scope(source),policy);
+      const binding=scope(source);
+      if(context?.ref!==undefined && !canContinue(id,source))context={at:context.at,ref:null};
+      job=q.route(tasks,binding,{...policy,context});
     }else{
       requireThat(!compare && !q.requests.route(key));
       job=q.create(task,policy);
@@ -52,10 +56,11 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     signal();
     return {...job,first:job.first??first};
   }
-  function inbound(id,source,handler) {
+  function inbound(id,source,handler,context) {
     const binding=scope(source), key=hash(id).slice(0,32);
     requireThat(handler===undefined||handler==='im'||handler==='reply');
-    return handler?q.requests.select(key,binding,handler):q.requests.identify(key,binding);
+    if(!handler)return q.requests.identify(key,binding);
+    return q.requests.select(key,binding,handler,canContinue(id,source)?context:{at:context?.at});
   }
   function owner(data) {
     const {op,id,value,step} = data;
@@ -116,8 +121,7 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     const key = q.setting('mac');
     const contact = receiver.online();
     return {
-      mac:q.dispatch('mac',!key?'unpaired':!contact?'offline':!receiver.worker?'legacy':
-        receiver.worker.executorReady?'ready':'waiting'),
+      mac:q.dispatch('mac',!key?'unpaired':!contact?'offline':receiver.worker?.executorReady?'ready':'waiting'),
       server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
     };
   }
@@ -125,13 +129,17 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     requireThat(ready());
     const key=q.setting('mac'), contact=receiver.online();
     return {access:access.state(),reviewPolicy:1,now:Date.now(),presence:receiver.presence(),paired:key?hash(key).slice(0,12):'',online:contact,lastContact:receiver.lastPoll,
-      features:receiverFeatures(contact?receiver.worker||{protocol:legacyProtocol}:null),
+      features:receiverFeatures(contact?receiver.worker??null:null),
       approvalMinutes:{server:options().approvalMinutes,mac:contact?effectiveMinutes(receiver.worker,options().approvalMinutes):null},
-      worker:contact?receiver.worker||{protocol:legacyProtocol}:null,approvals:approvals.state(jobs),...approvals.history()};
+      worker:contact?receiver.worker??null:null,approvals:approvals.state(jobs),...approvals.history()};
   }
   return {
     owner,create,
     ...(origin?{origin,inbound,relayEnabled,
+      context(id,source,at){
+        const binding=scope(source);
+        return canContinue(id,source)?q.requests.previous(hash(id).slice(0,32),binding,at):null;
+      },
       rejectUnbound(id){
         requireThat(ready());
         // Separate namespace from bindingOf([chat,session,workspace]).

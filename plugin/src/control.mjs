@@ -10,6 +10,8 @@ import {DispatchHeld} from './domain/dispatch-held.mjs';
 import {hash} from './utils.mjs';
 import { dependencyLabel, deliveryLabel } from './console-view.mjs';
 import {parseCommand,routeCommand,placement} from './conversation/routing.mjs';
+import {pageSubject,resolveContext} from './conversation/context.mjs';
+import {env} from './env.mjs';
 export {macIntent,placement} from './conversation/routing.mjs';
 
 export function describe(state, resources=false) {
@@ -65,23 +67,32 @@ export function describe(state, resources=false) {
 }
 export function command(event, { owner, chat, allowed, room, report, natural=false, mediaGoal }) {
   const m=event?.message;
-  if (m?.chat_type!=='p2p'||m.message_type!=='text'||event.sender?.sender_type!=='user') return false;
-  let text;
-  try {text=JSON.parse(m.content).text;} catch {return false;}
-  if (typeof text!=='string') return false;
+  if (m?.chat_type!=='p2p'||event.sender?.sender_type!=='user') return false;
+  // A media post or malformed message still separates two user turns. Its
+  // body must not become either a command or a retained subject.
+  let text='';
+  if(m.message_type==='text'){
+    try{
+      const value=JSON.parse(m.content)?.text;
+      if(typeof value==='string')text=value;
+    }catch{/* Record only the authenticated IM turn. */}
+  }
   const standalone=!m.parent_id && !m.root_id && !m.thread_id;
-  const parsed=parseCommand(text,{natural,standalone});
+  const parsed=parseCommand(text,{natural:!!text && natural,standalone});
   const {explicit,quick,inspect,info,status,direct,match,automatic}=parsed;
   const options=direct?room?.options?.():null;
   const enabled=direct && options?.naturalMac!==false;
   const authenticated=owner && event.sender.sender_id?.open_id===owner && allowed && /^om_[a-z0-9_-]+$/i.test(m.message_id);
-  const fresh=m.create_time && Math.abs(Date.now()-Number(m.create_time))<300000;
-  const {plan,classified,legacy}=routeCommand(text,parsed,{bound:!!room?.origin,standalone,enabled});
+  const at=Number(m.create_time);
+  const fresh=Number.isSafeInteger(at) && Math.abs(Date.now()-at)<env.facts.inboundMaxAgeMs;
+  const routed=routeCommand(text,parsed,{bound:!!room?.origin,standalone,enabled});
+  const subject=enabled && room?.origin && authenticated && fresh && pageSubject(text);
+  let plan=subject?null:routed.plan;
   // Media recognition is a fallback, never a replacement for the original
   // device assignment, a read-only request, or an explicit refusal.
-  const media=direct && authenticated && fresh && options?.naturalMedia!==false && !quick && !status &&
-    mediaGoal && mediaCandidate(text,classified) && mediaGoal(text);
-  const route=!!(media || enabled && (status||quick||plan||legacy));
+  const media=direct && authenticated && fresh && options?.naturalMedia!==false && !quick && !status && !subject &&
+    mediaGoal && mediaCandidate(text,routed.classified) && mediaGoal(text);
+  const route=!!(media || enabled && (status||quick||plan||routed.legacy));
   if (!explicit && !route && !room?.origin) return false;
   if (!authenticated) return explicit||route;
   const id='feishu-'+m.message_id;
@@ -95,28 +106,39 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   try {
     if (!m.chat_id || chat()!==m.chat_id) return explicit||route;
     if(room?.origin){
-      source=room.origin();
-      if(!source?.session || source.chat!==m.chat_id){
-        if(!fresh || !explicit && !route)return explicit||route;
+      try{
+        source=room.origin();
+        if(source?.session && source.chat===m.chat_id)stamp=bindingOf(source);
+      }catch{/* A broken binding cannot become a trusted source on replay. */}
+      if(!stamp){
+        if(!fresh)return explicit||route;
         if(room.rejectUnbound?.(id))return true;
+        if(!explicit && !route)return false;
         source=null;
         tell('error','当前会话未绑定，未提交任务。请先在这里建立对话。');
         return true;
       }
-      stamp=bindingOf(source);
       const prior=room.inbound(id,source);
       if(prior)return prior!=='im';
       if(!fresh)return explicit||route;
-      if(!explicit && !route)return ![null,'im'].includes(room.inbound(id,source,'im'));
+      if(!explicit && !route){
+        const next=subject && source.workspace.trim()?{at,subject}:{at};
+        return ![null,'im'].includes(room.inbound(id,source,'im',next));
+      }
     }
     if(!fresh)return explicit||route;
-    const attach=source?{origin:source,localOnly:true}:{};
+    if(plan?.kind==='context'){
+      const record=source?.workspace.trim() && room.context?.(id,source,at);
+      plan=resolveContext(plan,record);
+    }
+    const context=plan?.ref?{at,ref:plan.ref}:{at};
+    const attach=source?{origin:source,localOnly:true,...(room.context?{context}:{})}:{};
     const relay=plan?.kind==='relay';
     const relayBlocked=relay && (!source || room.relayEnabled?.()!==true);
     const facts=plan?.kind==='meeting'||plan?.kind==='tasks';
     const isRead=inspect||info||facts||relayBlocked||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
       (!quick && !match && !route && !relay);
-    if(source && isRead && room.inbound(id,source,'reply'))return true;
+    if(source && isRead && room.inbound(id,source,'reply',{at}))return true;
     if(relayBlocked)tell('relay','接力未开启、私聊未绑定或 Mac 接收器暂不支持接力。未派发任务。');
     else if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
     else if (/^\/协作\s+(?:版本|检查更新)\s*$/.test(text)) {
@@ -173,7 +195,7 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     if(source && stamp && !e.refused){
       try{
         if(room.inbound(id,source))return true;
-        room.inbound(id,source,'reply');
+        room.inbound(id,source,'reply',{at});
       }catch{return true}
     }
     // Older hosts do not attach a submission hint.

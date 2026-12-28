@@ -1,7 +1,6 @@
 import {approvalText} from './privacy.mjs';
 
 export const approvalWindow = 300000;
-export const extendedApprovalWindow = 900000;
 export const detailLimit=96*1024, partSize=12*1024;
 
 // Display the entire operation or withhold it. Never authorize a shortened preview.

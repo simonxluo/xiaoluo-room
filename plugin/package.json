@@ -1,6 +1,6 @@
 {
   "name": "dsh-xiaoluo-room",
-  "version": "2.16.2",
+  "version": "2.17.0",
   "type": "module",
   "license": "MIT",
   "description": "Xiaoluo Room for DSH: meetings, paired Mac execution, server scheduling, approvals and delivery",
@@ -36,7 +36,6 @@
     "icon.svg",
     "cordis.patch.yml",
     "session.js",
-    "legacy.js",
     "runtime.js",
     "src/**/*.mjs",
     "src/**/*.config.json",
@@ -61,8 +60,7 @@
   },
   "dependencies": {
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.3",
-    "@deepseek-ai/schemastery": "3.20.1",
-    "ws": "8.23.3"
+    "@deepseek-ai/schemastery": "3.20.1"
   },
   "author": "simonxluo",
   "homepage": "https://github.com/simonxluo/xiaoluo-room",

@@ -67,19 +67,7 @@ async function maintain(){
           await restore(plans,{id,step:Number(step),role,sha},dest,store.read);
           console.log('verified');break;
         }
-        case 'import-chat':{
-          requireThat(!q.one('SELECT 1 FROM room_chat LIMIT 1'),'import requires empty embedded history');
-          const rows=privateJson(arg);
-          q.tx(()=>{
-            let last=0;
-            for(const m of rows){
-              requireThat(Number.isSafeInteger(m.id) && m.id>last && Number.isSafeInteger(m.t) &&
-                ['mac','server','server-lead'].includes(m.who) && typeof m.text==='string' && Buffer.byteLength(m.text)<=16384);
-              q.run('INSERT INTO room_chat VALUES(?,?,?,?,?)',m.id,m.who,m.text,m.t,m.nonce||null);last=m.id;
-            }
-          });break;
-        }
-        default:throw Error('expected enroll, status, sync, archive, restore, import-chat, quarantine or resume-reviewed');
+        default:throw Error('expected enroll, status, sync, archive, restore, quarantine or resume-reviewed');
       }
     }
   }finally{q.close();}

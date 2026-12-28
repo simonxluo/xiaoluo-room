@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomUUID} from 'node:crypto';
-import {chmodSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
-import {homedir,tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {transport} from '../src/mac.mjs';
 import {limiter,notify,subscribe} from '../plugin/rate.js';
 import {authenticate} from '../src/auth.mjs';
 import {protocol,receiverFeatures} from '../src/features.mjs';
@@ -16,7 +14,7 @@ test('the original v1 meeting tag and field order survive unrelated owner edits'
   t.after(()=>q.close());
   const prefs=preferences(q);
   const server=limiter(Date.now),mac=limiter(Date.now);
-  t.after(subscribe('server-lead',server));
+  t.after(subscribe('server',server));
   t.after(subscribe('mac',mac));
   const before=prefs.meeting();
   assert.equal(before.tag,'478fe2e68048a66bfa725a77');
@@ -60,29 +58,11 @@ test('only 2.16+ protocol 3 Hosts support relay and it grants no approval by its
     assert.equal(caps(version,'host',2).relay,false);
   }
   for(const version of ['0.4.1','2.15.99','2.16','3.16.0',null])assert.equal(caps(version).relay,false);
-  assert.equal(caps('2.3.0').fixedMinutes,5);
-  assert.equal(caps('2.3.1').fixedMinutes,15);
-  assert.equal(caps('2.3.1').meeting,false);
-  assert.equal(caps('2.4.0').meeting,true);
-  assert.equal(caps('2.7.9').legacyApprovalLimit,true);
-  assert.equal(caps('2.8.0').legacyApprovalLimit,false);
+  for(const v of ['2.15.99','2.3.0','2.4.0'])assert.equal(caps(v).known,false);
 });
 
 test('a limit notice uses the shared authenticated envelope and excludes meeting content',async t=>{
-  const root=mkdtempSync(join(tmpdir(),'meeting216-'));
-  const home=process.env.HOME;
-  t.after(()=>{
-    if(home===undefined)delete process.env.HOME;
-    else process.env.HOME=home;
-    rmSync(root,{recursive:true,force:true});
-  });
-  process.env.HOME=root;
-  assert.equal(homedir(),root);
-  const dir=join(root,'Library','Application Support','XiaoluoRoom');
-  const key=join(dir,'device.pem');
   const {publicKey,privateKey}=generateKeyPairSync('ed25519');
-  mkdirSync(dir,{recursive:true,mode:0o700});
-  writeFileSync(key,privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
   const q=new Queue(':memory:');
   t.after(()=>q.close());
   q.set('mac',publicKey.export({type:'spki',format:'der'}).toString('base64url'));
@@ -92,13 +72,13 @@ test('a limit notice uses the shared authenticated envelope and excludes meeting
     return Response.json({notified:true});
   });
   const at=Date.now(),endpoint='https://example.invalid/console/';
-  assert.equal(await notify(at,endpoint),true);
+  const call=transport(endpoint,privateKey);
+  assert.equal(await notify(at,call),true);
   const {url,options}=requests[0];
   assert.equal(url.href,endpoint+'device');
   assert.equal(options.redirect,'error');
   assert.deepEqual(authenticate(q,options.body),{op:'room_limit',at});
   assert.throws(()=>authenticate(q,options.body));
-  chmodSync(key,0o644);
-  await assert.rejects(notify(at,endpoint),/unsafe device key/);
+  await assert.rejects(notify(at,async()=>{throw Error('receiver unavailable')}),/receiver unavailable/);
   assert.equal(requests.length,1);
 });

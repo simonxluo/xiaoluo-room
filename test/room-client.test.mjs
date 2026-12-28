@@ -16,7 +16,7 @@ test('room tab isolates an aborted status read and never resubmits a draft',asyn
   };
   runInNewContext(readFileSync(new URL('../plugin/client.js',import.meta.url),'utf8'),{
     window:{__ModuleLoader__:{load(value){plugin=value.factory(()=>react)}}},
-    TextEncoder,URL,AbortController,clearTimeout,setTimeout,document:doc
+    TextEncoder,AbortController,clearTimeout,setTimeout,document:doc
   });
   plugin.apply({
     effect:fn=>fn(),locale:{register(){},bind:()=>x=>x},sidebarRightTabs:{register(){}},
@@ -32,9 +32,12 @@ test('room tab isolates an aborted status read and never resubmits a draft',asyn
     assert.equal(calls.length,1);
     doc.dispatchEvent(new Event('visibilitychange'));
     assert.equal(calls[0].signal.aborted,true);
-    calls[1].resolve({ok:true,value:{state:'online',messages:[],revision:1}});
-    calls[0].resolve({ok:true,value:{state:'offline'}});
+    const snapshot={state:'online',protocol:'room/1',role:'server',generation:'first',cursor:1,revision:'new',
+      messages:[{id:1,t:Date.now(),who:'server',nonce:'message-1',text:'From this panel'}]};
+    calls[1].resolve({ok:true,value:snapshot});
+    calls[0].resolve({ok:true,value:{...snapshot,state:'offline',revision:'old'}});
     await next();
+    assert.equal(find(render(),'article').props['data-self'],true);
     find(render(),'textarea').props.onChange({target:{value:'draft'}});
     const key=find(render(),'textarea').props.onKeyDown;
     for(let i=0;i<2;i++)key({key:'Enter',ctrlKey:true,nativeEvent:{},preventDefault(){}});

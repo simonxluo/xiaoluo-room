@@ -1,3 +1,4 @@
+import {hasMeetingTransport,provideMeetingTransport} from './conversation/meeting-transport.mjs';
 import {protocol as wireVersion,approvalVersion} from './features.mjs';
 import { binaryTransport,materialize,spool } from './worker/file-mac.mjs';
 import { progressBuffer } from './worker/progress.mjs';
@@ -13,7 +14,6 @@ import { dsh } from './agent.mjs';
 import {channel} from 'node:diagnostics_channel';
 import {valid,mediaKeys} from './room-config.mjs';
 import {approvalClock} from './execution/approval-clock.mjs';
-import { extendedApprovalWindow } from './domain/approval-payload.mjs';
 import { macSettings } from './worker/mac-settings.mjs';
 import { hello, runUntil, workerVersion, receiverApprovals } from './protocol.mjs';
 import { checked, report, flushReports, reconcile, requireNoReport, save } from './worker/reports.mjs';
@@ -110,37 +110,36 @@ export async function once(opts) {
   const {call,mode='host',available=true}=opts;
   const reply=await call({op:'poll',text:hello(mode,available)});
   const {job,protocol}=reply;
+  requireThat(protocol===wireVersion,'unsupported Room protocol');
   for(const entry of reply.cancelled||[])opts.activeSteps?.get(entry.id+'-'+entry.step)?.abort();
   opts={...opts,fileV1:mode==='host' && reply.fileV1===1 && !!call.file && !!call.binding && !job?.quick,
     progressMs:[0,100].includes(reply.progressMs)?reply.progressMs:0};
   syncMeeting(call,reply.meeting);
   const sync=opts.settings?.sync(reply);
   if (!job?.diagnostic) await sync;
-  if (protocol===wireVersion && reply.approvalCapabilities===1) {
+  if (reply.approvalCapabilities===1) {
     const capabilities=receiverApprovals(mode,opts.approvalMode);
-    // Old hosts require the original poll/claim vocabulary. Only reply to
-    // an explicit capability offer. Idle polls report changes just once.
+    // Idle polls report changes just once.
     if (!job && reply.reportedPolicy!==capabilities.policy)
       await call({protocol,op:'approvalCapabilities',capabilities},AbortSignal.timeout(3500));
     opts={...opts,capabilities};
   }
   // A new Desktop receiver must complete a real authenticated round trip
   // before its local installer commits. No job is claimed for this check.
-  if (available && protocol===wireVersion && mode==='host') await opts.onReady?.();
+  if (available && mode==='host') await opts.onReady?.();
   if (!job) return false;
   if ((!available || opts.settings?.ready()===false) && !job.diagnostic) {
-    // An unupgraded server ignores capabilities. Do not claim a job we cannot run.
     await delay(5000,undefined,{signal:opts.signal});
     return false;
   }
   if (opts.pool && job.diagnostic)
-    return opts.pool.diagnostic(()=>execute(opts,job,protocol===wireVersion));
-  if (opts.pool && mode==='host' && protocol===wireVersion)
-    return opts.pool.accept(reply.workers,accepted=>execute(opts,job,true,accepted),!!job.quick);
-  return execute(opts,job,protocol===wireVersion);
+    return opts.pool.diagnostic(()=>execute(opts,job));
+  if (opts.pool && mode==='host')
+    return opts.pool.accept(reply.workers,accepted=>execute(opts,job,accepted),!!job.quick);
+  return execute(opts,job);
 }
 
-// Only the paired device chooses local paths. A fixed legacy mapping must
+// Only the paired device chooses local paths. The negotiated media directory must
 // survive moving the development workspace off the shared mount.
 export function deliveryRoot({root,workspace,mediaRoot},layout){
   if(mediaRoot)return mediaRoot;
@@ -149,14 +148,14 @@ export function deliveryRoot({root,workspace,mediaRoot},layout){
   return root;
 }
 
-async function execute(opts,job,modern,accepted) {
+async function execute(opts,job,accepted) {
   const {call,state,ask,output,signal,mode='host',available=true,heartbeatMs=25000}=opts;
   const {id,step}=job;
   requireThat(/^[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(step) && step>=0 &&
     job.target==='mac' && Number.isSafeInteger(job.expires) && job.expires>Date.now());
   const path=join(state,id+'-'+step+'.json');
   const journal=phase=>save(path,{id,step,phase,expires:job.expires});
-  const wrap=data=>({...data,id,step,...(modern?{protocol:wireVersion}:{})});
+  const wrap=data=>({...data,id,step,protocol:wireVersion});
   const event=data=>call(wrap(data));
   await requireNoReport(state,job);
   const mark=call.binding && !job.diagnostic?hash(JSON.stringify([call.binding,id,step])):null;
@@ -167,17 +166,15 @@ async function execute(opts,job,modern,accepted) {
   const direct=opts.fileV1 && claimed.fileV1===1;
   const root=direct?spool(state):deliveryRoot(opts,claimed.mediaLayout);
   accepted?.();
-  const approval=modern && !job.diagnostic && mode!=='headless' && claimed.approvalVersion===approvalVersion &&
+  const approval=!job.diagnostic && mode!=='headless' && claimed.approvalVersion===approvalVersion &&
     /^[a-f0-9]{32}$/.test(claimed.approvalLease) ?
     (request,signal)=>call(wrap({op:'approval',lease:claimed.approvalLease,request}),signal) : undefined;
-  // Only an explicit offer on this claim can extend the local timer. A 2.3.0
-  // host rejects approval/open requests with deadlines beyond its 5 min window.
+  // Only a valid window and budget on this claim can extend the local timer.
   const negotiated=approval && valid('approvalMinutes',claimed.approvalWindowMs/60000) &&
     Number.isSafeInteger(claimed.approvalWindowMs) && Number.isSafeInteger(claimed.approvalBudgetMs) &&
     valid('waitWindows',claimed.approvalBudgetMs/claimed.approvalWindowMs);
   const media=negotiated && mediaKeys.every(k=>valid(k,claimed.media?.[k])) ? claimed.media : undefined;
-  const approvalWindowMs=negotiated?claimed.approvalWindowMs:approval && claimed.approvalWindowMs===extendedApprovalWindow
-    ? extendedApprovalWindow : undefined;
+  const approvalWindowMs=negotiated?claimed.approvalWindowMs:undefined;
   const cancel=new AbortController();
   opts.activeSteps?.set(id+'-'+step,cancel);
   const until=runUntil(job.expires);
@@ -210,7 +207,7 @@ async function execute(opts,job,modern,accepted) {
       else void buffer.flush();
       if (!checking && r.protocol===wireVersion && r.probe?.diagnostic && r.probe.id!==id) {
         checking=true;
-        const run=()=>execute(opts,r.probe,true);
+        const run=()=>execute(opts,r.probe);
         void (opts.pool?opts.pool.diagnostic(run):run()).catch(()=>{}).finally(()=>{checking=false});
       }
     } catch { /* A missed connection is not permission to run another copy. */ }
@@ -293,15 +290,11 @@ async function execute(opts,job,modern,accepted) {
         result.artifact=await prepare({root,out,filename:result.filename,id,signal:mediaSignal??active,media});
       }
     }
-    if (!modern && ['failed','needs_input','needs_approval'].includes(result.op)) {
-      result={op:'finish',text:'未完成，请核对。'+result.text};
-    }
     checked({id,step,protocol:wireVersion,op:result.op,text:result.text,artifact:result.artifact});
     transfer=direct && !!result.artifact;
   } catch (err) {
     await journal('uncertain').catch(()=>{});
-    if (modern) await report(state,call,wrap({op:'uncertain'})).catch(()=>{});
-    else await event({op:'uncertain'}).catch(()=>{});
+    await report(state,call,wrap({op:'uncertain'})).catch(()=>{});
     throw err;
   } finally {
     buffer.close();
@@ -313,11 +306,7 @@ async function execute(opts,job,modern,accepted) {
     try {await report(state,call,terminal,true,mediaSignal);}
     finally{finishStep();}
   }
-  else if (modern) await report(state,call,terminal);
-  else {
-    await call(terminal);
-    await unlink(path);
-  }
+  else await report(state,call,terminal);
   return true;
 }
 
@@ -357,9 +346,13 @@ async function receive(config,signal,connection,key,onReady) {
   const runner=mode==='headless' ? (await import('./worker/standalone.mjs')).standalone(config) : localHarness(config,connection);
   const call=transport(endpoint,key,signal);
   const settings=await macSettings({state,call,client:()=>runner.harness,signal});
+  // A different state directory may have completed startup during the awaits.
+  requireThat(!hasMeetingTransport('mac'),'Mac receiver already active');
   const ledger=openLedger(join(state,'executed.sqlite'));
+  // Only this lock holder may lend the paired transport to a local panel.
+  const detach=provideMeetingTransport('mac',call);
   try{await pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger});}
-  finally{ledger.close();}
+  finally{detach();ledger.close();}
 }
 
 export async function pollReceiver(config,signal,{mode,runner,call,settings,onReady,ledger}) {

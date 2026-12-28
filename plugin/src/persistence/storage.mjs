@@ -30,8 +30,6 @@ function schema(q) {
     CREATE INDEX IF NOT EXISTS room_backlog ON room_assets(published) WHERE archived<size;
     CREATE TABLE IF NOT EXISTS room_volumes(batch TEXT PRIMARY KEY, plan TEXT NOT NULL, digest TEXT NOT NULL,
       status TEXT NOT NULL, version TEXT);
-    CREATE TABLE IF NOT EXISTS room_chat(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT NOT NULL, text TEXT NOT NULL,
-      time INTEGER NOT NULL, nonce TEXT, UNIQUE(who,nonce));
     CREATE TABLE IF NOT EXISTS room_sources(name TEXT, item TEXT, digest TEXT NOT NULL, PRIMARY KEY(name,item));
   `);
 }
@@ -41,36 +39,29 @@ const feeds={
   step_reports:['id,step','id,step,outcome,late_at','EXISTS(SELECT 1 FROM jobs WHERE id=NEW.id AND diagnostic=0)'],
   job_dependencies:['job','job,parent'],
   job_acceptance:['job','job,step,at'],
-  approval_log:['job,step,key','job,step,opened,ended,decision,outcome,finished'],
+  approval_log:['job,step,key','job,step,opened,ended,decision,outcome,finished,audit,decided_at,target,ended_by,late_at,late_outcome'],
   room_assets:['id,step,role','id,step,role,sha,size,ext,published,archived','NEW.published IS NOT NULL'],
   room_volumes:['batch','batch,plan,digest,status,version',"NEW.status='done'"],
-  room_chat:['id','id,who,text,time']
+  room_chat:['id','id,who,text,time,nonce']
 };
 export function track(q) {
-  q.tx(()=>{
-    for (const [table,[keys,list,when='1']] of Object.entries(feeds)) {
-      if(!q.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",table))continue;
-      const existing=q.one("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",'room_ins_'+table);
-      const fields=list.split(',');
-      if(table==='approval_log' && q.one("SELECT 1 FROM pragma_table_info('approval_log') WHERE name='audit'")){
-        fields.push('audit','decided_at','target','ended_by','late_at','late_outcome');
-        if(existing && !existing.sql.includes('NEW.audit')) {
-          // Replace both triggers atomically without replaying the entire log.
-          q.db.exec('DROP TRIGGER room_ins_approval_log; DROP TRIGGER IF EXISTS room_up_approval_log');
-        } else if(existing) continue;
-      } else if(existing) continue;
-      // Hash opaque approval identifiers before export. Never copy tokens or pairing settings.
-      const id=keys.split(',').map(k=>'NEW.'+k).join("||':'||");
-      const payload="json_object("+fields.map(f=>"'"+f+"',NEW."+f).join(',')+")";
-      const insert=`INSERT INTO room_changes(kind,item,payload) SELECT '${table}',${id},${payload}`;
-      q.db.exec(`CREATE TRIGGER room_ins_${table} AFTER INSERT ON ${table} WHEN ${when}
-        BEGIN ${insert}; END;
-        CREATE TRIGGER room_up_${table} AFTER UPDATE OF ${fields.join(',')} ON ${table} WHEN (${when})
-        AND (${fields.map(f=>'NEW.'+f+' IS NOT OLD.'+f).join(' OR ')})
-        BEGIN ${insert}; END;
-        ${existing?'':insert+' FROM '+table+' AS NEW WHERE '+when+';'}`);
-    }
-  });
+  q.tx(()=>{for(const table of Object.keys(feeds))trackTable(q.db,table);});
+}
+export function trackTable(db,table,seed=true) {
+  const [keys,list,when='1']=feeds[table];
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))return;
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get('room_ins_'+table))return;
+  const fields=list.split(',');
+  // Hash opaque approval identifiers before export. Never copy tokens or pairing settings.
+  const id=keys.split(',').map(k=>'NEW.'+k).join("||':'||");
+  const payload="json_object("+fields.map(f=>"'"+f+"',NEW."+f).join(',')+")";
+  const insert=`INSERT INTO room_changes(kind,item,payload) SELECT '${table}',${id},${payload}`;
+  db.exec(`CREATE TRIGGER room_ins_${table} AFTER INSERT ON ${table} WHEN ${when}
+    BEGIN ${insert}; END;
+    CREATE TRIGGER room_up_${table} AFTER UPDATE OF ${fields.join(',')} ON ${table} WHEN (${when})
+    AND (${fields.map(f=>'NEW.'+f+' IS NOT OLD.'+f).join(' OR ')})
+    BEGIN ${insert}; END;
+    ${!seed?'':insert+' FROM '+table+' AS NEW WHERE '+when+';'}`);
 }
 function highWater(db){
   return db.prepare("SELECT seq FROM sqlite_sequence WHERE name='room_changes'").get()?.seq||0;
@@ -165,6 +156,7 @@ export function quarantine(q,path,expected,now=Date.now()) {
         DELETE FROM room_changes;
         DELETE FROM room_sources;`);
       q.set('room-source',next); q.set('room-mark','0');
+      q.set('room-chat-epoch',randomUUID());
       q.set('room-frozen','1');
       g.exec('BEGIN IMMEDIATE');
       try {

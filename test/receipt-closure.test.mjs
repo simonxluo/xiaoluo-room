@@ -14,7 +14,7 @@ function fixture(t,full=false) {
   q.transition('mac',{op:'claim',id,step});
   const hub=approvalHub(q,opts);
   t.after(()=>{hub.close();q.close()});
-  const {exchange}=hub.start(job,undefined,0,true,full?{mode:'full',device:'mac',since:1}:null);
+  const {exchange}=hub.start(job,undefined,0,true,full?{mode:'full',device:'mac',since:1,eligible:true}:null);
   const open=(hidden=false)=>exchange({kind:'open',key:token(),deadline:now+30000,
     tool:hidden?null:'job_list',args:hidden?null:'{}'});
   const decide=({key},choice)=>hub.decide({id:token(),op:'decide',check:true,step,value:{job:id,key,choice}});
@@ -72,9 +72,9 @@ test('an explicit choice is recorded before any poll and cannot be reclassified 
   }
 });
 
-test('legacy single choices were not recorded, and cancellation must match step, device and time',t=>{
+test('missing callback evidence is not proof of cancellation before a decision',t=>{
   for(const [patch,expected] of [
-    ['','cancelled-legacy'],[", target='server'"],[', step=1'],[', ended=ended-100'],
+    [''],[", target='server'"],[', step=1'],[', ended=ended-100'],
     [", decision='step'"],[', conflict_at=ended'],[', deadline=ended']
   ]) {
     const {q,hub,open,cancel,advance}=fixture(t);

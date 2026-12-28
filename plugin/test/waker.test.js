@@ -7,9 +7,9 @@ const settle=()=>new Promise(setImmediate)
 async function setup(t,{paused=false}={}) {
   t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:100000})
   let listener,changed,dispose,views=0,creates=0,task
-  const sent=[]
+  const sent=[],messages=[]
   const link={
-    status:()=>({role:'mac',messages:[]}),
+    status:()=>({state:'online',role:'mac',protocol:'room/1',generation:'one',cursor:messages.at(-1)?.id??0,messages}),
     onMessage(fn){listener=fn;return ()=>{listener=null}}
   }
   const room=meeting(link)
@@ -39,7 +39,12 @@ async function setup(t,{paused=false}={}) {
     room,schedule,task,sent,views:()=>views,creates:()=>creates,
     async stop(){await dispose();dispose=null},
     ids:()=>sent.map(text=>Number(text.match(/#(\d+) /)[1])),
-    post:(id,text='ordinary')=>listener({id,who:'server',text}),
+    evict:()=>messages.splice(0),
+    post(id,text='ordinary'){
+      const m={id,who:'server',text,nonce:'message-'+id,t:Date.now()}
+      messages.push(m)
+      listener(m)
+    },
     async change(status){task.status=status;changed?.();await settle()},
     async tick(ms){t.mock.timers.tick(ms);await settle()}
   }
@@ -147,10 +152,42 @@ test('missed events, lookup failures and edited targets disable waking until ver
   await change('active')
   assert.equal(room.status().waking,false)
   task.target.sessionId='sess'
+  await change('active')
   post(3)
   await settle()
   assert.equal(room.status().waking,true)
   assert.deepEqual(ids(),[3])
+})
+
+test('a disabled reminder ignores live traffic without consuming a cooldown or checking each event',async t=>{
+  const {room,schedule,change,post,ids,views}=await setup(t)
+  const submit=schedule.submit
+  schedule.submit=async()=>{throw Object.assign(Error('inactive'),{code:'SOURCE_TASK_INACTIVE'})}
+  post(1)
+  await settle()
+  assert.equal(room.status().waking,false)
+  const before=views()
+  schedule.submit=submit
+  for(let i=2;i<=12;i++)post(i,'@mac while unavailable')
+  await settle()
+  assert.equal(views(),before)
+  assert.deepEqual(ids(),[])
+  await change('active')
+  post(13,'@mac just resumed')
+  await settle()
+  assert.deepEqual(ids(),[13])
+})
+
+test('a notice that fell out of the readable window while busy is discarded',async t=>{
+  const {task,post,tick,evict,ids}=await setup(t)
+  task.executionActive=true
+  post(1)
+  await settle()
+  evict()
+  task.executionActive=false
+  post(2)
+  await tick(1000)
+  assert.deepEqual(ids(),[2])
 })
 
 test('an expired invitation cannot be submitted after a slow lookup',async t=>{

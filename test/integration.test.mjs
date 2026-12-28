@@ -6,6 +6,7 @@ import {createPrivateKey, generateKeyPairSync} from 'node:crypto';
 import {mkdir,readdir,mkdtemp,readFile,realpath,writeFile,rm,symlink,unlink} from 'node:fs/promises';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
+import {hello,protocol} from '../src/protocol.mjs';
 import {init,once,listen} from '../src/mac.mjs';
 import {name,verified} from '../src/files.mjs';
 import {feishu,deliver} from '../src/feishu.mjs';
@@ -31,15 +32,23 @@ async function until(f,attempts=100) {
 }
 test('signature, expiry, replay, fake sender, stale step, no creation via device',async t=>{
   const {room,call,key}=await setup(t);
-  const p=envelope(key,{op:'poll'});
-  assert.deepEqual(await room.device(p),{job:null});
+  const poll={op:'poll',text:hello('host',true)};
+  const p=envelope(key,poll);
+  const reply=await room.device(p);
+  assert.equal(reply.protocol,protocol);
+  assert.equal(reply.job,null);
   await assert.rejects(room.device(p));
-  await assert.rejects(room.device(envelope(key,{op:'poll'},Date.now()-61000)));
-  await assert.rejects(room.device(envelope(generateKeyPairSync('ed25519').privateKey,{op:'poll'})));
-  await assert.rejects(call({op:'create',target:'mac',who:'owner'}));
+  await assert.rejects(room.device(envelope(key,poll,Date.now()-61000)));
+  await assert.rejects(room.device(envelope(generateKeyPairSync('ed25519').privateKey,poll)));
+  await assert.rejects(call({protocol,op:'create',target:'mac',who:'owner'}));
   assert.equal(room.state().jobs.length,0);
-  room.create({id:'sample',target:'server',goal:'server job'});
-  await assert.rejects(call({op:'claim',who:'server',id:room.state().jobs[0].id,step:0}));
+  const server=room.create({id:'sample',target:'server',goal:'server job'});
+  await assert.rejects(call({protocol,op:'claim',who:'server',id:server.id,step:0}));
+  await assert.rejects(call({protocol,op:'claim',id:server.id,step:0}),/stale/);
+  const {id}=room.create({id:'local',target:'mac',goal:'device job'});
+  assert.equal((await call(poll)).job.id,id);
+  await assert.rejects(call({protocol,op:'claim',id,step:1}),/stale/);
+  assert.equal((await call({protocol,op:'claim',id,step:0})).state,'running');
 });
 test('Mac -> server -> Mac -> single Feishu post, receipts never call a model',async t=>{
   let requests=0, sent=0,asked=0;
@@ -72,7 +81,7 @@ test('Mac -> server -> Mac -> single Feishu post, receipts never call a model',a
   await once({...mac,ask});
   await until(()=>room.state().jobs[0].state==='done');
   assert.equal(await once({...mac,ask}),false);
-  await assert.rejects(mac.call({op:'finish',id:job.id,step:2,text:'repeat'}));
+  await assert.rejects(mac.call({op:'finish',protocol,id:job.id,step:2,text:'repeat'}),/report conflict/);
   assert.deepEqual([asked,requests,sent],[3,3,1]);
 });
 test('diagnostic long poll wakes without DSH or message',async t=>{
@@ -157,8 +166,9 @@ test('local checks, Feishu preparation, rejection and missing receipts remain di
     const {id}=room.create({id:'upload',target:'mac',goal:'share'});
     const original={ext:'png',size:3,sha:hash('abc')};
     if(stage!=='missing')await writeFile(join(dir,name(id,original)),stage==='mismatch'?'def':'abc');
-    await call({op:'claim',id,step:0});
-    await call({op:'finish',id,step:0,text:'result',artifact:{original}});
+    assert.equal((await call({op:'poll',text:hello('host',true)})).job.id,id);
+    await call({op:'claim',protocol,id,step:0});
+    await call({op:'finish',protocol,id,step:0,text:'result',artifact:{original}});
     await until(()=>room.state().jobs[0].state==='unknown',stage==='missing'?650:100);
     const [j]=room.state().jobs;
     assert.equal(j.deliveryIssue,issue);
@@ -180,6 +190,7 @@ test('a prior Mac diagnostic is never presented as a replacement device self-che
   const probe=room.state().jobs.find(j=>j.diagnostic);
   assert.equal(probe.state,'done');
   room.owner({op:'pair',value:generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).toString('base64url')});
+  await assert.rejects(mac.call({op:'poll',text:hello('host',true)}));
   assert.equal(room.state(probe.id).jobs.some(j=>j.diagnostic),false);
   assert.equal(room.state().online,false);
 });

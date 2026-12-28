@@ -2,16 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {receiptStatus, receiptTone, groupReceipts} from '../src/console-view.mjs';
 
-test('cancelled requests do not invite a second approval or erase uncertainty in legacy rows', () => {
+test('cancelled requests do not invite a second approval or erase uncertain outcomes', () => {
   const fresh = {job:'a', step:0, target:'mac', outcome:'unconfirmed', closure:'cancelled-before-decision'};
-  const legacy = {...fresh, closure:'cancelled-legacy'};
   const other = {...fresh, closure:undefined};
   assert.match(receiptStatus(fresh), /未审批，无需处理/);
   assert.equal(receiptTone(fresh), 'neutral');
-  assert.match(receiptStatus(legacy), /无需补批.*无法确认是否授权/);
-  assert.equal(receiptTone(legacy), 'warn');
   assert.match(receiptStatus(other), /设备未确认结果.*核对执行结果/);
-  assert.equal(groupReceipts([fresh,legacy,other]).groups[0].warnings, 2);
+  assert.equal(groupReceipts([fresh,other]).groups[0].warnings, 1);
   assert.equal(receiptTone({...fresh, reminder:'failed'}), 'warn');
 });
 

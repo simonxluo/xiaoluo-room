@@ -2,9 +2,8 @@ import {env} from '../env.mjs';
 import {approvalText} from './privacy.mjs';
 
 // Only the executor can report an uncertain transport. The model cannot.
-const legacy=['finish','handoff','uncertain'];
-const terminal=[...legacy,'needs_input','needs_approval','failed'];
-export const isTerminal=(op,modern=true)=>(modern?terminal:legacy).includes(op);
+const terminal=['finish','handoff','uncertain','needs_input','needs_approval','failed'];
+export const isTerminal=op=>terminal.includes(op);
 export const isModelResult=op=>op!=='uncertain' && isTerminal(op);
 const embedded=new RegExp('["\']op["\']\\s*:\\s*["\'](?:'+terminal.join('|')+')["\']','u');
 
@@ -60,10 +59,8 @@ export function resultState(job) {
     execution=text===undefined || (!quick && !diagnostic && reviewRequired(text))?'needs_review':'reported';
     if (!diagnostic) {
       // Closing a task does not settle an earlier message attempt. With no
-      // record of a definite failure, legacy closed results stay uncertain.
-      // Legacy owner projections omit receipt entirely. A full database row
-      // with an explicitly empty receipt does not prove delivery.
-      if (state==='done') delivery=job.receipt===undefined || job.receipt?'sent':'unknown';
+      // receipt, a completed task has no proof of delivery.
+      if (state==='done') delivery=job.receipt?'sent':'unknown';
       else delivery=job.deliveryIssue?'unsent':state==='cancelled'?'unknown':state;
     }
     if (!diagnostic && !quick && execution==='reported') verification='pending';

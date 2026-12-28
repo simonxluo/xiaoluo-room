@@ -8,6 +8,7 @@ import {Queue} from '../src/persistence/queue.mjs';
 import {accessPolicy} from '../src/domain/access.mjs';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
+import {hello,protocol} from '../src/protocol.mjs';
 import {acceptParent} from '../src/domain/dependencies.mjs';
 
 const id=()=>randomUUID().replaceAll('-','');
@@ -127,8 +128,8 @@ test('control surface uses the original owner result and releases all direct chi
   const room=host({db:':memory:',principal:()=>'one',waitMs:0,capacity:()=>({pauseBackground:true}),send:async()=> 'sent'});
   t.after(()=>room.close());
   room.owner({op:'pair',value:publicKey.export({format:'der',type:'spki'}).toString('base64url')});
-  const call=data=>room.device(envelope(privateKey,{protocol:3,...data}));
-  const poll=async()=> (await call({op:'poll',text:'xl3/2.8.0/host/ready'})).job;
+  const call=data=>room.device(envelope(privateKey,{protocol,...data}));
+  const poll=async()=> (await call({op:'poll',text:hello('host',true)})).job;
   const parent=room.create(task());
   assert.equal(room.state().dependenciesVersion,1);
   const msg={op:'newAfter',target:'mac',after:parent.id,value:'new child',id:randomUUID()};
@@ -174,10 +175,10 @@ test('Full Access is tied to the creation transaction even within one tick or af
   assert.equal(q.policyFor(next.id,access.state()).eligible,true);
   q.set('mac','different-device');configure('full');
   assert.equal(q.policyFor(next.id,access.state()).mode,'auto');
-  // An old database has no snapshot. Preserve its previous strict boundary.
+  // No timestamp can substitute for an explicit access snapshot.
   now++;const legacy=q.create(task());
   q.run('DELETE FROM job_access');
-  assert.equal(q.policyFor(legacy.id,access.state()).mode,'full');
+  assert.equal(q.policyFor(legacy.id,access.state()).mode,'auto');
   assert.equal(q.policyFor(before.id,access.state()).mode,'auto');
   q.close();
 });
@@ -205,7 +206,7 @@ test('same-tick Full Access applies only to newly created work on the actual Hos
   const room=host({db:':memory:',principal:()=>'owner',waitMs:0,capacity:()=>({pauseBackground:true}),send:async()=> 'sent'});
   t.after(()=>room.close());
   room.owner({op:'pair',value:publicKey.export({format:'der',type:'spki'}).toString('base64url')});
-  const call=data=>room.device(envelope(privateKey,{protocol:3,...data}));
+  const call=data=>room.device(envelope(privateKey,{protocol,...data}));
   const prior=room.approvalState().access;
   const old=room.create(task());
   room.owner({id:randomUUID(),op:'configureAccess',step:prior.revision,check:true,
@@ -214,7 +215,7 @@ test('same-tick Full Access applies only to newly created work on the actual Hos
   assert.equal(old.created,current.created);
   assert.equal(current.created,room.approvalState().access.since);
   for (const job of [old,current]) {
-    const poll=await call({op:'poll',text:'xl3/2.8.0/host/ready'});
+    const poll=await call({op:'poll',text:hello('host',true)});
     assert.equal(poll.job.id,job.id);
     await call({op:'claim',id:job.id,step:0});
     const grant=room.approvalState().taskGrants.find(g=>g.job===job.id);

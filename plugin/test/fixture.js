@@ -1,58 +1,66 @@
 import assert from 'node:assert/strict'
-import {createServer} from 'node:http'
-import {once} from 'node:events'
+import {randomUUID} from 'node:crypto'
 import {mkdtempSync,rmSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createLink} from '../link.js'
+import {meetingWindow} from '../src/conversation/meeting-facts.mjs'
 
 export async function until(fn){
-  for(let i=0;i<500;i++){if(fn())return;await wait(15)}
+  for(let i=0;i<500;i++){if(fn())return;await wait(5)}
   assert.fail('timed out waiting for room state')
 }
-export async function fixture(t) {
+
+// Deterministic polling peer. No process, port, remote credentials or network.
+export function fixture(t) {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'room-test-')))
-  const streams=new Set(), links=[]
-  let entries=[]
-  const room={dir,streams,connections:0,fill:null}
-  room.post=(who,text)=>{
-    const m={id:(entries.at(-1)?.id||0)+1,t:Date.now(),who,text}
+  const waiting=new Set(),links=[]
+  let entries=[],epoch=randomUUID()
+  const room={dir,waiting,requests:[]}
+  const cursor=()=>entries.at(-1)?.id??0
+  const resume=err=>{for(const fn of waiting)fn(err)}
+  room.post=(who,text,nonce=randomUUID())=>{
+    const m={id:cursor()+1,t:Date.now(),who,text,nonce}
     entries.push(m)
-    for(const res of streams)res.write('data: '+JSON.stringify(m)+'\n\n')
+    resume()
     return m
   }
   room.trim=()=>{entries=entries.slice(-2)}
-  room.reset=()=>{entries=[]}
-  const server=createServer(async (req,res)=>{
-    if(req.url==='/events'){
-      room.connections++
-      streams.add(res);res.on('close',()=>streams.delete(res))
-      res.writeHead(200,{'content-type':'text/event-stream'})
-      for(const m of entries.slice(-2))res.write('data: '+JSON.stringify(m)+'\n\n')
-      res.write('data: {"hello":true,"kept":'+entries.length+'}\n\n')
-    }else if(req.url.startsWith('/messages?since=')){
-      const list=entries.filter(m=>m.id>Number(req.url.split('=')[1]))
-      if(room.fill?.()==='fail')return res.writeHead(503).end()
-      await wait(50)
-      res.end(JSON.stringify(list))
-    }else if(req.url==='/messages' && req.method==='POST'){
-      let body='';for await(const c of req)body+=c
-      const {who,text}=JSON.parse(body)
-      res.end(JSON.stringify(room.post(who,text)))
-    }else res.writeHead(404).end()
-  })
-  server.listen(0,'127.0.0.1')
-  await once(server,'listening')
-  room.url='http://127.0.0.1:'+server.address().port
-  room.open=(role,url=room.url)=>{
-    const l=createLink({url,role,stateDir:dir})
-    links.push(l);l.start();return l
+  room.reset=()=>{epoch=randomUUID();entries=[];resume()}
+  room.disconnect=()=>resume(Error('lost connection'))
+  room.call=role=>async (data,signal)=>{
+    signal.throwIfAborted()
+    room.requests.push({role,...data})
+    if(data.op==='chatSend')return room.post(role,data.text,data.nonce)
+    assert.equal(data.op,'chatPoll')
+    const {since}=data
+    if(data.wait!==false && data.epoch===epoch && since===cursor()){
+      await new Promise((resolve,reject)=>{
+        const abort=()=>done(signal.reason)
+        function done(error){
+          waiting.delete(done)
+          signal.removeEventListener('abort',abort)
+          if(error)reject(error)
+          else resolve()
+        }
+        waiting.add(done)
+        signal.addEventListener('abort',abort,{once:true})
+      })
+    }
+    const reset=!!data.epoch && data.epoch!==epoch || since>cursor()
+    const rows=entries.filter(m=>reset || m.id>since)
+    const messages=reset || !data.epoch ? rows.slice(-meetingWindow) : rows.slice(0,meetingWindow)
+    return {epoch,cursor:messages.at(-1)?.id??cursor(),messages,gap:reset || messages[0]?.id>since+1}
+  }
+  room.open=(role,call=room.call(role))=>{
+    const link=createLink({role,call,stateDir:dir})
+    links.push(link)
+    link.start()
+    return link
   }
   t.after(()=>{
-    for(const l of links)l.stop()
-    for(const r of streams)r.destroy()
-    server.closeAllConnections();server.close()
+    for(const link of links)link.stop()
     rmSync(dir,{force:true,recursive:true})
   })
   return room

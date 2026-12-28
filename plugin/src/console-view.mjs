@@ -132,7 +132,6 @@ export function receiptTone(row) {
 export function receiptStatus(row) {
   if (row.conflictAt != null) return '设备回执冲突，请核对执行结果';
   if (cancellation(row) === 'cancelled-before-decision') return '任务已取消 · 本次申请未审批，无需处理';
-  if (cancellation(row) === 'cancelled-legacy') return '任务已取消，无需补批 · 旧记录无法确认是否授权，执行结果待核对';
   const {outcome, decision} = row;
   const timing = (row.receiptExpired ? '设备回执超时 · ' : row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '') +
     (row.lateAt != null ? '迟到回执 · ' : '');

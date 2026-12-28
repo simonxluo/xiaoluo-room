@@ -1,255 +1,140 @@
-import WebSocket from 'ws'
-import { randomUUID } from 'node:crypto'
-import {checkpoint,message,windowOfMessages,retryMs} from './session.js'
-import {meetingWindow} from './src/conversation/meeting-facts.mjs'
-import {request,backfill} from './legacy.js'
-import { readFileSync, lstatSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import {randomUUID} from 'node:crypto'
+import {setTimeout as delay} from 'node:timers/promises'
+import {checkpoint,message,page,replaced,retryMs} from './session.js'
+import {meetingProtocol as protocol,meetingWindow} from './src/conversation/meeting-facts.mjs'
+import {env} from './src/env.mjs'
 
-// No discovery scans or default destination. A configured endpoint is the only peer.
-export function endpoint(value) {
-  if (!value) return null
-  if (/^ssh:\/\/[a-zA-Z0-9][\w.-]{0,126}$/.test(value)) return value
-  const u = new URL(value)
-  // Loopback plain HTTP is the legacy SSE room on this same machine: no ssh, configured role.
-  if (u.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname) && !u.username && !u.password && !u.search && !u.hash && u.pathname === '/') return u.href
-  if (u.username || u.password || u.search || u.hash || u.pathname !== '/ws' ||
-      !(u.protocol === 'wss:' || (u.protocol === 'ws:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname)))) throw Error('Invalid room URL')
-  return u.href
-}
-function credential(path) {
-  if (!isAbsolute(path)) throw Error('Missing token file')
-  const info = lstatSync(path)
-  if (!info.isFile() || info.size > 514 || (process.platform !== 'win32' && ((info.mode & 0o077) || info.uid !== process.getuid()))) throw Error('Private file required')
-  const token = readFileSync(path,'utf8').trim()
-  if (!/^[!-~]{32,512}$/.test(token)) throw Error('Invalid token')
-  return token
-}
+const version=env.version
+const invalidPage=Error('invalid chat snapshot')
 
-const {version}=JSON.parse(readFileSync(new URL('./package.json',import.meta.url),'utf8'))
-export function createLink(config) {
-  let url=null, state='idle', nextRetry=null, active, retry, stopped=false, attempts=0
-  try { url=endpoint(config.url) } catch { state='offline' }
-  const local=url?.startsWith('http://'), legacy=!!(local||url?.startsWith('ssh://'))
-  const role=legacy && !local?'mac':(config.role??'mac')
-  if(url && !['server','mac',...(local?['server-lead']:[])].includes(role)){
-    state='offline';url=null
+// The configured bridge supplies the authenticated call. Neither authorship
+// nor transport credentials come from the panel or model.
+export function createLink({role,call,stateDir,onOnline}) {
+  if(!['mac','server'].includes(role) || typeof call!=='function')throw Error('invalid chat binding')
+  const saved=checkpoint(stateDir,role)
+  let {epoch,cursor}=saved.read()??{epoch:null,cursor:0}
+  let state='idle',problem=null,nextRetry=null,active,retry,stopped=false,attempts=0
+  let messages=[],revision=randomUUID(),generation=randomUUID(),gap=null
+  let persisted=!!epoch,saveTimer,pending=0
+  const listeners=new Set(),receipts=new Map()
+  // A local group notice references a readable ID. Either the ordered poll
+  // or the signed receipt may arrive first. Never notify on only one of them.
+  function afterReceipt(row,notify){
+    const publish=m=>{
+      if(m?.who!==role || m.nonce!==row.nonce || m.text!==row.text || m.t!==row.t)return
+      try{notify(m)}catch{/* The write already succeeded. */}
+    }
+    if(row.id<=cursor)return publish(messages.find(m=>m.id===row.id))
+    receipts.set(row.id,publish)
+    if(receipts.size>meetingWindow)receipts.delete(receipts.keys().next().value)
   }
-  const saved=checkpoint(config.stateDir,url,role)
-  let cursor=url?saved.read():0, persisted=false, dirty=false, saveTimer, gap=null, problem=null
-  let stableNonce=false
-  let protocol=legacy?'sse/1':'ws/1', messages=[], revision=randomUUID()
-  // Local continuity token, distinct from the UI revision. Never persist it
-  // across a process restart or reuse it for a rebuilt room.
-  let generation=randomUUID()
-  function reset(){
-    generation=randomUUID()
-    cursor=0;messages=[];gap='reset'
-  }
-  const pending=new Map()
-  // Observers fire only for live peer frames after the handshake: staged replay, history
-  // backfill and this device's own sends never notify, so a reconnect cannot wake anyone.
-  const listeners=new Set()
-  function onMessage(fn){ listeners.add(fn); return () => listeners.delete(fn) }
+  function onMessage(fn){listeners.add(fn);return ()=>listeners.delete(fn)}
   function status(known){
-    return {state,url:url||'',role,nextRetry,revision,generation,version,protocol,cursor,persisted,gap,problem,
+    return {state,role,nextRetry,revision,generation,version,protocol,cursor,persisted,gap,problem,
       ...(known===revision?{}:{messages:messages.slice()})}
   }
   function flush(){
     clearTimeout(saveTimer);saveTimer=null
-    if(dirty){ persisted=saved.write(cursor);dirty=!persisted }
-  }
-  function changed(){
-    revision=randomUUID();dirty=true
-    if(!saveTimer){ saveTimer=setTimeout(flush,300);saveTimer.unref() }
-  }
-  function accept(m) {
-    if(!legacy && m.who===role) pending.get(m.nonce)?.ack(m)
-    if(m.id<=cursor) return
-    if(cursor && m.id!==cursor+1) gap='missing'
-    else if(gap==='reset') gap=null
-    cursor=m.id;messages.push(m)
-    if(messages.length>meetingWindow) messages.shift()
-    if(gap==='missing' && messages.length===meetingWindow &&
-       cursor-messages[0].id===meetingWindow-1)gap=null
-    changed()
-    if(m.who!==role) for(const fn of listeners){ try{ fn(m) }catch{} }
-  }
-  function close(){
-    const old=active;active=null
-    clearTimeout(retry);retry=null;nextRetry=null
-    old?.dispose()
-    for(const {finish} of pending.values()) finish(false)
-    flush()
-  }
-  function connect(){
-    if(stopped || !url || active) return
-    clearTimeout(retry);retry=null;nextRetry=null;state='connecting';problem=null
-    let socket,proc,watchdog,stable,cancelBackfill,resolve,handshake=false
-    const stage=windowOfMessages()
-    const readyResult=new Promise(r=>{resolve=r})
-    // An invitation belongs to one live connection. The history generation,
-    // unlike this private identity, can survive a clean reconnect.
-    const ctx=active={connection:Symbol(),readyResult,dispose(){
-      clearTimeout(watchdog);clearTimeout(stable);cancelBackfill?.()
-      socket?.terminate();proc?.kill();resolve({ok:false})
-    }}
-    function fail(reason='network'){
-      if(active!==ctx)return
-      close();state='offline';problem=reason
-      const wait=reason==='network'?retryMs(attempts++):600000
-      nextRetry=Date.now()+wait
-      retry=setTimeout(connect,wait);retry.unref()
-    }
-    function watch(ms){
-      clearTimeout(watchdog);watchdog=setTimeout(()=>fail(),ms);watchdog.unref()
-    }
-    function replaced(rows) {
-      const cached=new Map(messages.map(m=>[m.id,m]))
-      return rows.some(m=>{
-        const old=cached.get(m.id)
-        return old && (old.t!==m.t || old.who!==m.who || old.text!==m.text || old.nonce!==m.nonce)
-      })
-    }
-    function commit(seq,history){
-      if(active!==ctx||state!=='connecting')return
-      if(seq<cursor || replaced(stage.list) || (history&&replaced(history.list)))reset()
-      const first=history?.first||stage.first
-      // Never splice cached rows from one room into an unrelated replay
-      // when the overlap has already been lost.
-      if(messages.length && first>cursor){
-        reset()
-        gap='missing'
-      }
-      const all=new Map()
-      for(const m of [...messages,...(history?.list||[]),...stage.list]) all.set(m.id,m)
-      if(stage.skipped || history?.skipped || (cursor && first>cursor+1) ||
-        (history?.last && stage.first>history.last+1) || (seq>cursor && !stage.last)) gap='missing'
-      messages=[...all.values()].sort((a,b)=>a.id-b.id).slice(-meetingWindow)
-      cursor=Math.max(seq,stage.last,history?.last||0)
-      stage.list.length=0
-      changed();flush()
-      state='online';watch(90000)
-      stable=setTimeout(()=>{attempts=0},30000);stable.unref()
-      resolve({ok:true})
-      if(config.onOnline) config.onOnline({version,protocol,role})
-    }
-    watch(22000)
-    if(legacy){
-      proc=request(url,'events')
-      proc.on('error',()=>fail()).on('close',()=>fail(proc.authFailed?'auth':'network'))
-      let buf=''
-      proc.stdout.setEncoding('utf8').on('data',chunk=>{
-        if(active!==ctx)return
-        const lines=(buf+chunk).split('\n');buf=lines.pop()
-        if(buf.length>131072)return fail()
-        for(const line of lines){
-          if(active!==ctx)return
-          if(line.startsWith(': ping') && state==='online') watch(90000)
-          if(!line.startsWith('data: ')) continue
-          try {
-            const frame=JSON.parse(line.slice(6))
-            if(frame.hello===true){
-              if(handshake) return fail()
-              handshake=true
-              stableNonce=frame.stableNonce===true
-              if(cursor && stage.first>cursor+(messages.length?0:1)){
-                watch(75000)
-                cancelBackfill=backfill(url,messages.length?cursor-1:cursor,(history,reason)=>{
-                  if(active!==ctx)return
-                  // A failed catch-up must not acknowledge a newer replay.
-                  if(!history?.first || history.last<stage.first-1)return fail(reason)
-                  commit(stage.last,history)
-                })
-              } else commit(stage.last)
-            }else{
-              const m=message(frame,true)
-              if(!m){gap='missing';continue}
-              if(state==='connecting'){stage.add(m);if(!handshake)watch(22000)}
-              else {watch(90000);accept(m)}
-            }
-          }catch{return fail()}
-        }
-      })
-      return
-    }
-    try{
-      const token=credential(config.tokenFile)
-      // Include a single overlap on reconnect to detect reused sequence IDs.
-      const since=Math.max(0,cursor-(messages.length?1:meetingWindow))
-      socket=new WebSocket(url+'?since='+since,{
-        headers:{Authorization:'Bearer '+token,'X-Room-Protocol':'2','X-Room-Window':String(meetingWindow)},
-        handshakeTimeout:12000,maxPayload:65536,perMessageDeflate:false,followRedirects:false
-      })
-      ctx.socket=socket
-      socket.on('unexpected-response',(_req,res)=>{
-        res.resume();fail([401,403].includes(res.statusCode)?'auth':'network')
-      })
-      socket.on('error',()=>fail()).on('close',()=>fail()).on('ping',()=>{
-        if(active===ctx&&state==='online')watch(90000)
-      })
-      socket.on('message',data=>{
-        if(active!==ctx)return
-        try{
-          const frame=JSON.parse(data.toString())
-          if(frame.type==='ready' && !handshake && Number.isSafeInteger(frame.seq) && frame.seq>=0){
-            handshake=true
-            if(frame.role!==undefined && frame.role!==role) return fail('identity')
-            if(frame.protocol!==undefined && (frame.protocol!==2 || frame.role!==role))return fail('protocol')
-            protocol=frame.protocol===2?'ws/2':'ws/1'
-            if(stage.last>frame.seq) return fail('protocol')
-            // Even when a cold snapshot includes the tail, a lower sequence
-            // means the old since may have hidden the start of a rebuilt room.
-            if((frame.seq<cursor || replaced(stage.list)) && since>0){
-              reset();changed();return fail()
-            }
-            commit(frame.seq)
-          }else if(frame.type==='message'){
-            const m=message(frame)
-            if(!m)return fail('protocol')
-            if(handshake){accept(m);watch(90000)}
-            else if(m.id>stage.last){stage.add(m);watch(22000)}
-          }else fail()
-        }catch{fail()}
-      })
-    }catch{fail('config')}
+    if(epoch && !persisted)persisted=saved.write(epoch,cursor)
   }
 
-  function probe(){
-    if(!url || stopped)return Promise.resolve({ok:false})
-    if(state==='online')return Promise.resolve({ok:true})
-    if(!active){
-      if(problem && problem!=='network' && nextRetry>Date.now())return Promise.resolve({ok:false})
-      connect()
+  // Every new connection starts with a bounded snapshot. Only a contiguous
+  // increment on the same live connection is allowed to wake a participant.
+  function commit(data,initial){
+    const restart=!!epoch && (data?.epoch!==epoch || data.cursor<cursor)
+    const packet=page(data,initial||restart?0:cursor)
+    if(!packet)throw invalidPage
+    const {rows}=packet
+    const reset=restart || replaced(messages,rows)
+    const changed=initial || reset || packet.cursor!==cursor
+    if(!changed)return false
+    const added=rows.filter(m=>m.id>cursor)
+    const missing=rows.some((m,i)=>i>0 && m.id!==rows[i-1].id+1) ||
+      (cursor>0 && added.length>0 && added[0].id>cursor+1) ||
+      (packet.gap && (!initial || rows.length<meetingWindow))
+    const live=!initial && !reset && !missing
+    if(reset || missing)generation=randomUUID()
+    messages=live?messages.concat(added).slice(-meetingWindow):rows
+    gap=reset?'reset':missing?'missing':null
+    if(epoch!==packet.epoch || cursor!==packet.cursor)persisted=false
+    epoch=packet.epoch;cursor=packet.cursor
+    revision=randomUUID()
+    if(initial)flush()
+    else if(!saveTimer){saveTimer=setTimeout(flush,300);saveTimer.unref()}
+    if(!live)receipts.clear()
+    else for(const m of added){
+      const publish=receipts.get(m.id)
+      if(publish){receipts.delete(m.id);publish(m)}
+      if(m.who===role)continue
+      for(const fn of listeners){try{fn(m)}catch{/* A failed observer cannot replay the batch. */}}
     }
-    return active?.readyResult||Promise.resolve({ok:false})
+    return true
+  }
+
+  function close(){
+    const old=active;active=null
+    receipts.clear()
+    clearTimeout(retry);retry=null;nextRetry=null
+    old?.controller.abort()
+    old?.ready.resolve({ok:false})
+    flush()
+  }
+  async function poll(ctx){
+    const {signal}=ctx.controller
+    for(let initial=true;active===ctx;initial=false){
+      const request=initial?{op:'chatPoll',since:0,wait:false}:{op:'chatPoll',since:cursor,epoch}
+      const start=performance.now()
+      const data=await call(request,signal)
+      if(active!==ctx)return
+      const changed=commit(data,initial)
+      if(initial){
+        state='online'
+        ctx.ready.resolve({ok:true})
+        onOnline?.({version,protocol,role})
+      }else{
+        attempts=0
+        // A bridge replacing a poll can return early. Avoid a tight idle loop.
+        const remaining=env.timing.firstPollMs-(performance.now()-start)
+        if(!changed && remaining>0)await delay(remaining,undefined,{signal,ref:false})
+      }
+    }
+  }
+  function connect(){
+    if(stopped || active)return
+    clearTimeout(retry);retry=null;nextRetry=null;state='connecting';problem=null
+    const ctx=active={connection:Symbol(),controller:new AbortController(),ready:Promise.withResolvers()}
+    void poll(ctx).catch(error=>{
+      if(active!==ctx)return
+      close();state='offline'
+      problem=error===invalidPage?'protocol':[401,403].includes(error?.status)?'auth':'network'
+      const wait=retryMs(attempts++)
+      nextRetry=Date.now()+wait
+      retry=setTimeout(connect,wait);retry.unref()
+    })
+  }
+  async function probe(){
+    if(stopped)return {ok:false}
+    if(state==='online')return {ok:true}
+    connect()
+    return active.ready.promise
   }
   async function send(text,onConfirmed){
-    if(state!=='online'||typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>8192||
-       (legacy&&text.trim().length>4000)||pending.size>=4) return {ok:false}
-    text=text.trim()
-    return new Promise(resolve=>{
-      const nonce=randomUUID(), ctx=active
-      let child
-      const finish=(ok,m)=>{
-        if(!pending.delete(nonce))return
-        clearTimeout(timer);child?.kill();resolve({ok})
-        if(ok && m)onConfirmed?.(m)
-      }
-      const timer=setTimeout(()=>finish(false),15000)
-      pending.set(nonce,{finish,ack:m=>finish(m.text===text,m)})
-      try{
-        if(legacy){
-          child=request(url,'messages',JSON.stringify({who:role,text,...(stableNonce?{nonce}:{})}))
-          let buf=''
-          child.stdout.setEncoding('utf8').on('data',d=>{if(buf.length<65536)buf+=d})
-          child.on('error',()=>finish(false)).on('close',code=>{
-            try{const m=message(JSON.parse(buf));finish(ctx===active&&code===0&&m?.who===role&&m.text===text,m)}
-            catch{finish(false)}
-          })
-        }else ctx.socket.send(JSON.stringify({type:'send',nonce,text}),err=>{if(err)finish(false)})
-      }catch{finish(false)}
-    })
+    if(state!=='online' || typeof text!=='string' || !text.trim() ||
+        Buffer.byteLength(text)>8192 || pending>=4)return {ok:false}
+    const ctx=active,round=generation,nonce=randomUUID(),before=cursor
+    const signal=AbortSignal.any([ctx.controller.signal,AbortSignal.timeout(15000)])
+    pending++
+    try{
+      text=text.trim()
+      // Never retry an ambiguous send. Display comes from the ordered poll,
+      // while the sender's receipt must match this exact authenticated write.
+      const row=message(await call({op:'chatSend',nonce,text},signal))
+      if(signal.aborted || ctx!==active || round!==generation || row?.who!==role ||
+          row.id<=before || row.nonce!==nonce || row.text!==text)return {ok:false}
+      if(onConfirmed)afterReceipt(row,onConfirmed)
+      return {ok:true}
+    }catch{return {ok:false}}
+    finally{pending--}
   }
   return {status,probe,send,onMessage,get connection(){return active?.connection},
     start(){if(!retry)connect()},stop(){stopped=true;close();state='idle'}}

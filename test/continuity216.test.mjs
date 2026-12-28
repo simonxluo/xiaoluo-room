@@ -14,11 +14,9 @@ const finish=JSON.stringify({op:'finish',text:'两端核对完成'});
 const handoff=JSON.stringify({op:'handoff',text:summary});
 const progress=JSON.stringify({op:'progress',text:'后台作业运行中'});
 
-test('terminal operations are versioned and uncertainty belongs to the adapter',()=>{
+test('terminal operations use one vocabulary and uncertainty belongs to the adapter',()=>{
   for(const op of ['handoff','finish','uncertain','needs_input','needs_approval','failed','progress','claim',null,'toString']){
-    const old=['finish','handoff','uncertain'].includes(op);
-    const modern=old || ['needs_input','needs_approval','failed'].includes(op);
-    assert.equal(isTerminal(op,false),old);
+    const modern=['finish','handoff','uncertain','needs_input','needs_approval','failed'].includes(op);
     assert.equal(isTerminal(op),modern);
     assert.equal(isModelResult(op),modern && op!=='uncertain');
   }
@@ -38,7 +36,7 @@ test('a corrupt historical result cannot imply success or erase a known receipt'
   }
   assert.deepEqual(readResult('{"text":" 原始记录 "}'),{text:' 原始记录 '});
   assert.match(policySummary({reason:'scoped',routine:true}),/私聊.*不自动继承 Full Access.*常规读取/);
-  assert.match(receiptStatus({outcome:'unconfirmed',closure:'cancelled-legacy'}),/无需补批.*待核对/);
+  assert.match(receiptStatus({outcome:'unconfirmed'}),/设备未确认结果.*核对执行结果/);
 });
 
 test('only bounded single-line observations may cross the relay',()=>{

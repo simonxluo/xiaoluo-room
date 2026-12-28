@@ -4,6 +4,7 @@ import {mkdtempSync,readFileSync,mkdirSync,writeFileSync,rmSync,realpathSync} fr
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Config} from '../index.js'
+import {hasMeetingTransport,meetingTransport} from '../src/conversation/meeting-transport.mjs'
 import {startRuntime,bindServer,receiverConfig} from '../runtime.js'
 import {workerVersion} from '../src/protocol.mjs'
 import {checkRelease,releaseFrom,indexUrl,packageName,repository} from '../src/release.mjs'
@@ -19,6 +20,10 @@ test('one install, one version, no device side effects by default',async()=>{
   assert.equal(manifest.repository.directory,'plugin')
   assert.equal(Config({}).execution,'meeting')
   assert.equal(Config({}).groupWake,false)
+  assert.equal(Config({}).role,'mac')
+  assert.equal(Config({}).notifyOwner,false)
+  for(const key of ['url','tokenFile','alertEndpoint'])assert.ok(!Object.hasOwn(Config.dict,key))
+  assert.throws(()=>Config({role:'guest'}))
   startRuntime({},Config({}))
   assert.throws(()=>startRuntime({},Config({execution:'server'})))
   let names
@@ -64,13 +69,19 @@ test('scheduler requires a ready local bridge and detaches before shutdown',asyn
   await assert.rejects(bindServer(ctx,{options:()=>({ready:()=>false})}))
   await bindServer(ctx,{
     options:()=>({principal:()=> 'test',ready:()=>true,db:':memory:',send:async()=>{},server:async()=>{}}),
-    attach:({room,command})=>{
+    attach:({room,command,handleChat})=>{
+      assert.equal(handleChat,undefined)
       assert.equal(typeof command,'function')
       assert.equal(room.state().online,false)
       return ()=>{assert.equal(room.state().online,false);detached=true}
     }
   })
-  await stop()
+  try {
+    const snapshot=await meetingTransport('server')({op:'chatPoll',since:0,wait:false})
+    assert.deepEqual(snapshot.messages,[])
+    startRuntime({inject:(_,fn)=>fn({get:()=>assert.fail('should reuse host')})},Config({execution:'server',role:'server'}))
+  } finally {await stop()}
+  assert.equal(hasMeetingTransport('server'),false)
   assert.equal(detached,true)
 })
 

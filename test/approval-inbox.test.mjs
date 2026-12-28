@@ -6,12 +6,27 @@ import {approvalHub} from '../src/server/approval-hub.mjs';
 import {host} from '../src/host.mjs';
 import {feishu} from '../src/feishu.mjs';
 import {envelope} from '../src/auth.mjs';
+import {hello,protocol,receiverApprovals} from '../src/protocol.mjs';
+import {defaults} from '../src/room-config.mjs';
 import {Queue} from '../src/persistence/queue.mjs';
 
 const token=()=>randomUUID().replaceAll('-','');
 const open=deadline=>({kind:'open',key:token(),deadline,tool:'read',args:'{"file":"private.md"}'});
 const tick=()=>new Promise(r=>setImmediate(r));
-function fixture(t,version='2.3.1'){
+async function signedClaim(call,id,approvalMode){
+  const poll=await call({op:'poll',text:hello('host',true)});
+  assert.equal(poll.protocol,protocol);
+  assert.equal(poll.approvalCapabilities,1);
+  assert.equal(poll.job.id,id);
+  const ref={id,step:poll.job.step};
+  const claim=await call({...ref,op:'claim',capabilities:receiverApprovals('host',approvalMode)});
+  assert.equal(claim.state,'running');
+  assert.equal(claim.stepPolicy.job,id);
+  assert.match(claim.approvalLease,/^[a-f0-9]{32}$/);
+  return {claim,exchange:request=>call({...ref,op:'approval',lease:claim.approvalLease,request}),
+    submit:op=>call({...ref,op,text:'private note'})};
+}
+function fixture(t){
   const {publicKey,privateKey}=generateKeyPairSync('ed25519');
   const sent=[];
   let ready=true;
@@ -22,21 +37,18 @@ function fixture(t,version='2.3.1'){
   t.after(()=>room.close());
   room.owner({op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')});
   const {id}=room.create({id:'first',target:'mac',goal:'private task',minutes:60});
-  const call=data=>room.device(envelope(privateKey,{protocol:3,...data}));
-  return {room,sent,id,offline:()=>{ready=false},async claim(){
-    await call({op:'poll',text:'xl3/'+version+'/host/ready'});
-    const ref={id,step:0};
-    const claim=await call({op:'claim',...ref});
-    return {claim,exchange:request=>call({...ref,op:'approval',lease:claim.approvalLease,request}),
-      submit:op=>call({...ref,op,text:'private note'})};
-  }};
+  const call=data=>room.device(envelope(privateKey,{protocol,...data}));
+  return {room,sent,id,offline:()=>{ready=false},claim:mode=>signedClaim(call,id,mode)};
 }
 
 test('signed claim, safe direct reminder, isolated view, history and device binding after handoff',async t=>{
   const {room,sent,claim,offline,id}=fixture(t);
   const {claim:offer,exchange,submit}=await claim();
-  assert.equal(offer.approvalWindowMs,900000);
-  const request=open(Date.now()+900000);
+  assert.equal(offer.approvalWindowMs,defaults.approvalMinutes*60000);
+  assert.equal(offer.approvalBudgetMs,offer.approvalWindowMs*defaults.waitWindows);
+  assert.equal(offer.reviewPolicy,1);
+  assert.equal(offer.stepPolicy.routine,true);
+  const request=open(Date.now()+offer.approvalWindowMs);
   await exchange(request);await exchange(request);await tick();
   assert.equal(sent.length,1);
   assert.match(sent[0].content.text,/北京时间 .*\nhttps:\/\/example.org\/panel\/\?page=approvals$/);
@@ -63,7 +75,7 @@ test('signed claim, safe direct reminder, isolated view, history and device bind
 });
 
 test('owner cancellation of a hidden signed Mac request has one non-actionable receipt in both views',async t=>{
-  const {room,claim,id}=fixture(t,'2.5.0');
+  const {room,claim,id}=fixture(t);
   const {exchange}=await claim();
   const request={...open(Date.now()+60000),tool:null,args:null};
   await exchange(request);
@@ -76,13 +88,18 @@ test('owner cancellation of a hidden signed Mac request has one non-actionable r
   await assert.rejects(exchange({kind:'poll',key:request.key}));
 });
 
-test('old Mac cannot extend its budget, paused text is not an approval',async t=>{
-  const {room,claim,id}=fixture(t,'2.3.0');
+test('signed Mac cannot extend the owner window, paused text is not an approval',async t=>{
+  const {room,claim,id}=fixture(t);
+  room.owner({id:randomUUID(),op:'configureRoom',step:0,check:true,value:{approvalMinutes:30,waitWindows:2}});
   const {claim:offer,exchange,submit}=await claim();
-  assert.equal(offer.approvalWindowMs,undefined);
-  await assert.rejects(exchange(open(Date.now()+900000)));
-  const r=open(Date.now()+300000);
-  await exchange(r);await exchange({kind:'end',key:r.key,outcome:'rejected'});
+  assert.equal(offer.approvalWindowMs,30*60000);
+  assert.equal(offer.approvalBudgetMs,60*60000);
+  await assert.rejects(exchange(open(Date.now()+offer.approvalBudgetMs)));
+  assert.deepEqual(room.approvalState().approvals,[]);
+  const r=open(Date.now()+offer.approvalWindowMs+30000);
+  const reply=await exchange(r);
+  assert.ok(reply.deadline<r.deadline && reply.deadline<=Date.now()+offer.approvalWindowMs);
+  await exchange({kind:'end',key:r.key,outcome:'rejected'});
   await submit('needs_approval');
   const s=room.approvalState();
   assert.deepEqual(s.approvals,[]);
@@ -92,18 +109,17 @@ test('old Mac cannot extend its budget, paused text is not an approval',async t=
   assert.deepEqual(room.approvalState().blockedApprovals,[]);
 });
 
-test('old receipt migration, end before sweep, and safe history across restart',t=>{
+test('unattributed receipts, end before sweep, and safe history across restart',t=>{
   let now=Date.now();
   const q=new Queue(':memory:',()=>now);
   t.after(()=>q.close());
   const job=q.create({id:token(),target:'mac',goal:'test'});
   q.transition('mac',{op:'claim',id:job.id,step:0});
-  q.db.exec('CREATE TABLE approval_log(key TEXT PRIMARY KEY,job TEXT,step INTEGER,started INTEGER,opened INTEGER,ended INTEGER,outcome TEXT,finished INTEGER)');
-  q.run('INSERT INTO approval_log VALUES(?,?,?,?,?,?,?,?)',token(),job.id,0,now-300000,now-299937,now,'rejected',null);
+  q.run('INSERT INTO approval_log(key,job,step,started,opened,ended,outcome,finished) VALUES(?,?,?,?,?,?,?,?)',token(),job.id,0,now-300000,now-299937,now,'rejected',null);
   const opts={ready:()=>true};
   const hub=approvalHub(q,opts);
   const [legacy]=hub.history().approvalHistory;
-  assert.equal(legacy.nearDeadline,true);assert.equal(legacy.expired,false);assert.equal(legacy.target,'mac');
+  assert.equal(legacy.nearDeadline,false);assert.equal(legacy.expired,false);assert.equal(legacy.target,null);
   assert.equal(legacy.reminder,'unknown');
   const ch=hub.start(job);
   const r=open(now+20000);
@@ -164,7 +180,7 @@ const accessCommand=({device,revision},mode)=>({id:randomUUID(),op:'configureAcc
   value:{mode,device,confirm:mode==='full'?'grant-future-mac-approvals':'change-mode'}});
 
 test('approval mode is owner-only, versioned and bound to the paired device',async t=>{
-  const {room,claim}=fixture(t,'2.8.0');
+  const {room,claim}=fixture(t);
   const prior=room.approvalState().access;
   assert.equal(prior.mode,'auto');
   const full=accessCommand(prior,'full');
@@ -175,13 +191,18 @@ test('approval mode is owner-only, versioned and bound to the paired device',asy
   room.owner(accessCommand(prior,'ask'));
   assert.throws(()=>room.owner(full));
   assert.equal(room.approvalState().access.mode,'ask');
-  assert.equal((await claim()).claim.reviewPolicy,undefined);
+  const {claim:offer}=await claim('tiered');
+  assert.equal(offer.reviewPolicy,undefined);
+  assert.equal(offer.stepPolicy.mode,'ask');
+  assert.equal(offer.stepPolicy.routine,false);
 });
 
 test('Full Access excludes existing jobs and existing callbacks on switch',async t=>{
-  const {room,claim}=fixture(t,'2.8.0');
+  const {room,claim}=fixture(t);
   room.owner(accessCommand(room.approvalState().access,'full'));
-  const {exchange}=await claim();
+  const {exchange,claim:offer}=await claim();
+  assert.equal(offer.stepPolicy.reason,'before-mode');
+  assert.equal(offer.stepPolicy.grant,null);
   const r=open(Date.now()+60000);
   assert.equal((await exchange(r)).choice,null);
   assert.equal(room.approvalState().taskGrants.length,0);
@@ -189,14 +210,17 @@ test('Full Access excludes existing jobs and existing callbacks on switch',async
   assert.equal((await exchange({kind:'poll',key:r.key})).choice,null);
 });
 
-test('2.5 Mac can receive an explicit task grant without a new receiver or scope marker',async t=>{
-  const {room,id,claim}=fixture(t,'2.5.0');
-  const {exchange}=await claim();
+test('strict Mac requires an explicit step grant and its receipt before automatic replies',async t=>{
+  const {room,id,claim}=fixture(t);
+  const {exchange,claim:offer}=await claim('strict');
+  assert.equal(offer.stepPolicy.routine,false);
+  assert.equal(offer.reviewPolicy,undefined);
   const r=open(Date.now()+60000);
   await exchange(r);
   const item=room.approvalState().approvals[0];
   assert.equal(item.stepGoal,'private task');
   assert.equal(item.taskGoal,undefined);
+  assert.throws(()=>room.owner({id:randomUUID(),op:'decide',step:0,check:true,value:{job:id,key:r.key,choice:'allow-task'}}));
   room.owner({id:randomUUID(),op:'decide',step:0,check:true,value:{job:id,key:r.key,choice:'allow-step'}});
   assert.equal((await exchange({kind:'poll',key:r.key})).choice,'allowed-once');
   const shell={...open(Date.now()+60000),tool:'bash',args:'{"command":"pwd"}'};
@@ -220,15 +244,15 @@ test('Full Access survives restart for same owner and pair, stops on downgrade o
   const pair={op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')};
   room.owner(pair);
   const command=accessCommand(room.approvalState().access,'full');
-  const call=data=>room.device(envelope(privateKey,{protocol:3,...data}));
+  const call=data=>room.device(envelope(privateKey,{protocol,...data}));
   await assert.rejects(call(command));
   room.owner(command);room.close();room=make();
   assert.equal(room.approvalState().access.mode,'full');
   await delay(10);
   const {id}=room.create({id:randomUUID(),target:'mac',goal:'【逐项审批】text cannot set policy'});
-  await call({op:'poll',text:'xl3/2.5.0/host/ready'});
-  const {approvalLease:lease}=await call({op:'claim',id,step:0});
-  const exchange=request=>call({op:'approval',id,step:0,lease,request});
+  const {claim,exchange}=await signedClaim(call,id);
+  assert.equal(claim.stepPolicy.grant,'full');
+  assert.equal(claim.stepPolicy.active,true);
   const req={...open(Date.now()+60000),tool:'job_kill',args:'{"job_id":"demo"}'};
   assert.equal((await exchange(req)).choice,'allowed-once');
   await exchange({kind:'end',key:req.key,outcome:'allowed-once'});

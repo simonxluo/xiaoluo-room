@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {approvalPhase, groupReceipts, jobSection, macCapacity, mayExtend, supportsMacPool} from '../src/console-view.mjs';
-import {capabilities, poolCapable} from '../src/protocol.mjs';
+import {capabilities, hello, poolCapable, protocol, workerVersion} from '../src/protocol.mjs';
 
 test('group the recent window by full job, step and target, preserving server order', () => {
   const a = {job:'a'.repeat(32), step:0, target:'mac', outcome:'allowed-once', decision:'auto'};
@@ -22,24 +22,28 @@ test('group the recent window by full job, step and target, preserving server or
   assert.deepEqual(groupReceipts(), {groups:[], unmatched:[]});
 });
 
-test('browser capability matches host protocol for valid advertisements', () => {
-  for (const version of ['1.9.0', '2.3.1', '2.5.0', '2.6.0', '2.10.0', '2.100.9', '3.6.0']) {
+test('browser and Host limit pooling to supported Host advertisements', () => {
+  for (const [version,supported] of [['1.9.0',false],['2.15.99',false],['2.16.0',true],
+    [workerVersion,true],['2.100.9',true],['3.16.0',false]]) {
     for (const mode of ['host', 'headless', 'local']) {
       for (const ready of ['waiting', 'ready']) {
-        const worker = capabilities('xl3/'+version+'/'+mode+'/'+ready);
+        const worker = capabilities('xl'+protocol+'/'+version+'/'+mode+'/'+ready);
         assert.ok(worker);
+        assert.equal(poolCapable(worker), supported && mode==='host');
         assert.equal(supportsMacPool(worker), poolCapable(worker));
       }
     }
   }
-  for (const worker of [null, {protocol:2}, {protocol:4, mode:'host', version:'2.6.0'}]) {
+  for (const worker of [null, {protocol:2, mode:'host', version:workerVersion},
+    {protocol:protocol+1, mode:'host', version:workerVersion}]) {
+    assert.equal(poolCapable(worker), false);
     assert.equal(supportsMacPool(worker), poolCapable(worker));
   }
 });
 
 test('saved capacity, effective limit, connection and dispatch review are independent', () => {
   const values = {macWorkers:2};
-  const worker = capabilities('xl3/2.6.0/host/ready');
+  const worker = capabilities(hello('host',true));
   const room = {paired:true, online:true, worker, values};
   for (const macWorkers of [1,2,3,4]) {
     const view = macCapacity({...room, values:{macWorkers}});
@@ -47,11 +51,14 @@ test('saved capacity, effective limit, connection and dispatch review are indepe
     assert.equal(view.limit, macWorkers);
     assert.equal(view.running, null);
   }
-  for (const receiver of ['2.5.0/host', '2.6.0/local', '2.10.0/headless']) {
-    const view = macCapacity({...room, worker:capabilities('xl3/'+receiver+'/ready'), dispatch:{mac:{status:'ready'}}});
+  for (const mode of ['local','headless']) {
+    const view = macCapacity({...room, worker:capabilities(hello(mode,true)), dispatch:{mac:{status:'ready'}}});
     assert.equal(view.saved, 2);
     assert.equal(view.limit, 1);
   }
+  const unknown = macCapacity({...room,worker:{...worker,version:'2.15.99'}});
+  assert.equal(unknown.limit, null);
+  assert.equal(unknown.connection, 'unknown');
   const absent = macCapacity({values, online:false, paired:false});
   assert.equal(absent.connection, 'unpaired');
   assert.equal(absent.limit, null);

@@ -1,4 +1,4 @@
-name: Room compatibility
+name: Room verification
 on:
   push:
     branches: [main]
@@ -18,10 +18,6 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.25.x'
-          cache-dependency-path: relay/go.sum
       - run: bash scripts/check-room.sh
   bundle:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -40,7 +36,7 @@ jobs:
         run: |
           git archive --format=tar.gz -o room-plugin.tar.gz HEAD:plugin -- \
             LICENSE README.md client.js cordis.patch.yml icon.svg index.js rate.js \
-            link.js legacy.js session.js runtime.js update-room.mjs src locale/en.json locale/zh.json package.json package-lock.json
+            link.js session.js runtime.js update-room.mjs src locale/en.json locale/zh.json package.json package-lock.json
       - name: Package paired worker separately
         run: |
           mkdir -p dist/xiaoluo-room/scripts

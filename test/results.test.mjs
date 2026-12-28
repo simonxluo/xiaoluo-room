@@ -291,13 +291,13 @@ test('known non-delivery survives closing and restart and expires with the task'
   assert.equal(again.one('SELECT COUNT(*) AS n FROM delivery_failures').n,0);
 });
 
-test('legacy done projections omit receipts, explicit missing receipts stay uncertain',t=>{
+test('delivery requires a recorded receipt even for a completed job',t=>{
   const {q,id,step,row}=start(t);
   q.submit('mac',{id,step,op:'finish',text:'done'});
   q.reserveDelivery();q.settle(id,'private-receipt-id');
   assert.equal(row().delivery,'sent');
   assert.equal(Object.hasOwn(row(),'receipt'),false);
-  assert.equal(resultState({state:'done',result:q.get(id).result}).delivery,'sent');
+  assert.equal(resultState({state:'done',result:q.get(id).result}).delivery,'unknown');
   q.run('UPDATE jobs SET receipt=NULL WHERE id=?',id);
   assert.equal(row().deliveryUnknown,true);
   assert.equal(q.reserveDelivery(),undefined);

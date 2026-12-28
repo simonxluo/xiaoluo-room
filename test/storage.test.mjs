@@ -8,10 +8,12 @@ import {createPrivateKey,randomBytes} from 'node:crypto';
 import {backup,DatabaseSync} from 'node:sqlite';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Queue,hash} from '../src/persistence/queue.mjs';
+import {embeddedChat} from '../src/server/chat.mjs';
 import {enroll,witness,track,quarantine,inspectStorage} from '../src/persistence/storage.mjs';
 import {host} from '../src/host.mjs';
 import {once,init} from '../src/mac.mjs';
 import {envelope} from '../src/auth.mjs';
+import {hello} from '../src/protocol.mjs';
 import {flushReports} from '../src/worker/reports.mjs';
 import {progressBuffer} from '../src/worker/progress.mjs';
 import {name} from '../src/files.mjs';
@@ -122,6 +124,9 @@ test('MySQL commits records and cursor together, handles dropped COMMIT reply an
   t.after(()=>c.end());
   await setup(c);
   q.create({id,target:'mac',goal:'test'});
+  const chat=embeddedChat(q,()=>true);
+  t.after(()=>chat.close());
+  const message=await chat.handle({op:'chatSend',text:'同步聊天',nonce:'meeting-test'});
   const commit=c.commit.bind(c);
   c.commit=async()=>{await commit();throw Error('ambiguous');};
   await assert.rejects(sync(q,q.guard,c),/ambiguous/);
@@ -134,6 +139,8 @@ test('MySQL commits records and cursor together, handles dropped COMMIT reply an
   await sync(q,q.guard,c);
   const [[row]]=await c.execute("SELECT payload FROM room_history WHERE kind='jobs' AND source=?",[q.guard.source]);
   assert.equal(row.payload.state,'ready');
+  const [[stored]]=await c.execute("SELECT payload FROM room_history WHERE kind='room_chat' AND source=?",[q.guard.source]);
+  assert.deepEqual(stored.payload,{id:message.id,who:'server',text:message.text,time:message.t,nonce:message.nonce});
   await c.execute('UPDATE room_cursor SET seq=0 WHERE source=?',[q.guard.source]);
   await assert.rejects(sync(q,q.guard,c),/rollback/);
 });
@@ -242,9 +249,9 @@ test('a Mac tombstone blocks a stale offer before claim',async t=>{
 test('restoring only history cannot reuse a previously exported sequence',async t=>{
   const {dir,q,guard}=await env(t);
   const old=join(dir,'old-history');
-  q.run("INSERT INTO room_chat(who,text,time) VALUES ('mac','one',1)");
+  q.run("INSERT INTO room_chat(who,text,time,nonce) VALUES ('mac','one',1,'message-1')");
   await backup(q.db,old);
-  q.run("INSERT INTO room_chat(who,text,time) VALUES ('mac','two',2)");
+  q.run("INSERT INTO room_chat(who,text,time,nonce) VALUES ('mac','two',2,'message-2')");
   q.tx(()=>q.guard.beforeSync());
   const copy=new Queue(old);
   assert.throws(()=>witness(copy,guard),/rollback/);
@@ -253,7 +260,7 @@ test('restoring only history cannot reuse a previously exported sequence',async 
 test('cancel between long polls is returned on the next contact',async t=>{
   const {room,call}=await pilot(t);
   const j=room.create({id:'cancel',target:'mac',goal:'stop'});
-  const text='xl3/2.11.3/host/ready';
+  const text=hello('host',true);
   await call({op:'poll',text});
   await call({protocol:3,op:'claim',id:j.id,step:0,fileV1:1});
   room.owner({op:'cancel',value:j.id,step:0});
@@ -299,30 +306,25 @@ test('upload retry does not block text, 403 resolves only through terminal proto
   gate.resolve();await busy;assert.equal(sent[1],id);
   assert.ok((await readdir(dir)).some(x=>x.endsWith('.review')));
 });
-test('embedded chat commits before SSE, deduplicates stable nonces and replays across restart',async t=>{
-  const {createServer}=await import('node:http');
-  const {embeddedChat}=await import('../src/server/chat.mjs');
+test('chat commits once to the storage feed and keeps its epoch and nonce across restart',async t=>{
   const {q,db}=await env(t);
   let chat=embeddedChat(q,()=>true);
-  const server=createServer((req,res)=>chat.handle(req,res,'mac'));
-  await new Promise(done=>server.listen(0,'127.0.0.1',done));
-  const url='http://127.0.0.1:'+server.address().port;
-  t.after(()=>{chat.close();server.closeAllConnections();server.close();});
-  const post=async text=>fetch(url+'/messages',{method:'POST',body:JSON.stringify({text,who:'mac',nonce:'stable-1'})});
-  const first=await (await post('hello')).json();
+  const post=text=>chat.handle({op:'chatSend',text,nonce:'stable-1'});
+  const first=await post('hello');
+  const snapshot=await chat.handle({op:'chatPoll',since:0,wait:false});
   assert.equal(first.id,1);
-  assert.equal((await (await post('hello')).json()).id,first.id);
-  assert.equal((await post('conflict')).status,400);
+  assert.deepEqual(snapshot.messages,[first]);
+  assert.deepEqual(await post('hello'),first);
+  await assert.rejects(post('conflict'),/conflict/);
   chat.close();q.close();
   const copy=new Queue(db);t.after(()=>copy.close());
   chat=embeddedChat(copy,()=>true);
-  const list=await (await fetch(url+'/messages?since=0')).json();
-  assert.deepEqual(list,[first]);
-  const r=await fetch(url+'/events');
-  const reader=r.body.getReader();
-  const event=Buffer.from((await reader.read()).value).toString();
-  assert.match(event,/hello/);assert.match(event,/"hello":true/);
-  await reader.cancel();
+  t.after(()=>chat.close());
+  assert.deepEqual(await chat.handle({op:'chatPoll',since:0,wait:false}),snapshot);
+  assert.deepEqual(await post('hello'),first);
+  const rows=copy.db.prepare("SELECT payload FROM room_changes WHERE kind='room_chat'").all();
+  assert.equal(rows.length,1);
+  assert.deepEqual(JSON.parse(rows[0].payload),{id:first.id,who:'server',text:'hello',time:first.t,nonce:first.nonce});
 });
 test('multiple processes share the lock; archive cannot hold sync or freeze a valid generation',async t=>{
   const {q,guard,media,db}=await env(t);
@@ -434,7 +436,7 @@ test('real HTTP adapter accepts signed file checks only on a running negotiated 
   await new Promise(done=>server.listen(0,'127.0.0.1',done));
   t.after(()=>{server.closeAllConnections();server.close();});
   const j=room.create({id:'probe-http',diagnostic:true,goal:'连接检查',target:'mac'});
-  await call({op:'poll',text:'xl3/2.11.3/host/ready'});
+  await call({op:'poll',text:hello('host',true)});
   await call({protocol:3,op:'claim',id:j.id,step:0,fileV1:1});
   const req={method:'POST',headers:{'x-room-envelope':Buffer.from(envelope(key,{op:'probe',id:j.id,step:0})).toString('base64url')}};
   const url='http://127.0.0.1:'+server.address().port+'/file';

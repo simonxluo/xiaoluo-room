@@ -1,5 +1,6 @@
 import {bindingOf} from './domain/binding.mjs';
 import {embeddedChat} from './server/chat.mjs';
+import {provideMeetingTransport} from './conversation/meeting-transport.mjs';
 import {track,witness} from './persistence/storage.mjs';
 import {fileHost,fileRoute} from './server/file-host.mjs';
 import {resolve} from 'node:path';
@@ -76,11 +77,11 @@ export function host({ origin, protectWrites=false, storage, ownerReview=false, 
     }});
   }});
   if(storage)track(q);
-  const chat=storage?.chat ? embeddedChat(q,ready) : null;
+  const chat=embeddedChat(q,ready);
   const roots=id=>q.files?.local(id)?storage.media:root;
   const versions=updates(q,catalog(releaseRoot),()=>receiver.current());
   const shared={q,origin,ready,options,prefs,settings,access,approvals,versions,signal};
-  const receiver=deviceService({...shared,readFacts:data=>facts.remote(data)??{available:false},storage,root,send,waitMs,ownerReview});
+  const receiver=deviceService({...shared,chat,readFacts:data=>facts.remote(data)??{available:false},storage,root,send,waitMs,ownerReview});
   q.macRelay=()=>receiver.features().relay;
   const delivery=deliveryService({q,matches,signal,options,roots,pace,link,send,split:storage?.splitDelivery});
   const scheduler=schedulerService({q,signal,ready,options,prefs,approvals,approvalStandby,
@@ -88,17 +89,18 @@ export function host({ origin, protectWrites=false, storage, ownerReview=false, 
   const owner=ownerService({...shared,receiver,capacity,roots,pace,storage});
   const facts=factsService({q,ready,origin,receiver,owner});
   const detach=origin?provideServerFacts(facts.local):null;
+  const disconnect=provideMeetingTransport('server',chat.handle);
   function signal() {
     receiver.wake();
     scheduler.signal();
   }
   signal();
   return {
-    ...owner,contact:receiver.online,device:receiver.device,options,chat:chat?.handle,
+    ...owner,contact:receiver.online,device:receiver.device,options,chat:chat.handle,
     file:(raw,stream)=>q.files.exchange(raw,stream),
     handleFile:q.files ? (req,res)=>fileRoute({file:q.files.exchange},req,res) : undefined,
     close() {
-      detach?.(); scheduler.close(); receiver.close(); chat?.close(); approvals.close(); q.close();
+      disconnect(); detach?.(); scheduler.close(); receiver.close(); chat.close(); approvals.close(); q.close();
     }
   };
 }

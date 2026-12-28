@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {meeting} from '../index.js'
-import {mkdtempSync} from 'node:fs'
+import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {host} from '../../src/host.mjs'
@@ -9,12 +9,13 @@ import {envelope} from '../../src/auth.mjs'
 import {generateKeyPairSync} from 'node:crypto'
 test('60 per rolling hour, exactly one signed owner alert, survives restart',async t=>{
  const root=mkdtempSync(join(tmpdir(),'xl-rate-')), sent=[],messages=[]
+ t.after(()=>rmSync(root,{recursive:true,force:true}))
  const h=host({root,db:join(root,'db'),principal:()=> 'test',send:async m=>{messages.push(m);return 'receipt'},waitMs:0})
  t.after(()=>h.close())
  const {privateKey,publicKey}=generateKeyPairSync('ed25519');h.owner({op:'pair',value:publicKey.export({type:'spki',format:'der'}).toString('base64url')})
  const call=data=>h.device(envelope(privateKey,data))
- let now=Date.now();const alert=async at=>(await call({op:'room_limit',at})).notified
- const make=()=>meeting({status:()=>({state:'online',messages:[]}),send:async text=>{sent.push(text);return {ok:true}}},()=>now,join(root,'rate.json'),alert)
+ let now=Date.now();const alert=at=>notify(at,call)
+ const make=()=>meeting({status:()=>({state:'online',role:'mac',protocol:'room/1',generation:'one',cursor:0,messages:[]}),send:async text=>{sent.push(text);return {ok:true}}},()=>now,join(root,'rate.json'),alert)
  let m=make();const send=text=>m.execute({action:'send',text})
  for(let i=0;i<60;i++) assert.ok((await send('test'+i)).ok)
  m=make();m.setWaking(true);assert.equal((await send('61')).reason,'hourlyLimit');assert.equal(m.reserveWake(),undefined)
@@ -25,14 +26,14 @@ test('60 per rolling hour, exactly one signed owner alert, survives restart',asy
  now+=3300000;assert.ok((await send('new')).ok);m.allow(false);assert.equal(make().status().manual,true)
 })
 
-import {subscribe} from '../rate.js'
+import {subscribe,notify} from '../rate.js'
 import {randomUUID} from 'node:crypto'
 import {once} from '../../src/mac.mjs'
 test('live owner settings reach the correct role, signed acknowledgement and local pause survive',async t=>{
   let now=Date.now()
-  const link={status:()=>({state:'online',messages:[],cursor:0}),send:async()=>({ok:true})}
-  const server=meeting(link,()=>now),mac=meeting(link,()=>now)
-  for (const [role,room] of [['server-lead',server],['mac',mac]])t.after(subscribe(role,room))
+  const link={status:()=>({state:'online',role:'mac',protocol:'room/1',generation:'one',cursor:0,messages:[]}),send:async()=>({ok:true})}
+  const server=meeting({...link,status:()=>({...link.status(),role:'server'})},()=>now),mac=meeting(link,()=>now)
+  for (const [role,room] of [['server',server],['mac',mac]])t.after(subscribe(role,room))
   const h=host({db:':memory:',principal:()=> 'test',send:async()=>true,waitMs:0})
   t.after(()=>h.close())
   const {privateKey,publicKey}=generateKeyPairSync('ed25519')
@@ -60,7 +61,7 @@ test('live owner settings reach the correct role, signed acknowledgement and loc
 })
 
 test('a local rate notice never claims a Feishu attempt',async()=>{
-  const link={status:()=>({state:'online',messages:[],cursor:0}),send:async()=>({ok:true})}
+  const link={status:()=>({state:'online',role:'mac',protocol:'room/1',generation:'one',cursor:0,messages:[]}),send:async()=>({ok:true})}
   for(const [alert,expected] of [
     [undefined,'local'],[async()=>false,'unconfirmed'],[async()=>true,'sent'],
     [async()=>'suppressed','suppressed'],[async()=>{throw Error('setup')},'alertUnavailable']

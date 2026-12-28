@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
-import {hello,receiverApprovals} from '../src/protocol.mjs';
+import {hello,protocol,receiverApprovals} from '../src/protocol.mjs';
 import {once} from '../src/mac.mjs';
 import {instruction} from '../src/agent.mjs';
 
@@ -26,7 +26,7 @@ function fixture(t,options={}){
       value:{device,mode,confirm:mode==='full'?'grant-future-mac-approvals':'change-mode'}});
   };
   const poll=(text=hello('host',true))=>call({op:'poll',text});
-  const claim=(id,capabilities)=>call({op:'claim',protocol:3,id,step:0,capabilities});
+  const claim=(id,capabilities)=>call({op:'claim',protocol,id,step:0,capabilities});
   return {state,create,call,set,poll,claim,room};
 }
 async function tmp(t){
@@ -59,34 +59,43 @@ test('idle receiver reports local policy once per negotiated change, never sets 
   assert.equal(f.state().worker.approvalCapabilities.policy,'none');
 });
 
-test('new receiver omits extensions against legacy host and still reports its result',async t=>{
-  const id=key(),ops=[];
+test('an idle tiered report cannot enable routine approvals on a claim without capabilities',async t=>{
+  const f=fixture(t);
+  await once({call:f.call,approvalMode:'tiered'});
+  const {id}=f.create();
+  const ops=[];
   const call=async data=>{
     ops.push(data.op);
     assert.ok(!Object.hasOwn(data,'capabilities'));
-    if (data.op==='poll')return {protocol:3,job:{id,step:0,target:'mac',goal:'test',expires:Date.now()+600000}};
-    if (data.op==='claim')return {protocol:3,state:'running',approvalVersion:1,approvalLease:key(),reviewPolicy:1};
-    return {protocol:3,state:'ready'};
+    const reply=await f.call(data);
+    if(data.op==='poll'){
+      assert.equal(reply.job.id,id);
+      assert.equal(reply.reportedPolicy,'tiered');
+      delete reply.approvalCapabilities;
+    }
+    return reply;
   };
   await once({...await tmp(t),call,ask:async job=>{
     assert.equal(job.stepPolicy,undefined);
-    assert.equal(job.reviewPolicy,1);
+    assert.equal(job.reviewPolicy,undefined);
+    assert.equal(f.state().stepPolicies[0].routine,false);
     return {op:'finish',text:'ok'};
   }});
   assert.ok(ops.includes('finish'));
+  assert.deepEqual(f.state().stepPolicies,[]);
 });
 
-test('2.5 and 2.9 keep their original claims without inventing a local tiered confirmation',async t=>{
-  for(const version of ['2.5.0','2.9.0']){
-    const f=fixture(t);
-    const {id}=f.create();
-    assert.equal((await f.poll('xl3/'+version+'/host/ready')).approvalCapabilities,undefined);
-    const response=await f.claim(id);
-    assert.equal(response.stepPolicy,undefined);
-    assert.equal(response.reviewPolicy,version==='2.9.0'?1:undefined);
-    assert.equal(f.state().worker.approvalCapabilities,undefined);
-    assert.equal(f.state().stepPolicies[0].routine,version==='2.9.0'?null:false);
-  }
+test('a rejected poll cannot establish approval capabilities or a step policy',async t=>{
+  const f=fixture(t),{id}=f.create();
+  const capabilities=receiverApprovals('host','tiered');
+  await assert.rejects(f.poll('xl'+protocol+'/2.15.99/host/ready'),/unsupported receiver/);
+  await assert.rejects(f.call({op:'approvalCapabilities',protocol,capabilities}));
+  await assert.rejects(f.claim(id,capabilities),/receiver must poll/);
+  assert.equal(f.state().worker,null);
+  assert.deepEqual(f.state().stepPolicies,[]);
+  assert.deepEqual(f.state().taskGrants,[]);
+  assert.equal((await f.poll()).job.id,id);
+  assert.equal((await f.claim(id,capabilities)).reviewPolicy,1);
 });
 
 test('invalid capability reports leave the job claimable and do not alter access',async t=>{
@@ -95,7 +104,7 @@ test('invalid capability reports leave the job claimable and do not alter access
   const caps=receiverApprovals('host','tiered');
   for(const extra of [{mode:'full'},{policy:'full'},{maxPending:10},{maxTotal:24},{detailsBytes:0}]){
     await assert.rejects(f.claim(id,{...caps,...extra}));
-    await assert.rejects(f.call({op:'approvalCapabilities',protocol:3,capabilities:{...caps,...extra}}));
+    await assert.rejects(f.call({op:'approvalCapabilities',protocol,capabilities:{...caps,...extra}}));
     assert.equal(f.state().access.mode,'auto');
     assert.deepEqual(f.state().stepPolicies,[]);
   }
@@ -138,7 +147,7 @@ test('earlier task stays outside Full Access and live step changes are visible',
     const {id}=f.create();
     await f.poll();
     const {approvalLease:lease}=await f.claim(id,caps);
-    const exchange=request=>f.call({id,step:0,lease,op:'approval',protocol:3,request});
+    const exchange=request=>f.call({id,step:0,lease,op:'approval',protocol,request});
     const grant=f.state().taskGrants[0];
     assert.equal(grant.scope,'full');
     if(scenario==='changed')f.set('ask');
@@ -168,7 +177,7 @@ test('only acknowledged system protection isolates a refusal under Full Access',
     const {id}=f.create();
     await f.poll();
     const {approvalLease:lease}=await f.claim(id,receiverApprovals('host','tiered'));
-    const send=request=>f.call({id,step:0,lease,op:'approval',protocol:3,request});
+    const send=request=>f.call({id,step:0,lease,op:'approval',protocol,request});
     const open=opts=>send({kind:'open',key:key(),deadline:Date.now()+60000,tool:'job_list',args:'{}',...opts});
     const r=await open(reason?{reason,tool:null,args:null}:{});
     assert.equal(r.choice,reason?'rejected':'allowed-once');
@@ -193,7 +202,7 @@ test('protected and large requests require individual review even with Full Acce
   await f.poll();
   const claim=await f.claim(id,receiverApprovals('host','tiered'));
   assert.equal(claim.ownerReview,1);
-  const send=request=>f.call({op:'approval',id,step:0,protocol:3,lease:claim.approvalLease,request});
+  const send=request=>f.call({op:'approval',id,step:0,protocol,lease:claim.approvalLease,request});
   const decide=(k,choice)=>f.room.owner({op:'decide',id:key(),check:true,step:0,value:{job:id,key:k,choice}});
   for(const reason of ['protected','oversize']){
     const k=key(),open={kind:'open',key:k,deadline:Date.now()+40000,tool:null,args:null,
@@ -222,7 +231,7 @@ test('locally verified private requests require a new Full Access job and stop a
     const {id}=f.create();
     await f.poll();
     const {approvalLease:lease}=await f.claim(id,receiverApprovals('host','tiered'));
-    const send=request=>f.call({op:'approval',id,step:0,protocol:3,lease,request});
+    const send=request=>f.call({op:'approval',id,step:0,protocol,lease,request});
     const request={kind:'open',key:key(),deadline:Date.now()+40000,tool:null,args:null,
       reason:'oversize',review:'write',bytes:100000,verified:true};
     const answer=await send(request);

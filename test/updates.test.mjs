@@ -1,3 +1,4 @@
+import {env} from '../src/env.mjs'
 import {approvalHub} from '../src/server/approval-hub.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -109,4 +110,23 @@ test('device channel is signed, cannot approve via chat, no false online from ma
   assert.equal(room.preferences().versions.manager,version)
   assert.throws(()=>room.owner({op:'installUpdate',check:true}))
   assert.equal(room.preferences().versions.canUpdate,false)
+})
+
+test('a late signed install result gets a fresh readiness window and survives a delayed poll',t=>{
+  const {u,req,w,tick,send}=setup(t)
+  u.exchange(check);u.request(req)
+  send('claim',{sha256:release.sha256})
+  tick(env.timing.installMs+1)
+  const ready={...w,version}
+  u.observe(ready)
+  assert.equal(u.info().request.state,'unknown')
+  send('result',{result:'verified'})
+  assert.equal(u.info().request.state,'checking')
+  tick(env.timing.managerFreshMs+1)
+  assert.equal(u.info().request.state,'unknown')
+  for(const wrong of [w,{...ready,mode:'local'},{...ready,executorReady:false}])u.observe(wrong)
+  assert.equal(u.info().request.state,'unknown')
+  u.observe(ready)
+  assert.equal(u.info().request.state,'verified')
+  assert.equal(u.locked(),false)
 })

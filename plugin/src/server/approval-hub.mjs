@@ -6,8 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hash, requireThat } from '../utils.mjs';
 import {valid} from '../room-config.mjs';
-import {approvalWindow,extendedApprovalWindow,detailLimit,partSize,displayable} from '../domain/approval-payload.mjs';
-export {approvalWindow,extendedApprovalWindow,detailLimit,partSize,displayable};
+import {approvalWindow,detailLimit,partSize,displayable} from '../domain/approval-payload.mjs';
+export {approvalWindow,detailLimit,partSize,displayable};
 
 const token = s=>typeof s==='string' && /^[a-f0-9]{32}$/.test(s);
 const exact = (obj,keys)=>obj && typeof obj==='object' && !Array.isArray(obj) &&
@@ -27,7 +27,7 @@ function receipt(r) {
   const expired=receiptExpired || r.ended_by==='timeout' ||
     r.deadline!==null && r.ended>=r.deadline && ['rejected','unconfirmed'].includes(outcome);
   const nearDeadline=!expired && outcome==='rejected' &&
-    Math.abs(r.ended-(r.deadline??(r.opened+approvalWindow)))<=2000;
+    r.deadline!=null && Math.abs(r.ended-r.deadline)<=2000;
   const result={outcome,decision,expired,nearDeadline};
   if (r.audit) {
     result.audit={...JSON.parse(r.audit),entry:r.slot};
@@ -41,10 +41,7 @@ function receipt(r) {
     secondOutcome:r.second_outcome,outcome:'unconfirmed'};
   if (outcome==='unconfirmed' && decision===null && !expired && r.job_state==='cancelled' &&
       r.job_step===r.step && r.job_target===r.target && r.opened<=r.job_updated && r.job_updated<=r.ended) {
-    // Legacy hosts also left decision NULL for an explicit one-shot choice.
-    // Do not infer that no one approved it, even if the times line up.
     if (r.ended_by==='cancelled') result.closure='cancelled-before-decision';
-    else if (r.ended_by===null) result.closure='cancelled-legacy';
   }
   return result;
 }
@@ -351,7 +348,7 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
   }
   function start(job,windowMs=approvalWindow,reserve=0,tiered=false,policy=null) {
     const {target,id,step,expires}=job;
-    requireThat(reserve===0 ? windowMs===approvalWindow || (target==='mac' && windowMs===extendedApprovalWindow) :
+    requireThat(reserve===0 ? windowMs===approvalWindow :
       valid('approvalMinutes',windowMs/60000) && valid('waitWindows',reserve/windowMs));
     stop(lanes.get(id));
     const lane={id,step,target,goal:job.goal,base:expires,expires:expires+reserve,reserve,windowMs,started:q.now(),pending:new Map(),uploads:new Map(),retired:new Map(),tiered:tiered===true&&target==='mac',lease:randomUUID().replaceAll('-','')};
@@ -361,7 +358,7 @@ export function approvalHub(q,{notify,ready,retryMs,ownerReview=false,automation
     lane.reason=policy?.reason??null;
     // An owner opt-in never promotes a queued or running job retroactively.
     if (target==='mac' && policy?.mode==='full' && policy.device &&
-        policy.since>0 && (policy.eligible===true || job.created>policy.since) && job.goal) {
+        policy.since>0 && policy.eligible===true && job.goal) {
       lane.automatic=Number.isSafeInteger(automationSince) && automationSince>0 && job.created>automationSince;
       lane.grant={scope:'full',key:randomUUID().replaceAll('-',''),active:true,confirmed:0};
     }

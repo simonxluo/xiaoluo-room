@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomUUID} from 'node:crypto';
 import {host} from '../src/host.mjs';
 import {envelope} from '../src/auth.mjs';
+import {hello,protocol} from '../src/protocol.mjs';
 import {macCapacity} from '../src/console-view.mjs';
 
 test('console capacity tracks the signed receiver, quick lane and a live reduction in ordinary slots',async t=>{
@@ -10,17 +11,17 @@ test('console capacity tracks the signed receiver, quick lane and a live reducti
   t.after(()=>room.close());
   const {publicKey,privateKey}=generateKeyPairSync('ed25519');
   const call=data=>room.device(envelope(privateKey,data));
-  const poll=(version='2.6.0')=>call({op:'poll',text:'xl3/'+version+'/host/ready'});
-  const claim=job=>call({protocol:3,id:job.id,step:job.step,op:'claim'});
+  const poll=(mode='host')=>call({op:'poll',text:hello(mode,true)});
+  const claim=job=>call({protocol,id:job.id,step:job.step,op:'claim'});
   const create=(quick=false)=>room.create({id:randomUUID(),target:'mac',goal:'example',quick});
   const read=()=>macCapacity(room.state());
   assert.equal(read().connection,'unpaired');
   room.owner({op:'pair',value:publicKey.export({format:'der',type:'spki'}).toString('base64url')});
   assert.equal(read().connection,'offline');
   const first=create(),second=create();
-  await poll('2.5.0');
+  assert.equal((await poll('local')).job.id,first.id);
   await claim(first);
-  assert.equal((await poll('2.5.0')).job,null);
+  assert.equal((await poll('local')).job,null);
   assert.equal(room.state().dispatch.mac.limit,undefined);
   assert.deepEqual([read().saved,read().limit,read().running],[2,1,1]);
   assert.equal(macCapacity(room.preferences()).limit,1);

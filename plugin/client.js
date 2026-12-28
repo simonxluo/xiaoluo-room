@@ -9,32 +9,32 @@ window.__ModuleLoader__.load({
     const labels = {
       zh: {
         details:'连接详情', help:'协作指令', latest:'回到最新',
-        build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'连接需检查，身份或凭据不匹配。',
+        build: '版本 / 协议', gap: '检测到历史缺口或编号重置，请核对记录。', cursor: '最近编号', volatile: '断点尚未保存', issue:'请检查本机接收器或服务端的运行状态及配对。',
         grant:'恢复助手', revoke:'暂停助手', budget:'近一小时已用', alert:'发言超限，自动暂停至 ', last:'最近超限：',sent:'飞书已受理',pending:'飞书发送中',unconfirmed:'飞书未确认',
         local:'仅本机提示，未配置飞书提醒',suppressed:'已限频，未重复提醒',alertUnavailable:'提醒配置不可用，未发送',
         policy:'点名提醒未开启。', invitations:'点名提醒已开启。',groups:'接收群消息。',disabled:'房间设置已暂停助手。',pause:'达到上限后暂停', unit:'分钟',
         queue:'聊天室只用于会议。请在飞书私聊小罗查询接单情况。', statusHelp:'查任务进度', resourcesHelp:'查设备能力',
-        meetingError:'未确认会议授权，请检查本端剩余次数。',legacyOver:'旧房间最多支持 4000 个字符。',
+        meetingError:'未确认会议授权，请检查本端剩余次数。',
         title: '小罗的房间', open: '打开小罗的房间', room: '房间', loading: '读取中…', idle: '未连接',
         online: '聊天室已连接', offline: '聊天室已断开', connecting: '聊天室连接中…', retry: '下次重连', unknown: '状态不可用',
-        address: '地址', role: '身份', unset: '未设置', setup: '在 DSH 插件设置中修改连接信息。',
-        probe: '检查聊天室', probing: '探测中…', success: '聊天室连接正常', failed: '探测失败，请检查连接设置。',
+        transport: '通信通道', paired: '已配对的 Mac 接收器', embedded: '本机服务端', role: '身份', unset: '未设置',
+        probe: '检查聊天室', probing: '探测中…', success: '聊天室连接正常', failed: '探测失败，请检查本机接收器或服务端。',
         messages: '消息记录', empty: '还没有消息', placeholder: '给房间发消息', waiting: '连接后可发送',
         send: '发送', sending: '发送中…', over: '消息不能超过 8192 字节。',
         error: '未确认发送结果，请先查看消息记录。', unavailable: '暂时读不到房间状态，正在重试。',
       },
       en: {
         details:'Connection details', help:'Commands', latest:'Jump to latest',
-        build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check connection, role and credentials.',
+        build: 'Version / protocol', gap: 'History gap or reset detected. Check the log.',cursor:'Last ID',volatile:'Checkpoint not saved', issue:'Check the local receiver or server and pairing.',
         grant:'Resume assistant', revoke:'Pause assistant', budget:'Last hour',alert:'Paused until ',last:'Last limit: ',sent:'Feishu accepted',pending:'Feishu pending',unconfirmed:'Feishu unconfirmed',
         local:'Local notice only. Feishu alerts are not configured.',suppressed:'Duplicate alert suppressed',alertUnavailable:'Alert configuration unavailable. No alert sent.',
         policy:'Mentions off.', invitations:'Mentions on.',groups:'Group notifications on.',disabled:'Assistant paused by room settings.',pause:'Pause on excess',unit:'min',
         queue:'This room is for meetings. Message Xiaoluo privately in Feishu to check jobs.', statusHelp:'Job status', resourcesHelp:'Device capabilities',
-        meetingError:'Meeting change unconfirmed. Check the remaining replies.',legacyOver:'Legacy rooms accept 4,000 characters.',
+        meetingError:'Meeting change unconfirmed. Check the remaining replies.',
         title: 'Xiaoluo’s room', open: 'Open Xiaoluo’s room', room: 'Room', loading: 'Loading…', idle: 'Not connected',
         online: 'Chat connected', offline: 'Chat offline', connecting: 'Connecting chat…', retry: 'Next retry', unknown: 'Unavailable',
-        address: 'Address', role: 'Identity', unset: 'Not set', setup: 'Edit the connection in DSH plugin settings.',
-        probe: 'Check chat', probing: 'Testing…', success: 'Chat connected', failed: 'Test failed. Check connection settings.',
+        transport: 'Connection', paired: 'Paired Mac receiver', embedded: 'Embedded server', role: 'Identity', unset: 'Not set',
+        probe: 'Check chat', probing: 'Testing…', success: 'Chat connected', failed: 'Test failed. Check the local receiver or server.',
         messages: 'Messages', empty: 'No messages yet', placeholder: 'Message the room', waiting: 'Connect to send messages',
         send: 'Send', sending: 'Sending…', over: 'Messages must be at most 8192 bytes.',
         error: 'Delivery unconfirmed. Check messages before retrying.', unavailable: 'Could not read room status. Retrying…',
@@ -96,15 +96,6 @@ window.__ModuleLoader__.load({
       @media(max-width:600px),(pointer:coarse){.xlr textarea{font-size:16px}.xlr button{min-height:36px}.xlr summary{min-height:32px}}
       .xlr progress {width:100%;height:3px;accent-color:var(--accent)}
     `
-    // Never render credentials, query parameters, fragments or arbitrary URL paths.
-    function address(raw) {
-      try {
-        const u = new URL(raw)
-        if (['ssh:', 'wss:', 'ws:', 'http:'].includes(u.protocol) && u.host) {
-          return `${u.protocol}//${u.host}${u.pathname === '/ws' ? '/ws' : ''}`
-        }
-      } catch { /* not configured */ }
-    }
     function clock(t) {
       const date = new Date(t)
       return date.toDateString() === new Date().toDateString()
@@ -183,8 +174,7 @@ window.__ModuleLoader__.load({
           const online = data?.state === 'online' && !stale
           const wakeEnabled = online && data?.waking && !data.manual && !data.pausedUntil
           const text = draft.trim()
-          const tooLong=data?.protocol==='sse/1' && text.length>4000
-          const over = tooLong || text.length > 8192 || (text.length > 2730 && encoder.encode(text).length > 8192)
+          const over = text.length > 8192 || (text.length > 2730 && encoder.encode(text).length > 8192)
           const canSend = online && text && !over && !busy
           async function run(method) {
             if (active.current || (method === 'send' && !canSend)) return
@@ -207,7 +197,7 @@ window.__ModuleLoader__.load({
           }
           const state = stale ? 'unknown' : data?.state || 'loading'
           return { data, stale, state, online, wakeEnabled, busy, notice, run, pinned,
-            draft, setDraft, tooLong, over, canSend }
+            draft, setDraft, over, canSend }
         }
 
         function Status({ data, stale, state, online, wakeEnabled, busy, notice, run }) {
@@ -223,13 +213,13 @@ window.__ModuleLoader__.load({
                     onClick: () => setExpanded(open => !open) }, t('details'), chevron()),
                   h('button', { type: 'button', disabled: !!busy, onClick: () => run('probe') }, t(busy === 'probe' ? 'probing' : 'probe')))),
               expanded && h('dl', { 'aria-label': t('details') },
-                fact('address', address(data?.url) || t('unset')),
+                fact('transport', data?.role ? t(data.role==='mac'?'paired':'embedded') : t('unset')),
                 fact('role', data?.role || t('unset')),
                 fact('build', [data?.version,data?.protocol].filter(Boolean).join(' / ') || '—'),
                 fact('cursor', data?.cursor ?? '—'),
                 data?.nextRetry && !stale ? fact('retry', clock(data.nextRetry)) : null),
               data?.gap && h('p',{role:'alert',className:'xlr-error'},t('gap')),
-              data?.problem && data.problem!=='network' && h('p',{role:'alert',className:'xlr-error'},t('issue')),
+              data?.problem && h('p',{role:'alert',className:'xlr-error'},t('issue')),
               online && data?.persisted===false && h('p',{role:'alert'},t('volatile')),
               h('div',{className:'xlr-row'},
                 h('small',{className:'xlr-meter'},t('budget'), ' ', h('b',null,(data?.used??0)+' / '+(data?.policy?.hourlyLimit??60))),
@@ -275,7 +265,7 @@ window.__ModuleLoader__.load({
                 h('p', { dir: 'auto' }, m.text))) : h('div', { className: 'xlr-empty' }, emptyLabel))]
         })
 
-        function Composer({ online, busy, notice, run, draft, setDraft, tooLong, over, canSend }) {
+        function Composer({ online, busy, notice, run, draft, setDraft, over, canSend }) {
           return h('footer', null,
               h('textarea', { rows: 2, value: draft, 'aria-label': t('placeholder'), placeholder: t(online ? 'placeholder' : 'waiting'),
                 onChange: e => setDraft(e.target.value), onKeyDown: e => {
@@ -285,7 +275,7 @@ window.__ModuleLoader__.load({
                 } }),
               h('div', { className: 'xlr-row' },
                 h('small', { role: 'status', className: over || notice === 'error' ? 'xlr-error' : '' },
-                  over ? t(tooLong?'legacyOver':'over') : notice === 'error' ? t('error') : online ? '⌘ / Ctrl + Enter' : t('waiting')),
+                  over ? t('over') : notice === 'error' ? t('error') : online ? '⌘ / Ctrl + Enter' : t('waiting')),
                 h('button', { type: 'button', className: 'xlr-send', disabled: !canSend, onClick: () => run('send') },
                   t(busy === 'send' ? 'sending' : 'send'))))
         }

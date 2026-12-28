@@ -11,7 +11,7 @@ import {bindingOf} from '../src/persistence/request-repository.mjs';
 import {Queue} from '../src/persistence/queue.mjs';
 
 const source={chat:'oc_one',session:'one',workspace:'/one'};
-const legacy='xl3/2.15.0/host/ready';
+const unsupported='xl'+protocol+'/2.15.99/host/ready';
 async function until(fn){
   for(let i=0;i<40&&!fn();i++)await tick();
   assert.ok(fn());
@@ -89,9 +89,11 @@ for(const start of ['mac','server']){
   });
 }
 
-test('neither old receivers nor claims without a contemporary policy can take a relay',async t=>{
+test('relay requires a supported Host poll and a policy on the signed claim',async t=>{
   const {enter,room,poll,claim,rpc,jobs}=await fixture(t);
-  await poll(legacy);
+  await poll(hello('local',true));
+  await assert.rejects(poll(unsupported),/unsupported receiver/);
+  assert.equal(room.relayEnabled(),false);
   enter();
   assert.equal(jobs().length,0);
   await poll();
@@ -99,12 +101,16 @@ test('neither old receivers nor claims without a contemporary policy can take a 
   assert.equal(jobs().length,0);
   enter(undefined,'om_new');
   const job=await poll();
-  assert.equal(await poll(legacy),null);
-  await assert.rejects(()=>claim(job));
-  await poll();
   const {id,step}=job;
-  await assert.rejects(()=>rpc({protocol,op:'claim',id,step}));
+  assert.equal(await poll(hello('local',true)),null);
+  await assert.rejects(poll(unsupported),/unsupported receiver/);
+  await assert.rejects(claim(job),/invalid approval capabilities/);
+  await assert.rejects(rpc({protocol,op:'claim',id,step,capabilities:receiverApprovals('local')}),/relay requires a capable Host/);
+  await poll();
+  await assert.rejects(()=>rpc({protocol,op:'claim',id,step}),/relay requires a capable Host/);
   await assert.rejects(()=>rpc({op:'claim',id,step}));
+  await assert.rejects(()=>rpc({op:'claim',id,step,capabilities:receiverApprovals('host')}));
+  await assert.rejects(()=>rpc({protocol:2,op:'claim',id,step,capabilities:receiverApprovals('host')}));
   assert.equal(jobs()[0].state,'queued');
   assert.equal((await claim(job)).state,'running');
   assert.equal(room.approvalState().access.mode,'full');

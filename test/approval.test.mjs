@@ -10,7 +10,7 @@ import {host} from '../src/host.mjs';
 import {once,init} from '../src/mac.mjs';
 import {dsh} from '../src/agent.mjs';
 import {describe} from '../src/control.mjs';
-import {hello} from '../src/protocol.mjs';
+import {hello,protocol,receiverApprovals} from '../src/protocol.mjs';
 import {approvalHub,displayable} from '../src/server/approval-hub.mjs';
 import {approvalsFor} from '../src/execution/approval-client.mjs';
 import {Queue} from '../src/persistence/queue.mjs';
@@ -92,14 +92,35 @@ test('owner decisions stay bound to simultaneous server and signed Mac sessions'
   assert.throws(()=>room.owner(decision(mac)));
 });
 
-test('old, headless and diagnostic claims never receive interactive leases',async t=>{
+test('unsupported receivers cannot subscribe or claim a queued approval session',async t=>{
   const {room,call}=await fixture(t);
-  for(const [n,text] of ['xl3/2.2.0/host/ready',hello('headless',true),hello('host',true)].entries()){
-    const {id}=room.create({id:'job-'+n,target:'mac',goal:n===2?'连接检查':'status',diagnostic:n===2});
-    await call({op:'poll',text});
-    const claim=await call({protocol:3,op:'claim',id,step:0});
+  const {id}=room.create({id:'queued',target:'mac',goal:'work'});
+  const claim={op:'claim',protocol,id,step:0,capabilities:receiverApprovals('host')};
+  for(const text of ['xl2/2.16.0/host/ready','xl3/2.2.0/host/ready','xl3/2.15.99/host/ready']){
+    await assert.rejects(call({op:'poll',text}),/unsupported receiver/);
+    await assert.rejects(call(claim),/receiver must poll before claim/);
+    assert.deepEqual(room.approvalState().stepPolicies,[]);
+  }
+  const poll=await call({op:'poll',text:hello('host',true)});
+  assert.equal(poll.job.id,id);
+  await assert.rejects(call({...claim,protocol:2}));
+  const current=await call(claim);
+  assert.equal(current.stepPolicy.routine,true);
+  assert.match(current.approvalLease,/^[a-f0-9]{32}$/);
+});
+
+test('headless and diagnostic claims never receive interactive leases',async t=>{
+  const {room,call}=await fixture(t);
+  for(const mode of ['headless','host']){
+    const diagnostic=mode==='host';
+    const {id}=room.create({id:'job-'+mode,target:'mac',goal:diagnostic?'连接检查':'status',diagnostic});
+    const poll=await call({op:'poll',text:hello(mode,true)});
+    assert.equal(poll.job.id,id);
+    const claim=await call({protocol,op:'claim',id,step:0,capabilities:receiverApprovals(mode)});
+    assert.equal(claim.state,'running');
     assert.equal(claim.approvalLease,undefined);
-    await assert.rejects(call({protocol:3,op:'approval',id,step:0,lease:token(),request:open()}));
+    assert.equal(claim.stepPolicy,undefined);
+    await assert.rejects(call({protocol,op:'approval',id,step:0,lease:token(),request:open()}));
     room.owner({op:'cancel',value:id,step:0});
   }
 });
@@ -108,9 +129,10 @@ test('immutable approval, duplicate transport, scope, cancellation, no owner dec
   const {room,call,sent}=await fixture(t);
   const {id}=room.create({id:'job',target:'mac',goal:'work'});
   await call({op:'poll',text:hello('host',true)});
-  const ref={protocol:3,id,step:0};
-  const {approvalLease:lease}=await call({...ref,op:'claim'});
+  const ref={protocol,id,step:0};
+  const {approvalLease:lease}=await call({...ref,op:'claim',capabilities:receiverApprovals('host')});
   const request=open(), data={...ref,op:'approval',lease,request};
+  await assert.rejects(call({...data,protocol:2}));
   await assert.rejects(call({...data,lease:token()}));
   await assert.rejects(call({...data,step:1}));
   await assert.rejects(call({...data,request:{...request,choice:'allowed-once'}}));
@@ -119,7 +141,7 @@ test('immutable approval, duplicate transport, scope, cancellation, no owner dec
   assert.deepEqual(await call(data),opened);
   await assert.rejects(call({...data,request:{...request,args:'{}'}}));
   const [a]=room.state().approvals;
-  await assert.rejects(call({...decision(a),protocol:3}));
+  await assert.rejects(call({...decision(a),protocol}));
   assert.equal(sent.length,1);
   room.owner(decision(a));
   room.owner({op:'cancel',value:id,step:0});
@@ -252,8 +274,8 @@ test('extended details are visible only after all signed parts and retry safely 
   const {room,call}=await fixture(t);
   const {id}=room.create({id:'long',target:'mac',goal:'long test'});
   await call({op:'poll',text:hello('host',true)});
-  const ref={protocol:3,id,step:0};
-  const {approvalLease:lease,approvalDetails}=await call({...ref,op:'claim'});
+  const ref={protocol,id,step:0};
+  const {approvalLease:lease,approvalDetails}=await call({...ref,op:'claim',capabilities:receiverApprovals('host')});
   assert.equal(approvalDetails,1);
   const requests=[],replies=[];
   let retried=false,opened=false;

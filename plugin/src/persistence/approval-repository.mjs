@@ -9,24 +9,8 @@ const receiptColumns=`a.job,a.step,a.target,a.opened,a.ended,a.outcome,a.deadlin
 
 // The queue owns the SQLite connection and transaction boundaries.
 export function approvalRepository(q,audit=false) {
-  q.db.exec(`CREATE TABLE IF NOT EXISTS approval_log (
-    key TEXT PRIMARY KEY, job TEXT NOT NULL, step INTEGER NOT NULL, started INTEGER NOT NULL,
-    opened INTEGER NOT NULL, ended INTEGER, outcome TEXT, finished INTEGER);
-    CREATE INDEX IF NOT EXISTS approvals_step ON approval_log(job,step,opened);
-    CREATE INDEX IF NOT EXISTS approvals_recent ON approval_log(ended);`);
-  // Nullable additions keep a rollback to an older host readable and writable.
+  // Only a live callback can authorize a choice. A restart ends unresolved waits.
   q.tx(()=>{
-    const names=new Set(q.db.prepare('PRAGMA table_info(approval_log)').all().map(c=>c.name));
-    for (const [name,type] of [['target','TEXT'],['deadline','INTEGER'],['reminder','TEXT'],['decision','TEXT'],
-      ['conflict_at','INTEGER'],['second_outcome','TEXT'],['ended_by','TEXT'],
-      ['grant_activated','INTEGER'],['receipt_deadline','INTEGER'],['late_at','INTEGER'],['late_outcome','TEXT'],
-      ['audit','TEXT'],['decided_at','INTEGER']])
-      if (!names.has(name)) q.db.exec('ALTER TABLE approval_log ADD COLUMN '+name+' '+type);
-    // Never infer an old device from the current owner of a transferred step.
-    q.run(`UPDATE approval_log SET target=(SELECT target FROM jobs WHERE id=job AND jobs.step=approval_log.step)
-      WHERE target IS NULL`);
-    // Recovery closes the step clock now, but a callback may have stopped
-    // pausing it earlier. Older rows can lack both deadlines.
     const now=q.now();
     q.run(`UPDATE approval_log SET
       ended=min(?,coalesce(receipt_deadline,deadline,?)),outcome='unconfirmed',

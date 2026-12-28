@@ -2,7 +2,8 @@ import {channel} from 'node:diagnostics_channel'
 import {safeText} from '../domain/privacy.mjs'
 import {env} from '../env.mjs'
 
-// WS/2 accepts exactly this window size. The in-memory display uses the same bound.
+// The chat snapshot and in-memory display share the same bound.
+export const meetingProtocol='room/1'
 export const meetingWindow=env.facts.meetingWindow
 const bus=channel('xiaoluo-room.meeting-facts.v1')
 const meta=({id,who,t})=>({id,who,t})
@@ -34,13 +35,13 @@ export function meetingGap({messages,cursor,gap}) {
 export function meetingFacts(role='server',{includeMessages=false,since,limit,id}={}) {
   const packet={role,includeMessages,since,limit,id,facts:null}
   bus.publish(packet)
-  return packet.facts
+  return packet.facts?.protocol===meetingProtocol && packet.facts.role===role ? packet.facts : null
 }
 
 export function exposeMeetingFacts(link) {
   const role=link.status().role
   function answer(packet) {
-    if(!packet || !(packet.role===role || packet.role==='server'&&role==='server-lead'))return
+    if(packet?.role!==role)return
     if(packet.facts || packet.ambiguous) {
       packet.ambiguous=true
       packet.facts=null

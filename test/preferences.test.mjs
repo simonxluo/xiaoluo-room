@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {envelope} from '../src/auth.mjs';
 import {host} from '../src/host.mjs';
+import {hello,protocol} from '../src/protocol.mjs';
 import {dsh} from '../src/agent.mjs';
 import {approvalClock} from '../src/execution/approval-clock.mjs';
 import {schema,defaults,valid} from '../src/server/preferences.mjs';
@@ -35,6 +36,7 @@ test('owner changes persist, validate atomically and reject stale, unsigned and 
       JSON.parse('{"__proto__":{"approvalMinutes":50}}')])assert.throws(()=>room.owner(edit(value)));
   assert.throws(()=>room.owner({...change,check:false}));
   await assert.rejects(call(change));
+  await assert.rejects(call({...change,protocol}));
   assert.equal(room.preferences().revision,0);
   room.owner(change);
   assert.throws(()=>room.owner(change));
@@ -47,18 +49,19 @@ test('owner changes persist, validate atomically and reject stale, unsigned and 
   assert.deepEqual(reopened.preferences().values,{...defaults,...change.value});
   assert.equal(reopened.state().jobs[0].id,job.id);
 });
-test('2.4 claims freeze owner policy and return unused wait time, even with overlapping approvals',async t=>{
+test('Host claims freeze owner policy and return unused wait time, even with overlapping approvals',async t=>{
   const start=Date.now();
   t.mock.timers.enable({apis:['Date'],now:start});
   const {room,call}=setup(t);
   room.owner(edit({approvalMinutes:45,waitWindows:2}));
   const job=room.create({id:'first',target:'mac',goal:'short',minutes:10});
-  const poll=await call({op:'poll',text:'xl3/2.4.0/host/ready'});
+  const poll=await call({op:'poll',text:hello('host',true)});
+  assert.equal(poll.job.id,job.id);
   assert.equal(poll.meeting.policy.hourlyLimit,60);
   assert.equal(room.preferences().meetingMac,false);
   await call({op:'meeting_ack',tag:poll.meeting.tag});
   assert.equal(room.preferences().meetingMac,true);
-  const ref={id:job.id,step:0,protocol:3};
+  const ref={id:job.id,step:0,protocol};
   const grant=await call({...ref,op:'claim'});
   assert.equal(grant.approvalWindowMs,45*60000);assert.equal(grant.approvalBudgetMs,90*60000);
   const exchange=request=>call({...ref,op:'approval',lease:grant.approvalLease,request});

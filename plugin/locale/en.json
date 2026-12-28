@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Xiaoluo Room",
-    "description": "Meetings, paired Mac execution, server scheduling, approvals and file delivery in one bundle. Defaults to meeting only. Execution requires local pairing or an authenticated server bridge."
+    "description": "The meeting panel uses the paired Mac receiver or embedded server in the same DSH process. Keep the default meeting mode if a receiver is already installed."
   }
 }

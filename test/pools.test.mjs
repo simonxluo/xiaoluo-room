@@ -9,7 +9,7 @@ import {once,init} from '../src/mac.mjs';
 import {envelope} from '../src/auth.mjs';
 import {flushReports} from '../src/worker/reports.mjs';
 import {command,placement} from '../src/control.mjs';
-import {workerVersion} from '../src/protocol.mjs';
+import {hello,protocol,workerVersion} from '../src/protocol.mjs';
 import {answer} from '../src/agent.mjs';
 
 async function until(fn) {
@@ -30,37 +30,66 @@ async function setup(t,opts={}) {
   room.owner({op:'pair',value:key.publicKey});
   const privateKey=await readFile(join(dir,'device.pem'));
   const call=data=>room.device(envelope(privateKey,data));
+  const poll=(mode='host',ready=true)=>call({op:'poll',text:hello(mode,ready)});
   const mac={call,state:dir,root:dir,output:dir,heartbeatMs:25};
   const create=(id,goal='test')=>room.create({id,goal,target:'mac'});
   const probe=(id,target='mac')=>room.owner({op:'probe',target,id});
   const jobs=()=>room.state().jobs;
-  return {room,mac,call,sent,create,probe,jobs};
+  return {room,mac,call,poll,sent,create,probe,jobs};
 }
-test('Mac first: a v3 receiver speaks only v2 fields until the host acknowledges v3',async t=>{
+test('the Mac requires the current protocol before claiming a probe or running a job',async t=>{
   const {mac,create,probe,call,jobs,sent}=await setup(t);
-  const legacy=async data=>{
-    assert.ok(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k)));
-    const r=await call({...data,...(data.op==='poll'||data.op==='status'?{text:undefined}:{})});
-    assert.ok(!r.protocol);
-    return r;
+  const rejectDowngrade=async()=>{
+    for(const version of [undefined,2]){
+      await assert.rejects(once({...mac,onReady:()=>assert.fail(),ask:()=>assert.fail(),call:async data=>{
+        assert.equal(data.op,'poll');
+        assert.equal(data.text,hello('host',true));
+        const reply=await call(data);
+        assert.ok(reply.job);
+        return {...reply,protocol:version};
+      }}),/unsupported Room protocol/);
+    }
   };
   probe('before');
-  await once({...mac,call:legacy});
+  await rejectDowngrade();
+  assert.equal(jobs()[0].state,'queued');
+  await once(mac);
   assert.ok(jobs()[0].text.includes(workerVersion));
-  create('legacy');
-  await once({...mac,call:legacy,ask:async()=>({op:'finish',text:'ok'})});
+  const job=create('work');
+  await rejectDowngrade();
+  assert.equal(jobs().find(j=>j.id===job.id).state,'queued');
+  await once({...mac,ask:async()=>({op:'finish',text:'ok'})});
   await until(()=>sent.length===1);
   assert.ok(jobs().every(j=>j.state==='done'));
 });
-test('new server accepts a legacy receiver, never advertises nonexistent probe support',async t=>{
-  const {call,create,room}=await setup(t);
-  const {id}=create('legacy');
-  const {job}=await call({op:'poll'});
-  assert.equal(job.id,id);
-  await call({op:'claim',id,step:0});
-  assert.equal(room.state().worker.protocol,2);
-  assert.deepEqual(await call({op:'status',id,step:0}),{active:true});
-  await call({op:'finish',id,step:0,text:'ok'});
+test('signed requests cannot skip negotiation or downgrade an active step',async t=>{
+  const {call,poll,create,room,jobs,sent}=await setup(t);
+  const {id,step}=create('work');
+  const ref={id,step,protocol};
+  for(const text of [undefined,[hello('host',true)],'xl2/'+workerVersion+'/host/ready','xl'+protocol+'/2.15.99/host/ready']){
+    await assert.rejects(call({op:'poll',text}),/unsupported receiver/);
+    await assert.rejects(call({op:'status',id,step,text}),/unsupported receiver/);
+  }
+  await assert.rejects(call({op:'poll',protocol:2,text:hello('host',true)}));
+  await assert.rejects(call({...ref,op:'claim'}),/receiver must poll/);
+  assert.equal(room.state().online,false);
+  assert.equal((await poll()).job.id,id);
+  assert.equal(room.state().worker.protocol,protocol);
+  for(const wire of [undefined,2])await assert.rejects(call({op:'claim',id,step,protocol:wire}));
+  assert.equal(jobs()[0].state,'queued');
+  await call({...ref,op:'claim'});
+  const status=await call({...ref,op:'status',text:hello('host',true)});
+  assert.equal(status.active,true);
+  assert.equal(status.protocol,protocol);
+  await call({...ref,op:'progress',text:'in progress'});
+  for(const wire of [undefined,2])for(const op of ['progress','finish'])
+    await assert.rejects(call({op,id,step,protocol:wire,text:'invalid'}));
+  assert.equal(jobs()[0].progress,'in progress');
+  assert.equal(jobs()[0].state,'running');
+  assert.equal(sent.length,0);
+  await call({...ref,op:'finish',text:'ok'});
+  await until(()=>jobs()[0].state==='done');
+  assert.equal(sent.length,1);
 });
 test('a long model turn still reports contact, runs probes independently and notices cancellation',async t=>{
   const {room,mac,create,probe,jobs,sent}=await setup(t);
@@ -155,15 +184,15 @@ test('a slow diagnostic exchange does not interrupt contact with the running tas
 
 test('maintenance stays silent during long work, queueing, approval, and expiry',async t=>{
   t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()});
-  const {room,create,call,sent,jobs}=await setup(t);
+  const {room,create,call,poll,sent,jobs}=await setup(t);
   const {id}=create('approval-silent');
-  await call({op:'poll'});
-  await call({op:'claim',id,step:0});
+  await poll();
+  await call({op:'claim',protocol,id,step:0});
   room.create({id:'queue-silent',target:'mac',goal:'test',minutes:10});
   t.mock.timers.tick(151000);
   await delay(5);
   assert.equal(sent.length,0);
-  await call({op:'needs_approval',protocol:3,id,step:0,text:'等待设备授权'});
+  await call({op:'needs_approval',protocol,id,step:0,text:'等待设备授权'});
   t.mock.timers.tick(31000);
   assert.equal(jobs().find(j=>j.id===id).state,'paused');
   t.mock.timers.tick(610000);
@@ -171,50 +200,52 @@ test('maintenance stays silent during long work, queueing, approval, and expiry'
   assert.equal(jobs().find(j=>j.id!==id).state,'expired');
   assert.equal(sent.length,0);
 });
-test('a returning legacy poll can diagnose an unresolved job without taking more work',async t=>{
-  const {create,call,probe,jobs,sent}=await setup(t);
+test('a returning Host can diagnose an unresolved job without taking more work',async t=>{
+  const {create,call,poll,probe,jobs,sent}=await setup(t);
   const {id}=create('old-work');
-  await call({op:'poll'});await call({op:'claim',id,step:0});
+  await poll('local');
+  await call({op:'claim',protocol,id,step:0});
+  const next=create('more');
+  assert.equal((await poll('local')).job,null);
+  await call({op:'uncertain',protocol,id,step:0});
   probe('probe-after-return');
-  create('more');
-  assert.equal((await call({op:'poll'})).job,null);
-  await call({op:'uncertain',id,step:0});
-  const {job}=await call({op:'poll'});
+  const {job}=await poll();
   assert.equal(job.diagnostic,1);
-  await call({op:'claim',id:job.id,step:0});
-  await call({op:'finish',id:job.id,step:0,text:'OK'});
-  assert.equal((await call({op:'poll'})).job,null);
+  await call({op:'claim',protocol,id:job.id,step:0});
+  await call({op:'finish',protocol,id:job.id,step:0,text:'OK'});
+  assert.equal((await poll()).job,null);
+  assert.equal(jobs().find(j=>j.id===next.id).state,'queued');
   assert.equal(jobs().find(j=>j.id===id).state,'unknown');
   assert.equal(sent.length,0);
 });
 
 test('contact, readiness, workload and server pressure are independent',async t=>{
-  const {room,call,create,probe}=await setup(t,{capacity:()=>({pauseBackground:true})});
+  const {room,call,poll,create,probe}=await setup(t,{capacity:()=>({pauseBackground:true})});
   assert.equal(room.state().dispatch.mac.status,'offline');
   assert.equal(room.state().dispatch.server.status,'pressure');
-  await call({op:'poll'});
-  assert.equal(room.state().dispatch.mac.status,'legacy');
-  await call({op:'poll',text:'xl3/2.2.0/host/waiting'});
+  await assert.rejects(call({op:'poll'}),/unsupported receiver/);
+  assert.equal(room.state().dispatch.mac.status,'offline');
+  await poll('local',false);
   assert.equal(room.state().dispatch.mac.status,'waiting');
-  await call({op:'poll',text:'xl3/2.2.0/host/ready'});
+  await poll('local');
   assert.equal(room.state().dispatch.mac.status,'ready');
   const {id}=create('mac-work');
-  await call({op:'claim',protocol:3,step:0,id});
+  await call({op:'claim',protocol,step:0,id});
   create('already-saved');probe('check');
   assert.deepEqual(room.state().dispatch.mac,{status:'running',blockerId:id,queued:1});
-  await call({op:'uncertain',protocol:3,step:0,id});
+  await call({op:'uncertain',protocol,step:0,id});
   assert.equal(room.state().online,true);
   assert.deepEqual(room.state().dispatch.mac,{status:'review',blockerId:id,queued:1});
   assert.throws(()=>room.owner({op:'new',id:'manual',target:'mac',value:'new request'}),{code:'EXECUTION_UNRESOLVED'});
   assert.equal(room.state().jobs.length,3);
-  assert.equal((await call({op:'poll'})).job.diagnostic,1);
+  assert.equal((await poll()).job.diagnostic,1);
 });
 
 test('a blocked Feishu request is refused once, never replayed or routed to the other pool',async t=>{
-  const {room,call,create,jobs,probe,sent}=await setup(t,{server:async()=>({op:'finish',text:'ok'})});
+  const {room,call,poll,create,jobs,probe,sent}=await setup(t,{server:async()=>({op:'finish',text:'ok'})});
   const {id}=create('unclear');
-  await call({op:'poll'});await call({op:'claim',id,step:0});
-  await call({op:'uncertain',id,step:0});
+  await poll();await call({op:'claim',protocol,id,step:0});
+  await call({op:'uncertain',protocol,id,step:0});
   const replies=[];
   const send=(text,n)=>command({message:{message_id:'om_'+n,chat_id:'chat',chat_type:'p2p',
     message_type:'text',create_time:String(Date.now()),content:JSON.stringify({text})},
@@ -228,10 +259,10 @@ test('a blocked Feishu request is refused once, never replayed or routed to the 
   assert.equal(jobs().length,1);
   assert.equal(sent.length,0);
   probe('read-only');
-  const {job}=await call({op:'poll'});
+  const {job}=await poll();
   assert.equal(job.diagnostic,1);
-  await call({op:'claim',id:job.id,step:0});
-  await call({op:'finish',id:job.id,step:0,text:'ok'});
+  await call({op:'claim',protocol,id:job.id,step:0});
+  await call({op:'finish',protocol,id:job.id,step:0,text:'ok'});
   send('/协作 server 计算','srv');
   await until(()=>sent.length===1);
   send('Mac 在线吗','q');send('/协作 状态','s');send('/协作 资源','r');
@@ -242,18 +273,18 @@ test('a blocked Feishu request is refused once, never replayed or routed to the 
     assert.doesNotMatch(message,/导出这个视频|计算结果/);
   }
   assert.equal(room.state().dispatch.mac.status,'review');
-  assert.equal((await call({op:'poll'})).job,null);
+  assert.equal((await poll()).job,null);
   room.owner({op:'cancel',value:id,step:0});
   request();
   await delay(5);
   assert.equal(replies.length,4);
-  assert.equal((await call({op:'poll'})).job,null);
+  assert.equal((await poll()).job,null);
   assert.equal(jobs().length,3);
 });
 
 test('one signed poller fills two slots, a pending approval does not block a sibling',async t=>{
   const {executionPool}=await import('../src/mac.mjs');
-  const {room,mac,create,call}=await setup(t);
+  const {room,mac,create,poll}=await setup(t);
   const pool=executionPool(), requests=[], gates=[];
   const ask=async(job,out,signal,update,prepare,approval)=>{
     const key=job.id, gate=Promise.withResolvers();
@@ -272,7 +303,7 @@ test('one signed poller fills two slots, a pending approval does not block a sib
     await once({...mac,pool,ask});
     await until(()=>requests.length===2);
     assert.deepEqual(room.state().dispatch.mac,{running:2,limit:2,queued:1,status:'running',blockerId:first.id});
-    assert.equal((await call({op:'poll',text:'xl3/2.6.0/host/ready'})).job,null);
+    assert.equal((await poll()).job,null);
     assert.equal(room.approvalState().approvals.length,2);
     room.owner({id:'a'.repeat(32),op:'decide',step:0,check:true,value:{job:second.id,key:second.id,choice:'allow-task'}});
     assert.equal((await requests[0].approval({kind:'poll',key:first.id})).choice,null);
@@ -291,19 +322,20 @@ test('one signed poller fills two slots, a pending approval does not block a sib
     await pool.drain();
   }
 });
-test('old Mac, headless and local stay serial, review freezes new work even with free slots',async t=>{
-  const {room,create,call}=await setup(t);
-  const a=create('first');create('second');
-  const poll=text=>call({op:'poll',text});
-  const base={protocol:3,id:a.id,step:0};
-  await poll('xl3/2.5.0/host/ready');
+test('headless and local stay serial, review freezes new work even with free slots',async t=>{
+  const {room,create,call,poll}=await setup(t);
+  const a=create('first'),b=create('second');
+  const base={protocol,id:a.id,step:0};
+  assert.equal((await poll('headless')).job.id,a.id);
   await call({...base,op:'claim'});
-  for(const text of ['xl3/2.5.0/host/ready','xl3/2.6.0/headless/ready','xl3/2.6.0/local/ready']){
-    assert.equal((await poll(text)).job,null);
+  for(const mode of ['headless','local']){
+    assert.equal((await poll(mode)).job,null);
+    await assert.rejects(call({op:'claim',protocol,id:b.id,step:0}),/unavailable/);
   }
-  assert.ok((await poll('xl3/2.6.0/host/ready')).job);
+  assert.equal((await poll()).job.id,b.id);
   await call({...base,op:'uncertain'});
-  assert.equal((await poll('xl3/2.6.0/host/ready')).job,null);
+  assert.equal((await poll()).job,null);
+  await assert.rejects(call({op:'claim',protocol,id:b.id,step:0}),/unavailable/);
   assert.equal(room.state().dispatch.mac.status,'review');
 });
 test('server concurrency is configurable, bounded, and obeys pressure',async t=>{
@@ -328,10 +360,10 @@ test('server concurrency is configurable, bounded, and obeys pressure',async t=>
   } finally { gate.resolve(); }
 });
 
-test('quick text has its own slot at saturation, never transfers to an older worker or runs tools',async t=>{
+test('quick text has its own Host slot at saturation and cannot run tools',async t=>{
   const {dsh}=await import('../src/agent.mjs');
   const {executionPool}=await import('../src/mac.mjs');
-  const {room,call,mac,create,jobs}=await setup(t);
+  const {room,call,poll,mac,create,jobs}=await setup(t);
   const pool=executionPool(), busy=Promise.withResolvers();
   const ask=async job=>{
     if (!job.quick) {await busy.promise;return {op:'finish',text:'work'};}
@@ -359,7 +391,11 @@ test('quick text has its own slot at saturation, never transfers to an older wor
     create('first');create('second');create('third');
     await once({...mac,ask,pool});await once({...mac,ask,pool});
     const job=room.create({id:'fast',goal:'short question',target:'mac',quick:true});
-    assert.equal((await call({op:'poll',text:'xl3/2.5.0/host/ready'})).job,null);
+    await assert.rejects(call({op:'poll',text:'xl'+protocol+'/2.15.99/host/ready'}),/unsupported receiver/);
+    for(const mode of ['local','headless']){
+      assert.equal((await poll(mode)).job,null);
+      await assert.rejects(call({op:'claim',protocol,id:job.id,step:0}),/unavailable/);
+    }
     await once({...mac,ask,pool});
     await until(()=>jobs().some(j=>j.id===job.id&&j.state==='done'));
     assert.match(room.inspect(job.id.slice(0,8)),/回执一致.*已投递.*\nquick result/);
@@ -370,9 +406,8 @@ test('quick text has its own slot at saturation, never transfers to an older wor
 
 test('one Mac standby on a real review, independent of server pressure, released on decision',async t=>{
   let limited=false;
-  const {room,create,call}=await setup(t,{ownerReview:true,approvalStandby:true,capacity:()=>({pauseBackground:limited})});
-  const poll=()=>call({op:'poll',text:'xl3/'+workerVersion+'/host/ready'});
-  const claim=id=>call({op:'claim',protocol:3,id,step:0});
+  const {room,create,call,poll}=await setup(t,{ownerReview:true,approvalStandby:true,capacity:()=>({pauseBackground:limited})});
+  const claim=id=>call({op:'claim',protocol,id,step:0});
   const tasks=['A','B','C','D'].map(s=>create(s));
   const id=tasks[0].id;
   const {job}=await poll();
@@ -381,7 +416,7 @@ test('one Mac standby on a real review, independent of server pressure, released
   await claim((await poll()).job.id);
   assert.equal((await poll()).job,null);
   const request={kind:'open',key:id,args:null,tool:null,reason:'protected',review:'command',bytes:100,deadline:Date.now()+30000};
-  await call({op:'approval',protocol:3,id,step:0,lease,request});
+  await call({op:'approval',protocol,id,step:0,lease,request});
   limited=true;
   const spare=await poll();
   assert.equal(spare.workers,3);

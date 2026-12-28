@@ -1,3 +1,4 @@
+import {meetingTransport} from './src/conversation/meeting-transport.mjs'
 import {registerServerFacts} from './src/facts-tool.mjs'
 import {safeText} from './src/domain/privacy.mjs'
 import {invitations,exposeMeetingFacts,meetingGap,meetingReader,meetingSession,meetingWindow} from './src/conversation/meeting-facts.mjs'
@@ -12,18 +13,16 @@ import { startRuntime } from './runtime.js'
 
 export const inject = ['tools']
 export const Config = Schema.object({
-  execution: Schema.union(['meeting','mac','server']).default('meeting').description('任务执行端 · meeting 仅会议，mac 读取本机配对配置，server 等待已认证的服务端桥接。'),
+  execution: Schema.union(['meeting','mac','server']).default('meeting').description('已有接收器或服务端时选 meeting，仅加载面板。需要本插件启动执行器时才选 mac 或 server。'),
   approvalMode: Schema.union(['tiered','strict']).default('tiered').description('Mac 工具上报 · tiered 跟随控制台，strict 也上报普通读取。实际授权模式在控制台审批页设置。'),
   groupWake: Schema.boolean().default(false).description('群消息通知 · 仅提醒已配置的会议会话，不自动回复普通消息。'),
-  url: Schema.string().default('').description('Room URL · wss://room.example.org/ws, ssh://alias or loopback HTTP. Empty disables connections.'),
-  role: Schema.union(['mac','server','server-lead']).default('mac').description('SSH uses mac. server-lead is reserved for local legacy HTTP. WS must match the relay identity.'),
-  tokenFile: Schema.string().default('').description('Absolute path to a private token file (0600). Not used for SSH.'),
-  alertEndpoint: Schema.string().default('').description('Optional paired HTTPS console URL for Mac hourly-limit alerts. No chat content is sent.'),
+  role: Schema.union(['mac','server']).default('mac').description('面板使用本机的已配对 Mac 接收器，或同一进程内的服务器。'),
+  notifyOwner: Schema.boolean().default(false).description('Mac 助手超限时通过已有配对向本人发送飞书提醒，不含消息正文。'),
   wakeSession: Schema.string().default('').description('Notify this meeting session of live room messages unless paused. Empty disables waking.'),
   wakeNames: Schema.string().default('').description('Comma-separated aliases for @name at the start of a message. Defaults to this device role.')
 })
 
-const peer=(role,who)=>role==='mac'?['server','server-lead'].includes(who):who==='mac'
+const peer=(role,who)=>role==='mac' && who==='server' || role==='server' && who==='mac'
 
 // Derive a single reference from the actual invitation, not generated text.
 function replyText(text,id) {
@@ -52,7 +51,7 @@ export function waker(ctx,link,config,room) {
   const same = t => t?.target?.kind==='session' && t.target.sessionId===sessionId &&
     t.title===reminder.title && t.prompt===reminder.prompt &&
     t.kind==='at' && t.scheduledAt===reminder.timing.at
-  let taskId, owned=false, stopped=false, paused=false, pending
+  let taskId, owned=false, stopped=false, pending
   const ready=(async()=>{
     const {items,total}=await schedule.list({limit:500})
     if(stopped) return
@@ -64,7 +63,6 @@ export function waker(ctx,link,config,room) {
     }
     if(same(task)) {
       taskId=task.id
-      paused=task.status==='paused'
       if(!stopped) room.setWaking(task.status==='active')
     }
   })().catch(()=>console.warn('[xiaoluo-room] meeting reminder unavailable'))
@@ -85,10 +83,8 @@ export function waker(ctx,link,config,room) {
     pending=(async()=>{
       const task=await schedule.view({id:taskId})
       if(stopped)return
-      if(task?.id===taskId && task?.status==='paused')paused=true
       if(!same(task) || task.id!==taskId || task.status!=='active')return unavailable()
       if(recheck)return // A change during view may have invalidated this snapshot.
-      paused=false
       room.setWaking(true)
       if(timer)return // Check pause events immediately without accelerating busy retries.
       // Select after view: an invitation may have arrived during the lookup.
@@ -112,20 +108,22 @@ export function waker(ctx,link,config,room) {
   }
   const enqueue=m=>{
     if(stopped || !Number.isSafeInteger(m.id) || m.id<1)return
-    const direct=m.who!==role && m.who!=='other' && invited(m.text)
+    const direct=peer(role,m.who) && invited(m.text)
     if(!direct && !config.groupWake)return
-    if(direct && !peer(role,m.who))return
-    // A known pause excludes all notices at arrival, even if view resolves after resume.
-    // Recheck for missed resume events without queuing or spending the cooldown.
-    if(paused)return refresh()
     const full=queue.length>=16
     const replace=full && direct ? queue.findIndex(item=>!item.direct && item!==sending) : -1
     if(full && replace<0)return
-    const valid=room.reserveWake(true,direct)
+    // Only first-time discovery can queue before the reminder is verified.
+    // Paused or unavailable tasks recover on a change event or the timer.
+    const valid=room.reserveWake(!taskId,direct)
     if(!valid)return
     if(full)queue.splice(replace,1)
     const generation=link.status().generation, connection=link.connection
-    const current=()=>valid()&&link.connection===connection&&link.status().generation===generation
+    const current=()=>{
+      if(!valid() || link.connection!==connection)return false
+      const snapshot=link.status()
+      return snapshot.generation===generation && snapshot.messages.some(row=>row.id===m.id)
+    }
     const note='会议消息 #'+m.id+' '+m.who+' '+(direct?'指名找你':'仅通知')+'。'
     queue.push({direct,valid:current,until:Date.now()+60000,text:note+
       '用 read 的 id='+m.id+'、generation='+generation+' 精确读取。限频时依 retryAfterMs 等待后仅重试一次，缺失或代次变化则停止。'+
@@ -194,7 +192,7 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
     if(!canWake(direct,initializing)||direct&&now()<nextWake)return
     if(direct)nextWake=now()+rate.policy().wakeSeconds*1000
     const current=grant
-    return ()=>canWake(direct,initializing)&&grant===current
+    return ()=>canWake(direct)&&grant===current
   }
   function setWaking(value){
     waking=value
@@ -227,11 +225,11 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
         if(replied.has(reply))return {ok:false,reason:'already-replied'}
         text=replyText(text,id)
         if(!text)return {ok:false,reason:'invalid-reference'}
-      }else if(exec?.agent && /^(?:@server(?:-lead)?(?:\s+codex)?[,:\s]+)?(?:mac\s*)?(?:答|回复|回应|re)\s*#\s*\d/iu.test(text.trim().normalize('NFKC')))
+      }else if(exec?.agent && /^(?:@server(?:\s+codex)?[,:\s]+)?(?:mac\s*)?(?:答|回复|回应|re)\s*#\s*\d/iu.test(text.trim().normalize('NFKC')))
         return {ok:false,reason:'invalid-reference'}
       const key=createHash('sha256').update(text.normalize('NFKC').toLowerCase().replace(/\s+/g,'')).digest('hex')
       if(reply)text='回复 #'+id+' '+text
-      if(Buffer.byteLength(text)>8192 || (protocol==='sse/1' && text.trim().length>4000))return {ok:false}
+      if(Buffer.byteLength(text)>8192)return {ok:false}
       const refused=rate.reserve(key)
       if(refused?.reason==='hourlyLimit')invitation=undefined
       if(refused)return refused
@@ -254,7 +252,7 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
     return {state,role,nextRetry,count:messages.length,cursor,generation,version,protocol,gap:meetingGap(snapshot),...rate.state(),waking}
   }
   return {status,allow,execute,configure,reserveWake,setWaking,
-    onPanel:fn=>{panel=fn},send:text=>link.send(text,m=>panel?.(m)),probe:()=>link.probe()}
+    onPanel:fn=>{panel=fn},send:text=>link.send(text,panel),probe:()=>link.probe()}
 }
 const initializers = []
 class Room extends TypertRemoteService {
@@ -273,9 +271,11 @@ for (const name of ['status','probe','send','allow']) {
 }
 export function apply(ctx,config) {
   startRuntime(ctx,config)
-  const link=createLink({...config,stateDir:join(homedir(),'.dsh','room-state'),
+  const role=config.role??'mac'
+  const call=meetingTransport(role)
+  const link=createLink({role,call,stateDir:join(homedir(),'.dsh','room-state'),
     onOnline:({version,protocol,role})=>console.info('[xiaoluo-room] online',version,protocol,role)})
-  const room=meeting(link,Date.now,file,config.alertEndpoint?.trim()?at=>notify(at,config.alertEndpoint):null,config)
+  const room=meeting(link,Date.now,file,role==='mac' && config.notifyOwner?at=>notify(at,call):null,config)
   ctx.effect(()=>subscribe(link.status().role,room))
   ctx.effect(()=>exposeMeetingFacts(link))
   if(link.status().role!=='mac')registerServerFacts(ctx)

@@ -15,16 +15,16 @@
 - 服务器的 JuiceFS 继续提供已授权输入和旧文件。新增媒体走单独的签名文件入口，接收成功后即可交付。按同一小时最多一次应用层归档 PUT 设计，空闲不写，失败和大文件顺延。原有 JuiceFS、网站和旧备份的请求独立计费。
 - Mac 以本地工作目录承接输出，按设备绑定和内容摘要缓存输入。默认上限 2 GiB，单件超过 128 MiB 不进缓存。只有可重取输入参加淘汰。编辑产生独立副本，不自动覆盖服务器的可编辑源文件。
 - SQLite 裁决领取、审批与执行。MySQL 通过独立历史库接收业务记录，业务键和 JSON 负载保存在 room_history 表中，room_cursor 保存各代次进度。历史记录按来源隔离。同步是单向的。实时调度和现有界面仍读 SQLite。第三方群历史和面板需明确指定可迁字段。
-- 任务插件保留 Node。两种维护任务各自启动后退出。内嵌聊天室仅作为可选过渡路径，切换之前不关闭旧服务。旧版客户端与新版服务可以混用，保留原挂载到所有旧任务结束。
-- 默认不启用后台同步、文件服务、归档、限速和内嵌聊天室。Mac 正式接收循环会为已经执行的步骤保存独立去重记录。发生回档或外部操作结果不明时，禁止自动重做。
+- 任务和会议共用 Node Host，维护任务各自启动后退出。两端会议插件和接收器按[迁移说明](docs/migration.md)同批切换到内嵌聊天室，停用原消息入口。旧文件任务结束前保留原挂载。
+- 聊天室默认随 Room 启用。后台同步、文件服务、归档和限速需要单独配置。Mac 正式接收循环会为已经执行的步骤保存独立去重记录。发生回档或外部操作结果不明时，禁止自动重做。
 
 ## 在隔离目录复现
 
-使用 Node 24.13 以上、npm 和 Go。完整检查包含三个 Node 测试集、Go 静态检查、竞态检测、构建及插件打包。维护依赖只在独立目录安装。
+使用 Node 24.13 以上和 npm。完整检查覆盖维护、核心和插件测试，校验版本、运行脚本和插件包内容。维护依赖只在独立目录安装。
 
 ```sh
 npm run check
-node --unhandled-rejections=strict --test test/storage.test.mjs
+node --unhandled-rejections=strict --test test/storage.test.mjs test/chat.test.mjs
 node maintenance/bench.mjs
 node --max-old-space-size=128 maintenance/large-test.mjs
 ```
@@ -55,12 +55,11 @@ storage: {
   media: process.env.ROOM_MEDIA,
   receive: false,
   splitDelivery: true,
-  progressMs: 100,
-  chat: false
+  progressMs: 100
 }
 ```
 
-- 将 bridge.attach 收到的 handleFile 绑定到与 device 同级的 POST file，在 JSON 中间件之前传入原始 Node 请求与响应。保持 HTTPS，透传 X-Room-Envelope，二进制请求体上限 1 MiB，不接受任意文件路径。旧 device 接口保留原 24,000 字节上限。
+- 将 bridge.attach 收到的 handleFile 绑定到与 device 同级的 POST file，在 JSON 中间件之前传入原始 Node 请求与响应。保持 HTTPS，透传 X-Room-Envelope，二进制请求体上限 1 MiB，不接受任意文件路径。`device` 接口保留签名包 24,000 字节上限。可向 `room.device(raw, signal)` 传入 HTTP 断连信号，及时取消聊天长轮询。
 - 如需发放共享输入，由可信业务端提供同步的 storage.inputs(job) 函数。按当前用户和任务返回已授权的 path、sha、size、ext、version 列表，最多 32 项。版本是字符串，路径只在服务器使用。必须从本地索引取清单，避免在请求线程同步扫描挂载盘。无清单时不会浏览任意共享文件。未获准的输入不得通过提示词指定。诊断任务不进入归档。
 - Mac 和服务器均需安装包含本次变更的版本。先验证诊断、重新配对和原始挂载回退。新版的二进制传输由 poll 和 claim 双方协商。任务步骤一旦领取就保持存储方式不变。界面桥可用 room.state().jobs 中的 storageState 区分 received 与 archived。
 - 把 access、profile、token、审批原文、锁和本机私钥留在原系统。历史正文和附件索引涉及私人数据，正式同步前核定保留期、访问范围、容量和数据库备份。现有应用继续使用原库和原账号。
@@ -77,11 +76,21 @@ node maintenance/room-maint.mjs restore '任务ID/原始步骤/original/文件SH
 ```
 
 7. 保留原件直至验证恢复。ROOM_RECOVERY_BATCHES 可以指定一个私有 JSON 文件，内容为所需批次 UUID 数组，支持重新读取对象内清单。恢复目的文件必须不存在。ROOM_VERIFY_PRUNE 默认关闭。只有恢复演练通过后才可设为 1。此时每轮最多核对 8 个任务记录已回收的资产，云端完整重读验算成功后才回收 SSD 副本。会额外产生读请求。Mac 上传暂存副本按配对身份确认云归档后回收。任务输出工作目录及异常中断文件需单独监控，禁止用缓存清理规则删除未交付数据。
-8. 最后验证内嵌聊天室。仅在原有本机鉴权入口提供 handleChat(req,res,role)，角色必须取自可信身份，不信任请求体。支持 GET /health、GET /events、GET /messages?since=序号 和 POST /messages。切换前冻结旧入口，离线以 import-chat 加私有 JSON 数组文件导入稳定递增 id、who、text、t。核对 SSE 断点、聊天权限、旧端和 DSH 重启后再切换唯一入口。试点未关闭旧进程。
+8. 聊天记录由 Room 的 SQLite 数据库保存，可独立于存储试点使用。服务器在同一 Host 内调用 `room.chat`，Mac 复用已配对的 HTTPS 设备签名通道。长轮询最长 12 秒，首次连接和重连只取最近 100 条，不补发历史提醒。保持连接时，每页按编号顺序读取最多 100 条，连续处理突发消息。已启用 MySQL 的房间沿用 `room_chat` 变更源，无需额外的消息同步服务。
+
+### 离线导入旧会议记录
+
+先停止旧消息写入和 Room 服务，保留数据库及原始日志的备份。在副本上先演练，再对实际数据库运行。存储试点已启用时要保留原 `ROOM_WITNESS` 环境配置。
+
+```sh
+node maintenance/import-chat.mjs "$ROOM_DB" /path/to/room.log
+```
+
+日志每行一个 JSON 对象，包含严格递增的正整数 `id`、毫秒时间 `t`、原作者 `who` 和正文 `text`。先按[迁移步骤](docs/migration.md)转换队列。离线工具把 `server-lead` 统一为 `server`，补齐去重标识，保留原编号、缺号、时间和正文。导入后核对返回的 `count`、`first`、`last` 和新增行数 `inserted`。空库首次导入会更换会议代次，历史消息不会触发唤醒。已有记录时仅接受行数和内容完全相同的复核。重复编号、乱序、冲突或无效行会回滚整次导入。确认无误后只启动内嵌聊天室，核对双方最新编号和一次双向收发。
 
 ## 证据与停止条件
 
 - 任何重复执行、越权、消息缺失、每小时第二次业务 PUT、恢复摘要不符都立即停相关入口。持续两个周期无同步成功时检查 room_cursor、磁盘和网络。最老归档等待、待写字节、预留磁盘和丢失回执要单独观察。
 - 灾备回档先停双端与两种维护任务，冻结旧写入者。保全数据库、外部校验库、Mac 记录与外部回执。先用隔离副本核对。仅在明确回档时执行 quarantine 加原来源 UUID，旧任务和未确认变更保存在 room_quarantine、room_recovery_changes，换代后仍暂停。核对已执行动作、未决归档、缺失消息及新旧游标后，执行 resume-reviewed 加新来源 UUID。两库同时回档无法单靠本地校验识别，需依据独立备份与回执对账。
-- 普通回退先关闭 receive，保留新版 reader、原件、上传重试和旧挂载。等待在途任务和下载窗口结束。停用定时器不会清空变更表。不要把原版程序直接指向已登记的新库。聊天室回切前冻结写入并同步新增记录，保持单写者。
+- 文件服务回退先关闭 receive，保留新版 reader、原件、上传重试和旧挂载。等待在途任务和下载窗口结束。停用定时器不会清空变更表。不要把原版程序直接指向已登记的新库。若会议出现异常，先停止写入并核对已保存记录，避免两个服务同时接收消息。
 - 生产放量前仍需真实 Mac 睡眠重连、受限的测试桶上传、跨卷恢复、服务端并发压力，以及至少七天覆盖高峰的试运行。先核对既有数据库负载和每日 COS 账单，原有备份保留到恢复验收通过。

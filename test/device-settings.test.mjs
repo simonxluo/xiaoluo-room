@@ -6,15 +6,15 @@ import { envelope } from '../src/auth.mjs';
 import { host } from '../src/host.mjs';
 import { Queue } from '../src/persistence/queue.mjs';
 import { deviceSettings } from '../src/server/device-settings.mjs';
-import { capabilities, hello, validateMacSettings, validateSelection } from '../src/protocol.mjs';
+import { capabilities, hello, protocol, settingsVersion, validateMacSettings, validateSelection, workerVersion } from '../src/protocol.mjs';
 
 const a = {provider:'demo',model:'family/fast',reasoningEffort:'low'};
 const b = {provider:'demo',model:'other'};
 const models = [{provider:a.provider,model:a.model,efforts:['low','high']},{...b,efforts:[]}];
 const snapshot = (extra={}) => ({
-  version:1,deviceRevision:0,values:{selection:null},supported:['selection'],models,current:null,...extra
+  version:settingsVersion,deviceRevision:0,values:{selection:null},supported:['selection'],models,current:null,...extra
 });
-const report = extra => ({protocol:3,op:'settings',settings:snapshot(extra)});
+const report = extra => ({protocol,op:'settings',settings:snapshot(extra)});
 const proposal = (extra={}) => ({
   id:randomUUID(),op:'configureMac',check:true,step:0,value:{selection:a},...extra
 });
@@ -47,7 +47,7 @@ test('only bounded identifiers, catalog entries and revisioned session observati
   assert.notEqual(clean.current,valid.current);
   assert.notEqual(clean.models[0].efforts,valid.models[0].efforts);
   for (const bad of [
-    {version:2},{deviceRevision:-1},{deviceRevision:1.1},{credentials:'demo'},
+    {version:settingsVersion+1},{deviceRevision:-1},{deviceRevision:1.1},{credentials:'demo'},
     {supported:['approvalPolicy']},{values:{selection:a,apiKey:'demo'}},
     {current:a},{current:a,currentRevision:1},{currentRevision:0},{ack:reply('invalid')},
     {models:[...models,models[0]]},{models:[{...models[0],url:'https://example.invalid'}]},
@@ -57,20 +57,22 @@ test('only bounded identifiers, catalog entries and revisioned session observati
   ]) assert.throws(()=>validateMacSettings(snapshot(bad)));
 });
 
-test('v2 and v3.1 receivers have the original response shapes and no settings access',async t=>{
+test('unsupported polls cannot enable settings or invalidate a current snapshot',async t=>{
   const {room,call,view}=setup(t);
-  assert.deepEqual(await call({op:'poll'}),{job:null});
-  assert.deepEqual(await call({op:'poll',text:'xl3/2.1.0/host/ready'}),{job:null,protocol:3});
+  for (const text of [undefined,'xl2/'+workerVersion+'/host/ready','xl'+protocol+'/2.15.99/host/ready'])
+    await assert.rejects(call({op:'poll',text}),/unsupported receiver/);
   await assert.rejects(call(report()));
   assert.equal(view(),null);
   assert.throws(()=>room.owner(proposal()));
-  assert.deepEqual(await call({op:'poll',text:'xl3/2.3.1/host/ready'}),{job:null,protocol:3,settingsVersion:1});
   const {meeting,...rest}=await call(poll());
   assert.equal(meeting.policy.hourlyLimit,60);
-  assert.deepEqual(rest,{job:null,protocol:3,settingsVersion:1,workers:2,approvalCapabilities:1,reportedPolicy:null});
+  assert.deepEqual(rest,{job:null,protocol,settingsVersion,workers:2,approvalCapabilities:1,reportedPolicy:null});
   await call(report());
   assert.equal(view().fresh,true);
-  await call({op:'poll'});
+  const before=view();
+  await assert.rejects(call({op:'poll'}),/unsupported receiver/);
+  assert.deepEqual(view(),before);
+  await call(poll('local'));
   assert.equal(view().fresh,false);
   assert.throws(()=>room.owner(proposal()));
 });
@@ -105,7 +107,7 @@ test('an idle poll wakes for settings, only a matching durable ACK confirms the 
     {value:{selection:{...a,reasoningEffort:'max'}}}]) assert.throws(()=>room.owner(proposal(bad)));
   const request=proposal();
   room.owner(request);
-  assert.equal((await waiting).settingsVersion,1);
+  assert.equal((await waiting).settingsVersion,settingsVersion);
   const {id}=view().change;
   assert.equal(view().change.state,'pending');
   assert.equal(view().values.selection,null);
@@ -146,9 +148,9 @@ test('a busy or unavailable executor can refresh settings without changing the t
   const {room,call,view,effects}=setup(t);
   const {id}=room.create({id:'fixture',target:'mac',goal:'test'});
   assert.equal((await call(poll('local'))).job.id,id);
-  await call({op:'claim',protocol:3,id,step:0});
+  await call({op:'claim',protocol,id,step:0});
   const status=await call({op:'status',text:hello('local',false),id,step:0});
-  assert.equal(status.settingsVersion,1);
+  assert.equal(status.settingsVersion,settingsVersion);
   assert.equal(status.active,true);
   const before=room.state().jobs;
   await call(report());

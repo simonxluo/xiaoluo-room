@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {host} from '../src/host.mjs';
+import {hello} from '../src/protocol.mjs';
 import {Queue,hash} from '../src/persistence/queue.mjs';
 
 test('receipt survives pruning and restart without treating blocked roots as accepted',t=>{
@@ -61,7 +62,8 @@ test('a rejected Feishu assignment or offline quick question cannot start after 
   assert.match(replies[1],/快问需要/);
   assert.throws(()=>room.create({id:'bad',target:'mac',goal:'',quick:true}));
   room.close();room=host(opts);
-  await room.device(envelope(privateKey,{op:'poll',text:'xl3/2.8.0/host/ready'}));
+  const {job}=await room.device(envelope(privateKey,{op:'poll',text:hello('host',true)}));
+  assert.equal(job,null);
   await send('two','Mac 快问：测试');
   assert.equal(room.state().jobs.length,0);
   await send('one','Mac 检查磁盘');

@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {migrateQueue} from '../maintenance/migrate-queue.mjs';
 import { Queue } from '../src/persistence/queue.mjs';
 
 const id = n => n.toString(16).padStart(32,'0');
@@ -25,7 +26,7 @@ function file(t) {
   return join(dir,'queue.sqlite');
 }
 
-test('legacy index migrates without touching a live claim or losing owner and request history',t=>{
+test('offline index conversion without touching a live claim or losing owner and request history',t=>{
   const path=file(t), clock=()=>1000;
   let q=new Queue(path,clock);
   q.create(job(1)); q.transition('mac',claim(1));
@@ -37,6 +38,8 @@ test('legacy index migrates without touching a live claim or losing owner and re
   const before=q.get(id(1));
   q.close();
 
+  assert.throws(()=>new Queue(path,clock),/offline queue conversion/);
+  migrateQueue(path);
   q=new Queue(path,clock);
   assert.deepEqual(q.create(job(1)),before);
   assert.equal(q.setting('principal'),'fixture');
@@ -51,8 +54,6 @@ test('legacy index migrates without touching a live claim or losing owner and re
   assert.equal(row(q,1).heartbeatAt,1000);
   assert.equal(q.submit('mac',finish(1)),'ready');
   assert.equal(q.get(id(2)).state,'running');
-  // A rolled-back host uses exactly this statement and rechecks the running rows itself.
-  q.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS occupied ON jobs(target) WHERE state='running'");
   assert.deepEqual(q.db.prepare('PRAGMA index_info(occupied)').all().map(c=>c.name),['target','diagnostic']);
 });
 
@@ -61,9 +62,9 @@ test('a conflicting old database aborts the whole migration without discarding j
   q.create(job(1)); q.create(job(2));
   q.db.exec(`DROP TRIGGER protect_outcomes; DROP TRIGGER protect_budget; DROP TABLE job_limits;
     DROP TABLE worker_contact; DROP TABLE step_reports; DROP INDEX occupied;
-    UPDATE jobs SET state='running'`);
+    UPDATE jobs SET state='running', diagnostic=1`);
   q.close();
-  assert.throws(()=>new Queue(path),/UNIQUE/);
+  assert.throws(()=>migrateQueue(path),/UNIQUE/);
   const db=new DatabaseSync(path,{readOnly:true});
   t.after(()=>db.close());
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE state='running'").get().n,2);

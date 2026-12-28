@@ -26,8 +26,8 @@ function fakeSchedule() {
 
 async function setup(t,{config={},schedule=fakeSchedule()}={}) {
   const f=await fixture(t)
-  f.post('server-lead','@mac history')
-  const settings=Config({url:f.url,role:'mac',wakeSession:'sess-1',...config})
+  f.post('server','@mac history')
+  const settings=Config({role:'mac',wakeSession:'sess-1',...config})
   const link=f.open(settings.role)
   let time=0, cleanup
   const room=meeting(link,()=>time)
@@ -36,7 +36,7 @@ async function setup(t,{config={},schedule=fakeSchedule()}={}) {
   t.after(dispose)
   await waker(ctx,link,settings,room)
   assert.ok((await link.probe()).ok)
-  const post=async(text,who='server-lead')=>{
+  const post=async(text,who='server')=>{
     const {id}=f.post(who,text)
     await until(()=>link.status().cursor===id)
   }
@@ -53,12 +53,11 @@ test('standing wake for direct address with a 5-second cooldown',async t=>{
   for(const text of ['普通闲聊','machine learning','Mac 在忙','@machine','@macOS','someone@mac','提到 @mac','请 @mac 看看'])
     await post(text)
   await post('@mac 自己说话','mac')
-  await post('@mac 无法识别的旧身份','unknown')
   assert.equal(schedule.submits.length,0)
   await post('小罗(mac)，看到回一句')
   assert.equal(schedule.submits.length,1)
   assert.equal(schedule.submits[0].id,task.id)
-  assert.match(schedule.submits[0].text,/#\d+ server-lead 指名找你/)
+  assert.match(schedule.submits[0].text,/#\d+ server 指名找你/)
   assert.doesNotMatch(schedule.submits[0].text,/看到回一句/)
   advance(4999)
   await post('@mac 还在同一窗口')
@@ -93,10 +92,10 @@ test('wake is opt-in and missing schedule does not break the room',async t=>{
 })
 
 test('custom aliases are literal, anchored and remain enabled even if the assistant never replies',async t=>{
-  const {room,schedule,post,advance}=await setup(t,{config:{role:'server-lead',wakeNames:'小云, srv.1'}})
+  const {room,schedule,post,advance}=await setup(t,{config:{role:'server',wakeNames:'小云, srv.1'}})
   room.allow(true)
   await post('@srvX1 hello','mac')
-  await post('@server-lead hello','mac')
+  await post('@server hello','mac')
   await post('@小云 hello','server')
   assert.equal(schedule.submits.length,0)
   for(const text of ['@小云 看看','@srv.1 hi','小罗（小云），请回复','@小云','@小云 加一次']){

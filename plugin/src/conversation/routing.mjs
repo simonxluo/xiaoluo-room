@@ -40,7 +40,7 @@ export function routeCommand(text,parsed,{bound,standalone,enabled}) {
   const {explicit,quick,direct,match,automatic}=parsed;
   const relayCommand=explicit && /^\/协作\s+接力/u.test(text);
   const classified=direct || automatic ? planIntent(automatic?match[3]:text,{automatic}) : null;
-  let plan=(automatic || enabled && bound)?classified:null;
+  let plan=(automatic || enabled && (bound || classified?.kind==='context'))?classified:null;
   if(relayCommand)plan=relayIntent(text,standalone);
   if(quick && (enabled || explicit))plan=quickIntent(quick);
   const legacy=!bound && enabled && (!classified || classified.kind==='work') && macIntent(text);

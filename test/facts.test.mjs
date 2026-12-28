@@ -16,11 +16,11 @@ import {classify} from '../src/execution/permissions.mjs';
 
 function fixture(t){
   const now=Date.now();
-  const snapshot={role:'server-lead',state:'online',cursor:4,generation:'first',messages:[
-    {who:'server',t:now-4,id:1,text:'@mac 确认一下'},
-    {who:'server-lead',t:now-3,id:2,text:'@mac 收到吗'},
-    {who:'mac',t:now-2,id:3,text:'@server Codex，mac 答 #1/#2：测试摘录'},
-    {who:'mac',t:now-1,id:4,text:'password=invalid-password'}
+  const snapshot={role:'server',state:'online',protocol:'room/1',cursor:4,generation:'first',messages:[
+    {who:'server',t:now-4,id:1,nonce:'message-1',text:'@mac 确认一下'},
+    {who:'server',t:now-3,id:2,nonce:'message-2',text:'@mac 收到吗'},
+    {who:'mac',t:now-2,id:3,nonce:'message-3',text:'回复 #2 测试摘录'},
+    {who:'mac',t:now-1,id:4,nonce:'message-4',text:'password=invalid-password'}
   ]};
   t.after(exposeMeetingFacts({status:()=>snapshot}));
   const source={chat:'oc_private',session:'first',workspace:'w'};
@@ -187,7 +187,7 @@ test('a newer direct invitation supersedes old replies and a vague question list
   const {room,source,snapshot,notices,incoming}=fixture(t);
   const job=room.create({id:'alias',target:'mac',goal:'new item',origin:source,localOnly:true});
   for(const alias of ['小罗（Mac）','@Mac小罗','@苹果电脑']){
-    snapshot.messages[3]={who:'server',id:4,text:alias+'，确认吗',t:Date.now()};
+    snapshot.messages[3]={who:'server',id:4,nonce:'message-4',text:alias+'，确认吗',t:Date.now()};
     const msg=meetingText(planIntent('Mac回复了吗'));
     assert.match(msg,/#4/);
     assert.doesNotMatch(msg,/标注回复了 #2/);

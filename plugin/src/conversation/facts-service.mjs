@@ -5,11 +5,11 @@ import {currentWork} from '../execution/work-scope.mjs';
 import {approvalText} from '../domain/privacy.mjs';
 import {taskFactsText} from './task-facts.mjs';
 
-const server=m=>m.who==='server'||m.who==='server-lead';
+const server=m=>m.who==='server';
 const mac=m=>m.who==='mac';
 const invited=invitations({wakeNames:env.facts.macWakeNames},'mac');
 const addressed=m=>server(m)&&invited(m.text);
-const reference=m=>/^(?:@server(?:-lead)?(?:\s+codex)?[,，:：\s]+)?(?:mac\s*)?(?:答|回复|回应|re)\s*(#\d+(?:\s*[/、]\s*#\d+)*)(?=$|[，,：:\s。])/iu.exec(m.text.trim())?.[1].match(/\d+/g)?.map(Number)??[];
+const reference=m=>Number(/^回复 #([1-9][0-9]*)\s/u.exec(m.text)?.[1]);
 const meta=(m,now)=>m?{id:m.id,who:m.who,t:m.t,stale:!recent(m,now)}:null;
 const read=()=>meetingFacts('server',{includeMessages:true,limit:env.facts.meetingWindow});
 const recent=(m,now)=>m && Number.isSafeInteger(m.t) && m.t<=now && now-m.t<=env.facts.meetingMaxAgeMs;
@@ -24,7 +24,7 @@ function meeting(snapshot,id,now=Date.now()) {
   const latest=messages.findLast(mac);
   const question=item && server(item)?meta(item,now):null;
   const reply=question && !question.stale && messages.findLast(m=>m.id>item.id && m.t>=item.t && mac(m) &&
-    recent(m,now) && reference(m).includes(item.id));
+    recent(m,now) && reference(m)===item.id);
   return {...data,question,lastMac:meta(latest,now),markedReply:meta(reply,now)};
 }
 const when=m=>'#'+m.id+'（'+new Date(m.t).toLocaleString('zh-CN',{timeZone:env.facts.timeZone,hour12:false})+'）';

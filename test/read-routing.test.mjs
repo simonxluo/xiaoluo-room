@@ -68,8 +68,8 @@ test('complete record phrases win over device verbs, time modifiers and media ro
 
 test('a room lookup identifies its actual last speaker, not the last Mac or an inferred reply',()=>{
   const now=Date.now();
-  const snapshot={state:'online',cursor:2,messages:[
-    {who:'mac',id:1,t:now-2,text:'之前的发言'},{who:'server',id:2,t:now-1,text:'最新发言'}]};
+  const snapshot={state:'online',role:'server',protocol:'room/1',generation:'first',cursor:2,messages:[
+    {who:'mac',id:1,nonce:'message-1',t:now-2,text:'之前的发言'},{who:'server',id:2,nonce:'message-2',t:now-1,text:'最新发言'}]};
   const text=meetingText(planIntent('查看 Room 最新消息'),snapshot,now);
   assert.match(text,/服务器 #2.*最新发言/);
   assert.doesNotMatch(text,/之前的发言|已回复/);
@@ -212,11 +212,11 @@ test('a text-only relay can retain a restriction on edits and file transfer',asy
 
 test('an explicit room id outranks a vague pronoun and a later unrelated exchange',t=>{
   const now=Date.now();
-  const snapshot={state:'online',role:'server',cursor:4,messages:[
-    {who:'server',id:1,t:now-4,text:'@mac 第一个问题'},
-    {who:'mac',id:2,t:now-3,text:'回复 #1 第一条答复'},
-    {who:'server',id:3,t:now-2,text:'@mac 第二个问题'},
-    {who:'server',id:4,t:now-1,text:'最后的普通发言'}]};
+  const snapshot={state:'online',role:'server',protocol:'room/1',generation:'first',cursor:4,messages:[
+    {who:'server',id:1,nonce:'message-1',t:now-4,text:'@mac 第一个问题'},
+    {who:'mac',id:2,nonce:'message-2',t:now-3,text:'回复 #1 第一条答复'},
+    {who:'server',id:3,nonce:'message-3',t:now-2,text:'@mac 第二个问题'},
+    {who:'server',id:4,nonce:'message-4',t:now-1,text:'最后的普通发言'}]};
   t.after(exposeMeetingFacts({status:()=>snapshot}));
   const lookup=text=>factsText({taskFacts:()=>assert.fail('numbered lookup read unrelated tasks')},source,planIntent(text));
   assert.match(lookup('他回复 #1'),/标注回复了 #1.*第一条答复/);

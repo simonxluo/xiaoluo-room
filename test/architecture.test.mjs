@@ -4,7 +4,7 @@ import {readFileSync,readdirSync} from 'node:fs';
 import {dirname,join,normalize} from 'node:path';
 import {Queue} from '../src/persistence/queue.mjs';
 import {approvalRepository} from '../src/persistence/approval-repository.mjs';
-import {capabilities,receiverFeatures} from '../src/protocol.mjs';
+import {capabilities,receiverFeatures,workerVersion} from '../src/protocol.mjs';
 import {effectiveMinutes} from '../src/server/preferences.mjs';
 
 const root=new URL('../plugin/src/',import.meta.url);
@@ -80,9 +80,10 @@ test('automatic decision and receipt deadline commit together',t=>{
   assert.equal(q.one("SELECT decision FROM approval_log WHERE key='k'").decision,'auto');
 });
 
-test('only validated modern host reports can enable tiered handling after 2.10',()=>{
+test('only supported hosts with an explicit tiered report enable tiered handling',()=>{
   const read=(version,mode='host')=>capabilities('xl3/'+version+'/'+mode+'/ready');
-  for(const version of ['2.10.0','2.13.0','2.100.0']){
+  assert.equal(capabilities(['xl3/'+workerVersion+'/host/ready']),undefined);
+  for(const version of ['2.16.1',workerVersion,'2.100.0']){
     for(const mode of ['host','local','headless']){
       const worker=read(version,mode);
       for(const policy of [undefined,'strict','tiered'])
@@ -90,10 +91,12 @@ test('only validated modern host reports can enable tiered handling after 2.10',
           mode==='host'&&policy==='tiered');
     }
   }
-  assert.equal(receiverFeatures(read('2.9.0')).tiered,true);
-  assert.equal(receiverFeatures(read('2.7.0')).tiered,false);
-  assert.equal(receiverFeatures(read('3.10.0')).pool,false);
-  assert.equal(receiverFeatures(read('2.2.0','headless')).settings,true);
-  for(const [v,n] of [['2.2.0',null],['2.3.0',5],['2.3.1',15],['2.4.0',60]])
-    assert.equal(effectiveMinutes(read(v),60),n);
+  for(const v of ['2.2.0','2.3.0','2.3.1','2.9.0','2.15.99','3.10.0']){
+    const worker=read(v);
+    assert.equal(receiverFeatures({...worker,approvalCapabilities:{policy:'tiered'}}).tiered,false);
+    assert.equal(receiverFeatures(worker).known,false);
+    assert.equal(effectiveMinutes(worker,60),null);
+  }
+  assert.equal(effectiveMinutes(read(workerVersion),60),60);
+  assert.equal(effectiveMinutes(read(workerVersion,'headless'),60),null);
 });

@@ -7,6 +7,7 @@ import {Worker} from 'node:worker_threads';
 import {generateKeyPairSync} from 'node:crypto';
 import {setImmediate as tick} from 'node:timers/promises';
 import {host} from '../src/host.mjs';
+import {hello} from '../src/protocol.mjs';
 import {envelope} from '../src/auth.mjs';
 import {Queue} from '../src/persistence/queue.mjs';
 const id = 'a'.repeat(32);
@@ -30,29 +31,6 @@ test('root requests deduplicate, forbid mutation and ignore non-task events',()=
   assert.equal(q.get(id).step,0);
   q.close();
 });
-test('legacy four handoffs and owner-only renewal, duplicate work pauses early',t=>{
-  const file=join(dir(t),'legacy.sqlite');
-  const old=new Queue(file);
-  old.create(task);
-  old.db.exec('DROP TRIGGER protect_budget; DROP TABLE job_limits');
-  old.close();
-  const q=new Queue(file);
-  for(let i=0;i<=4;i++) {
-    const device=i%2?'server':'mac';
-    q.transition(device,at(i,'claim'));
-    q.transition(device,at(i,'handoff','note '+i));
-    assert.throws(()=>q.transition(device,at(i,'finish','stale result')));
-  }
-  assert.equal(q.get(id).state,'paused');
-  assert.throws(()=>q.transition('mac',at(4,'extend')));
-  assert.deepEqual(q.recent()[0].renewal,{before:0,after:4,legacy:true});
-  q.control(id,4,'extend');
-  assert.equal(q.get(id).left_count,4);
-  q.transition('server',at(5,'claim'));
-  q.transition('server',at(5,'handoff',' D EMO '));
-  assert.equal(q.get(id).state,'paused');
-  q.close();
-});
 test('configured four transfers survive expiry, restart and replay without replenishment',t=>{
   const file=join(dir(t),'current.sqlite');
   let now=1000;
@@ -66,13 +44,13 @@ test('configured four transfers survive expiry, restart and replay without reple
   t.after(()=>q.close());
   q.recover();
   assert.equal(q.create({...task,handoffs:1}).left_count,3);
-  assert.deepEqual(q.recent()[0].renewal,{before:3,after:3,legacy:false});
+  assert.deepEqual(q.recent()[0].renewal,{before:3,after:3});
   q.control(id,1,'extend');
   assert.equal(q.offer('server').left_count,3);
   assert.throws(()=>q.run('UPDATE jobs SET left_count=4 WHERE id=?',id),/limit/);
   q.transition('server',at(2,'claim'));
   q.submit('server',at(2,'handoff',' D EMO '));
-  assert.deepEqual(q.recent()[0].renewal,{before:3,after:2,legacy:false});
+  assert.deepEqual(q.recent()[0].renewal,{before:3,after:2});
   q.control(id,2,'extend');
   assert.equal(q.offer('mac').left_count,2);
   for(let i=3;i<=5;i++) {
@@ -107,7 +85,7 @@ test('an unpaired server handoff stays on its original step until closed and nev
   room.owner({op:'cancel',value:job.id,step:0});
   room.owner(pair);
   assert.equal(room.create(request).state,'cancelled');
-  const poll=()=>room.device(envelope(privateKey,{op:'poll'}));
+  const poll=()=>room.device(envelope(privateKey,{op:'poll',text:hello('host',true)}));
   assert.equal((await poll()).job,null);
   const fresh=room.create({...request,id:'fresh'});
   await tick();

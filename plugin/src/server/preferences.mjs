@@ -7,7 +7,7 @@ import {schema,meetingPolicy} from '../room-config.mjs';
 export {schema,defaults,valid,validatePatch,pick,mediaKeys} from '../room-config.mjs';
 export function effectiveMinutes(worker,minutes) {
   const features=receiverFeatures(worker);
-  return features.approvals ? (features.fixedMinutes??minutes) : null;
+  return features.approvals ? minutes : null;
 }
 export function preferences(q,handoffs,db) {
   const config=roomConfigRepository(q,db,handoffs);

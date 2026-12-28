@@ -31,6 +31,7 @@ export function updates(q,source,receiver){
   const save=x=>q.set(key,JSON.stringify(x))
   const device=()=>hash(q.setting('mac')||'').slice(0,12)
   const pending=r=>r&&['waiting','installing','checking'].includes(r.state)
+  const ready=(w,r)=>w?.mode==='host' && w.executorReady===true && w.version===r.release.version
   function current(){
     const r=JSON.parse(q.setting(key)||'null')
     if(!r||r.device!==device())return null
@@ -102,8 +103,8 @@ export function updates(q,source,receiver){
       if(r.state==='waiting')check(d.result==='failed')
       else if(r.state!=='installing'&&r.state!=='unknown')return {closed:true}
       const w=receiver()
-      const state=d.result==='verified'?(w?.version===r.release.version&&w?.executorReady?'verified':'checking'):d.result
-      save({...r,state})
+      const state=d.result==='verified' && !ready(w,r)?'checking':d.result
+      save(state==='checking'?{...r,state,until:q.now()+env.timing.managerFreshMs,confirmed:true}:{...r,state})
       return {closed:true}
     }
     throw Error('Invalid update request')
@@ -112,7 +113,8 @@ export function updates(q,source,receiver){
     observe(w){
       if(!q.setting(key))return
       const r=current()
-      if(r?.state==='checking'&&w?.mode==='host'&&w.executorReady&&w.version===r.release.version)save({...r,state:'verified'})
+      // A poll alone cannot prove installation. Keep the signed manager receipt across a timeout.
+      if((r?.state==='checking' || (r?.state==='unknown' && r.confirmed)) && ready(w,r))save({...r,state:'verified'})
     },
     locked:()=>['installing','checking'].includes(current()?.state),
     clear(){manager=null;save(null)}

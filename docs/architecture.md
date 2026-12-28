@@ -33,7 +33,13 @@ sequenceDiagram
     end
 ```
 
-普通聊天分支只记录处理归属。`room_facts` 提供会话内的只读快照，`xiaoluo_room` 提供会议读写。目前没有让普通对话 Agent 追加派工的工具。直接修改队列表会破坏去重和授权边界。自然语言后续指代、跨端接力传文件需要单独设计和验证。
+普通聊天分支记录处理归属。在开启自然语言派工的已绑定私聊中，[上下文解析](../plugin/src/conversation/context.mjs)可从紧邻的上一条消息提取一个公开网页对象。[请求仓储](../plugin/src/persistence/request-repository.mjs)在派工事务中复核绑定、时效和来源编号。设备和执行意图必须来自当前消息。`room_facts` 提供会话内的只读快照，`xiaoluo_room` 提供会议读写。目前没有让普通对话 Agent 追加派工的工具。直接修改队列表会破坏去重和授权边界。跨端接力只传文字摘要。
+
+## 会议与派工共用连接
+
+Mac 面板经 [进程内通道](../plugin/src/conversation/meeting-transport.mjs) 调用已配对接收器。服务器面板在本进程直接调用 [会议服务](../plugin/src/server/chat.mjs)。两条调用在同一个 [消息仓储](../plugin/src/persistence/chat-repository.mjs) 汇合。作者由入口确定。会议请求只能收发消息，不能领取任务或批准操作。等待新消息期间不占用任务执行槽和数据库事务。
+
+`chatPoll` 以代次和游标读取窗口，`chatSend` 以作者和发送编号去重。消息接收编号、助手读取记录、实际任务回报各自有独立的含义。迁移步骤见[会议记录迁移](migration.md)。
 
 ## 代码从哪里读
 
@@ -60,4 +66,4 @@ MySQL 保存每个来源、记录类型和业务键的**最新投影**。同一�
 
 ## 修改后怎样验证
 
-`npm run check` 覆盖仓储事务、[跨层依赖](../test/architecture.test.mjs)、签名和防重、[会话绑定](../test/collaboration.test.mjs)、插件包内容、安装器及中继。MySQL 事务测试需要本地临时实例。上线前在独立目录验证旧队列迁移、备份恢复和真实设备交付，避免重放历史单。
+`npm run check` 覆盖仓储事务、[跨层依赖](../test/architecture.test.mjs)、签名和防重、[会话绑定](../test/collaboration.test.mjs)、插件包内容、安装器及会议重连。MySQL 事务测试需要本地临时实例。上线前在独立目录验证旧队列迁移、备份恢复和真实设备交付，避免重放历史单。

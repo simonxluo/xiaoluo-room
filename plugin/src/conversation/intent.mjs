@@ -1,5 +1,6 @@
 import words from '../facts.config.json' with {type:'json'};
 import {factQuery} from './fact-query.mjs';
+import {contextRequest,pageReference} from './context.mjs';
 import {deliveryLabel,dependencyLabel} from '../console-view.mjs';
 
 // The bridge authenticates the original, unquoted private event. This module
@@ -7,10 +8,10 @@ import {deliveryLabel,dependencyLabel} from '../console-view.mjs';
 const clarify=text=>({kind:'clarify',text});
 const scopeQuestion='请说明要在哪台设备上检查什么。我还没有派发任务。';
 const recordQuestion='请用“房间 #编号”或“任务 编号”查询记录。未派发新任务。';
-const restrictions=/(?:不|(?<!分)别|勿|禁止|无需|避免|暂停|暂缓|取消|停止|稍后|等等|先等|仅限|只能用|只用|只允许)/u;
+const restrictions=/(?:不|(?<!分)别|勿|禁止|无需|避免|暂停|暂缓|取消|停止|稍后|等等|先等|等我|先确认|先问过?我|确认后再|仅限|只能用|只用|只允许)/u;
 const quoted=/^>|[\r\n\u2028\u2029\x60「」『』“”"'‘’]|[。!?].|mac(?:地址| address\b)|快问|如果|假如|假设|举例|翻译|转述|这句话|他说|她说|群里|别人说|转发|引用|建议|解释/u;
 const record=s=>words.readOnlyTerms.some(term=>s.includes(term)) ||
-  /room(?:记录|#)|任务(?:的?(?:状态|结果|历史|记录|列表|清单|编号|摘要)|#)|#[0-9]/u.test(s);
+  /room(?:记录|#)|任务(?:的?(?:状态|结果|历史|记录|列表|清单|编号|摘要)|#)|上下文|历史会话|聊天内容|之前的?对话|执行记录|的结果$|#[0-9]/u.test(s);
 const recordSubject=s=>record(s) || /(?:任务|结果|队列)/u.test(s);
 const relayHelp='接力只传当前步骤的简短文字摘要，不传文件或工具权限。请在已绑定的本人私聊中另发一条独立消息，按方向选一行并替换任务内容。\n/协作 接力 server mac <任务>\n/协作 接力 mac server <任务>\n未派发任务。';
 
@@ -36,9 +37,9 @@ const normalized=text=>text.trim().normalize('NFKC').toLowerCase()
 // It cannot turn an ordinary question, quote or a refusal into a device job.
 export function mediaCandidate(text,plan) {
   const s=normalized(text);
-  if(plan && (plan.kind!=='work' || mac.test(s) || read.test(s) || !/本地(?:素材|视频|照片|图片|音频)/u.test(s)))return false;
-  return text.length<=2000 && !!s && !s.startsWith('/') && !quoted.test(s) && !restrictions.test(s) &&
-    !question.test(s) && !recordSubject(s) && !server.test(s) && !s.includes('接力');
+  if(plan && (plan.kind!=='work' || read.test(s) || !/本地(?:素材|视频|照片|图片|音频)/u.test(s)))return false;
+  return text.length<=2000 && !!s && !s.startsWith('/') && !s.includes('://') && !quoted.test(s) && !restrictions.test(s) &&
+    !question.test(s) && !recordSubject(s) && !mac.test(s) && !server.test(s) && !s.includes('接力');
 }
 const locationQuestion='请确认允许使用的设备和可传送的内容。我还没有派发任务。';
 const mac=/(?<![a-z0-9])mac(?:os)?(?![a-z0-9])|苹果电脑|家里的?电脑/u;
@@ -88,6 +89,8 @@ export function planIntent(text,{automatic=false}={}) {
   if (status) return status;
   const facts=factQuery(s);
   if(facts)return facts;
+  const follow=contextRequest(text);
+  if(follow)return automatic?clarify(scopeQuestion):follow;
   const hasMac=mac.test(s)||/本地(?:素材|资源|视频|照片|文件|项目)/u.test(s);
   const hasServer=server.test(s);
   if(!automatic && !hasMac && !hasServer)return null;
@@ -114,6 +117,8 @@ export function planIntent(text,{automatic=false}={}) {
   if(check?recordSubject(s):record(s))return clarify(recordQuestion);
   if (!op) return fallback;
   const object=body.slice(op[0].length).replace(/^(?:一下|下|一下子)/u,'');
+  if(!s.includes('://') && (pageReference.test(object) || /网页|链接|网址|页面|主页|\burl\b/u.test(object)))
+    return clarify(scopeQuestion);
   if (!/[\p{L}\p{N}]/u.test(object) || /^(?:为什么|原因|怎么回事|啥情况)[?。!]*$/u.test(object)) return clarify(scopeQuestion);
   if (/(?:正常|异常|失败|成功|完成|了|没|出错|报错|进度|测试中|执行中|运行中|升级中|安装中|到哪里)[。!]*$/u.test(body)) return fallback;
   if (question.test(body) && !(check && /磁盘|硬盘|存储|cpu|内存|显存|日志|进程|目录|文件|服务状态/u.test(body)
@@ -127,6 +132,7 @@ export function planIntent(text,{automatic=false}={}) {
 // interpretation as the main path, never downgrade a device request to chat.
 export function quickIntent(text) {
   const plan=planIntent(text);
+  if(plan?.kind==='context')return clarify(scopeQuestion);
   if(plan && !['work','compare'].includes(plan.kind))return plan;
   const s=normalized(text);
   if(recordSubject(s))return clarify(recordQuestion);
