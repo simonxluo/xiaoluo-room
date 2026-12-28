@@ -40,7 +40,10 @@ try{
   write(old,'export const old=true')
   write(join(profile,'package.json'),'{}')
   write(join(profile,'pnpm-lock.yaml'),'unchanged')
-  write(client,'export class HarnessClient { async ensureRunning(){} async createSession(){} async ask(){} }')
+  write(client,`export class HarnessClient {
+    async ensureRunning(){} async createSession(){} async ask(){}
+    async listModels(){return {groups:[]}} async selectSessionModel(){} async getSessionModels(){}
+  }`)
   write(join(im,'plugin-src/host/harness-connection.mjs'),'export function harnessConnection(){return {}}')
   write(journal,JSON.stringify({id:job,step:0,phase:'started',expires:Date.now()+60000}))
   writeFileSync(join(bin,'curl'),'#!/bin/bash\ncp "$ASSETS/${!#}" "${!#}"\n',{mode:0o700})
