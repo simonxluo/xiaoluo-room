@@ -9,6 +9,7 @@ test('room tab isolates an aborted status read and never resubmits a draft',asyn
   const doc=new EventTarget(),effects=[],calls=[],slots=[];
   let cursor=0;
   const react={
+    memo:component=>component,
     createElement:(type,props,...children)=>typeof type==='function'?type(props):{type,props,children},
     useState(v){const i=cursor++;if(!(i in slots))slots[i]=v;return [slots[i],x=>slots[i]=typeof x==='function'?x(slots[i]):x]},
     useEffect(fn){effects.push(fn)},useLayoutEffect(){},useRef(v){return slots[cursor++]??={current:v}}
