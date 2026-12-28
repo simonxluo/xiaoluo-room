@@ -12,6 +12,13 @@ const sensitive = [
 export function safeText(text) {
   return typeof text === 'string' && !sensitive.some(re=>re.test(text));
 }
+// Check the entire stored value before reducing it for the owner list.
+export function ownerText(value,limit) {
+  if(typeof value!=='string')return null;
+  if(!safeText(value))return '内容已隐藏';
+  if(!limit || value.length<=limit)return value;
+  return value.slice(0,limit).replace(/[\ud800-\udbff]$/,'');
+}
 export function permittedText(text) {
   if (!safeText(text)) throw Error('sensitive text blocked');
   return text;

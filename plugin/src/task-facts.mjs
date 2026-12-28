@@ -21,6 +21,16 @@ export function excerpt(value,limit=env.facts.summaryChars) {
   return chars.length<=limit?text:chars.slice(0,limit-1).join('')+'…';
 }
 
+// A numbered lookup may keep the verified report's own line breaks. Redact
+// before clipping and mark the omission so a partial report never looks whole.
+export function quote(value,limit=env.facts.detailChars) {
+  if(!approvalText(value))return '内容已隐藏';
+  const text=value.replace(/\r\n?/gu,'\n').replace(/\t/gu,' ').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u2028\u2029]/gu,'')
+    .split('\n').map(line=>line.trimEnd()).join('\n').replace(/\n{3,}/gu,'\n\n').trim();
+  const chars=Array.from(text);
+  return chars.length<=limit?text:chars.slice(0,limit).join('')+'…（已截断，完整内容见控制台）';
+}
+
 function approvalPhase(row,state,now) {
   if(!row)return 'none';
   if(row.ended!=null)return Object.hasOwn(approvalLabels,row.outcome)?row.outcome:'unconfirmed';
@@ -42,7 +52,7 @@ function phase(j,approval) {
   })[j.execution] || '状态待核对';
 }
 
-function stepFact(q,binding,{id,originTarget},now) {
+function stepFact(q,binding,{id,originTarget},now,detail=false) {
   const j=q.jobs.fact(binding,id);
   // A read must not sweep the queue, move an approval deadline, or create
   // a delivery. Reflect the same expiry boundary as the scheduler.
@@ -63,7 +73,7 @@ function stepFact(q,binding,{id,originTarget},now) {
     execution:state.execution,delivery:state.delivery,deliveryIssue:j.deliveryIssue,
     verifiedReceipt:!!receipt,accepted,lateEvidenceAt:j.lateEvidenceAt,
     progress:j.state==='running' && j.progress?excerpt(j.progress):null,
-    summary:receipt?excerpt(receipt.text):null
+    summary:receipt?(detail?quote(receipt.text):excerpt(receipt.text)):null
   };
 }
 
@@ -94,7 +104,9 @@ export function taskFacts(q,binding,{prefix,target,today=false,limit=env.facts.t
     // A comparison is always created with the Mac task as its primary ID.
     if(members.length===2 && members[1].originTarget==='mac')members.reverse();
     for(const item of members)seen.add(item.id);
-    tasks.push({id:members[0].id,comparison:!!row.peer,steps:members.map(item=>stepFact(q,binding,item,now))});
+    // Only an explicit task number returns the longer multi-line report.
+    // Lists and agent facts keep the short single-line summary.
+    tasks.push({id:members[0].id,comparison:!!row.peer,steps:members.map(item=>stepFact(q,binding,item,now,prefix!=null))});
   }
   return {status:tasks.length>1?'many':tasks.length?'one':'none',tasks,more:false};
 }
@@ -114,7 +126,7 @@ function describeStep(j,comparison,compact){
   if(renewed)parts.push('第 '+(j.step+1)+' 步仅续期投递');
   const delivery=deliveryLabel({delivery:j.delivery,deliveryIssue:j.deliveryIssue,accepted:j.accepted});
   if(delivery)parts.push(delivery);
-  if(!compact && j.summary)parts.push('摘要「'+j.summary+'」');
+  if(!compact && j.summary && !j.summary.includes('\n'))parts.push('摘要「'+j.summary+'」');
   return parts.join(' · ');
 }
 
@@ -127,7 +139,10 @@ export function taskFactsText({status,tasks,more},{brief=false}={}) {
   for(const {comparison,steps} of tasks){
     const {shortId,goal}=steps[0];
     lines.push(shortId+' · '+(comparison?'双端对比 · ':'')+(compact?excerpt(goal,48):goal));
-    for(const step of steps)lines.push(describeStep(step,comparison,compact));
+    for(const step of steps){
+      lines.push(describeStep(step,comparison,compact));
+      if(!compact && step.summary?.includes('\n'))lines.push('摘要「\n'+step.summary.split('\n').map(line=>'│ '+line).join('\n')+'\n」');
+    }
     if(comparison && steps.length===1)lines.push('另一端暂无可核对的记录。');
   }
   if(more)lines.push('还有更早的任务，可按编号查询。');

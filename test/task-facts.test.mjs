@@ -190,8 +190,25 @@ test('redaction precedes clipping and long reports are bounded by the shared set
   assert.equal(first().goal,'内容已隐藏');
   assert.equal(first().summary,'内容已隐藏');
   const b=remember(job(2));
-  claim(b);submit(b,'finish','测'.repeat(env.facts.summaryChars+10));
-  assert.equal(Array.from(first({prefix:b.id}).summary).length,env.facts.summaryChars);
+  claim(b);submit(b,'finish','测'.repeat(env.facts.detailChars+10));
+  // Lists stay short. A numbered lookup is longer but still bounded and marked.
+  assert.equal(Array.from(first().summary).length,env.facts.summaryChars);
+  const detail=first({prefix:b.id}).summary;
+  assert.ok(detail.startsWith('测'.repeat(env.facts.detailChars)));
+  assert.match(detail,/已截断/);
+});
+
+test('a numbered lookup keeps the verified line breaks; lists and agent facts stay single-line',t=>{
+  const {first,remember,claim,submit,facts}=fixture(t);
+  const a=remember(job(1));
+  claim(a);submit(a,'finish','第一段\r\n\r\n\r\n\r\n- 要点一  \n- 要点二\u2028尾');
+  const detail=first({prefix:a.id}).summary;
+  assert.equal(detail,'第一段\n\n- 要点一\n- 要点二尾');
+  assert.match(taskFactsText(facts({prefix:a.id})),/摘要「\n│ 第一段\n│ \n│ - 要点一\n│ - 要点二尾\n」/);
+  assert.doesNotMatch(first().summary,/\n/);
+  const b=remember(job(2));
+  claim(b);submit(b,'finish','password=abc\n第二行');
+  assert.equal(first({prefix:b.id}).summary,'内容已隐藏');
 });
 
 test('a short ID is unique even against older tasks and excluded devices',t=>{

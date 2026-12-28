@@ -1,7 +1,7 @@
 import {requestRepository,requestSchema} from './request-repository.mjs';
 import {configureFence} from './write-fence.mjs';
 import {defaults,schema} from './room-config.mjs';
-import { safeText } from './privacy.mjs';
+import { safeText, ownerText } from './privacy.mjs';
 import { readResult, reviewRequired, resultState, isTerminal, validRelaySummary } from './results.mjs';
 import {accessPolicy} from './access.mjs';
 import {jobRepository} from './job-repository.mjs';
@@ -614,7 +614,8 @@ export class Queue {
         const job = dependencyView(this,predecessor,verified,{
           ...j,
           ...resultState(row),
-          outcomeNote:j.outcome ? note.slice(0,400) : null,
+          outcomeNote:j.outcome && j.outcome!=='unpaired' ? ownerText(note,400) : null,
+          outcomeChars:j.outcome && j.outcome!=='unpaired' ? note.length : 0,
           canExtend:!!plan.renewal,
           progress:this.pairingIssue(row,plan) || j.progress
         });

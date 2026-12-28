@@ -1,10 +1,10 @@
-import {approvalText} from './privacy.mjs';
+import {approvalText,ownerText} from './privacy.mjs';
 import {excerpt,taskFacts,taskFactsText} from './task-facts.mjs';
 import {bindingOf} from './request-repository.mjs';
 import {schema} from './room-config.mjs';
 import {hash,requireThat} from './utils.mjs';
 import {publicKey} from './auth.mjs';
-import {download} from './files.mjs';
+import {download,validate} from './files.mjs';
 import {legacyProtocol,receiverFeatures} from './features.mjs';
 import {effectiveMinutes} from './preferences.mjs';
 import {acceptParent,dependencyView,matchedReceipt} from './dependencies.mjs';
@@ -212,6 +212,18 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
       const detail=accepted?'前项已验收。':result.delivery==='unsent'?'系统不会自动重发。':'仅核对回执，内容正确性仍需核对。';
       return head+' · 结果与执行回执一致，'+delivery+'。'+detail+'\n'+excerpt(step.text,400);
     },
+    // Owner-only, read-only and per task. Never return a handoff note,
+    // approval arguments, receipts or paths. A note is shown only when this
+    // step recorded a real outcome for it.
+    jobDetail(id){
+      requireThat(ready() && typeof id==='string' && /^[a-f0-9]{32}$/.test(id));
+      const j=q.get(id);
+      requireThat(j && !j.diagnostic && j.goal!=='（旧记录已归档）','not found');
+      const outcome=q.jobs.stepOutcome(id,j.step);
+      return {id,step:j.step,target:j.target,state:j.state,updated:j.updated,outcome,
+        goal:ownerText(j.goal),text:ownerText(readResult(j.result)?.text),
+        outcomeNote:outcome && outcome!=='unpaired'?ownerText(j.note):null};
+    },
     approvalState:()=>approvalState(),
     approvalHistoryFor(query){
       requireThat(ready());
@@ -228,8 +240,14 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
       const jobs=q.recent(pin).map(({result,...j})=>{
         const output = readResult(result);
         const storageState=output?.artifact && q.files && q.jobs.storageState(j.id);
-        return {...j,...(storageState?{storageState}:{}),goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
-          file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};
+        let original;
+        if(output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000){
+          try{original=validate(output.artifact).original}catch{/* Invalid legacy attachment. */}
+        }
+        // Lengths let the console mark an omission. Full text is read on demand.
+        return {...j,...(storageState?{storageState}:{}),goal:ownerText(j.goal,96)??'',goalChars:j.goal.length,
+          text:ownerText(output?.text,400)??undefined,textChars:output?.text?.length??0,file:!!original,
+          ...(original?{fileExt:original.ext,fileBytes:original.size}:{})};
       });
       return {...approvalState(jobs),preferences:prefs.state(receiver.current()),macSettings:settings.state(receiver.worker),capacity:resources,dispatch,jobs,dependenciesVersion:1};
     },

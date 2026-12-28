@@ -1,5 +1,5 @@
 {
-  "version": "2.16.0",
+  "version": "2.16.1",
   "desktop": {
     "home": ".dsh",
     "state": "Library/Application Support/XiaoluoRoom",
@@ -19,6 +19,7 @@
   "facts": {
     "taskLimit": 4,
     "summaryChars": 240,
+    "detailChars": 1200,
     "meetingWindow": 100,
     "macWakeNames": "mac,mac小罗,小罗(mac),苹果电脑",
     "meetingMaxAgeMs": 86400000,

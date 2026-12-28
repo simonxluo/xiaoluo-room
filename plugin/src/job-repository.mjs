@@ -45,6 +45,7 @@ export function jobRepository(q) {
   return {
     bindPrincipal,pair,busyForUpdate,reschedule,
     relay:id=>!!q.one('SELECT 1 FROM relay_jobs WHERE id=?',id),
+    stepOutcome:(id,step)=>q.one('SELECT outcome FROM step_reports WHERE id=? AND step=?',id,step)?.outcome??null,
     hasRoot: id=>!!q.one('SELECT 1 FROM roots WHERE id=?',id),
     submission: id=>q.one('SELECT minutes,accepted FROM submissions WHERE id=?',id),
     matching: (prefix,binding)=>q.db.prepare(`SELECT j.* FROM jobs j
