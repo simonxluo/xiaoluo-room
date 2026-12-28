@@ -1,7 +1,7 @@
 // Protect the live scheduler from accidental out-of-band SQL writes. The
 // marker is visible only inside the current SQLite write transaction. This
 // is an integrity check, not an OS boundary against a database administrator.
-const tables=['jobs','roots','seen','submissions','job_access','job_limits','room_inbound'];
+const tables=['jobs','roots','seen','submissions','job_access','job_limits','room_inbound','relay_jobs'];
 const mutations=['INSERT','UPDATE','DELETE'];
 export function configureFence(db,enable){
   db.exec('CREATE TABLE IF NOT EXISTS room_write_scope(singleton INTEGER PRIMARY KEY CHECK(singleton=1))');

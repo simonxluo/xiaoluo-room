@@ -1,3 +1,4 @@
+import words from './facts.config.json' with {type:'json'};
 import {factQuery} from './fact-query.mjs';
 import {deliveryLabel,dependencyLabel} from './console-view.mjs';
 
@@ -5,10 +6,41 @@ import {deliveryLabel,dependencyLabel} from './console-view.mjs';
 // only classifies its text. Never turn a Room reply into another instruction.
 const clarify=text=>({kind:'clarify',text});
 const scopeQuestion='请说明要在哪台设备上检查什么。我还没有派发任务。';
+const recordQuestion='请用“房间 #编号”或“任务 编号”查询记录。未派发新任务。';
+const restrictions=/(?:不|(?<!分)别|勿|禁止|无需|避免|暂停|暂缓|取消|停止|稍后|等等|先等|仅限|只能用|只用|只允许)/u;
+const quoted=/^>|[\r\n\u2028\u2029\x60「」『』“”"'‘’]|[。!?].|mac地址|快问|如果|假如|假设|举例|翻译|转述|这句话|他说|她说|群里|别人说|转发|引用|建议|解释/u;
+const record=s=>words.readOnlyTerms.some(term=>s.includes(term)) ||
+  /room(?:记录|#)|任务(?:的?(?:状态|结果|历史|记录|列表|清单|编号|摘要)|#)|#[0-9]/u.test(s);
+const recordSubject=s=>record(s) || /(?:任务|结果|队列)/u.test(s);
+const relayHelp='接力只传当前步骤的简短文字摘要，不传文件或工具权限。请在已绑定的本人私聊中另发一条独立消息，按方向选一行并替换任务内容。\n/协作 接力 server mac <任务>\n/协作 接力 mac server <任务>\n未派发任务。';
+
+export function relayIntent(text,standalone) {
+  const match=/^\/协作[ \t]+接力[ \t]+(server|mac)[ \t]+(server|mac)[ \t]+([^\r\n\u2028\u2029]+)$/iu.exec(text);
+  const goal=match?.[3].trim();
+  const request=goal?.normalize('NFKC').toLowerCase().replace(/\s/gu,'');
+  // A limitation on local edits or file transfer is compatible with a text
+  // relay. A refusal to hand off or to run the task itself is not.
+  const denied=/(?:不(?:要|能|得|准|可|用|需要|允许)?|禁止|勿|别|暂缓|取消|无需)(?:再|先|继续)?(?:转交|交接|接力|转给|交给|派给|移交|执行|启动|派发)|(?:仅限|留在|只在|只看|只用)(?:本机|mac|服务器|server)|只是问问/u;
+  const example=/^(?:<任务>|任务内容|\/协作|>|[“‘「『"'\x60])|引用|转述|转发(?:消息|原话)|(?:他|她|对方|别人)说/u;
+  if(!standalone || !request || match[1].toLowerCase()===match[2].toLowerCase() ||
+      !/[\p{L}\p{N}]/u.test(request) || denied.test(request) || example.test(request))
+    return clarify(relayHelp);
+  return {kind:'relay',target:match[1].toLowerCase(),goal};
+}
+
+const normalized=text=>text.trim().normalize('NFKC').toLowerCase().replace(/[ \t]+/gu,'').replace(filler,'');
+// An optional media adapter may recognise additional standalone media requests.
+// It cannot turn an ordinary question, quote or a refusal into a device job.
+export function mediaCandidate(text,plan) {
+  const s=normalized(text);
+  if(plan && (plan.kind!=='work' || mac.test(s) || read.test(s) || !/本地(?:素材|视频|照片|图片|音频)/u.test(s)))return false;
+  return text.length<=2000 && !!s && !s.startsWith('/') && !quoted.test(s) && !restrictions.test(s) &&
+    !question.test(s) && !recordSubject(s) && !server.test(s) && !s.includes('接力');
+}
 const locationQuestion='请确认允许使用的设备和可传送的内容。我还没有派发任务。';
 const mac=/(?<![a-z0-9])mac(?:os)?(?![a-z0-9])|苹果电脑|家里的?电脑/u;
-const server=/服务器|服务端|云端|linux|nginx|systemd/u;
-const question=/为什么|怎么|怎样|何时|如何|是否|能否|可否|多久|几(?:号|分|秒|时|小时|天|日|周|月|年|次|个)|[?吗么嘛呢]|了没|完没|没有/u;
+const server=/(?<![a-z0-9])server(?![a-z0-9])|服务器|服务端|云端|linux|nginx|systemd/u;
+const question=/为什么|怎么|怎样|何时|为何|如何|是否|能否|可否|多久|多少|多长|难道|哪|啥|几(?:号|分|秒|时|小时|天|日|周|月|年|次|个)|[?吗么嘛呢]|了没|完没|没有/u;
 const read=/^(?:检查|查看|查一下|查下|查查|看看|看一下|看下|查询|获取|读取|读一下|读下|列出|统计|核对|检测|自查|自检|调取|找一下|查)/u;
 const action=/^(?:打开|导出|生成|剪辑|转码|渲染|处理|整理|发送|发一下|运行|执行|测试|安装|更新|升级|备份|下载|跑|把)/u;
 const filler=/^(?:小罗(?!\(),?)?(?:请|麻烦)?(?:你)?(?:帮我|给我|替我)?/u;
@@ -46,45 +78,61 @@ function comparison(s) {
 export function planIntent(text,{automatic=false}={}) {
   if (typeof text!=='string'||!text.trim()) return null;
   if (text.trim().startsWith('/')) return automatic?clarify(scopeQuestion):null;
-  let s=text.trim().normalize('NFKC').toLowerCase().replace(/[ \t]+/gu,'').replace(filler,'');
-  if (text.length>2000 || /[\r\n\u2028\u2029\x60「」『』“”"'‘’]|[。!?].|mac地址|快问|如果|假如|假设|举例|翻译|转述|这句话|他说|她说|群里|别人说|转发|引用|建议|解释/u.test(s))
-    return automatic?clarify(scopeQuestion):null;
+  let s=normalized(text).replace(/[?。!.,]+$/u,end=>end.includes('?')?'?':'');
+  const fallback=automatic?clarify(scopeQuestion):null;
+  if (text.length>2000 || quoted.test(s))return fallback;
   const status=snapshot(s);
   if (status) return status;
   const facts=factQuery(s);
   if(facts)return facts;
   const hasMac=mac.test(s)||/本地(?:素材|资源|视频|照片|文件|项目)/u.test(s);
   const hasServer=server.test(s);
-  if (!automatic && !hasMac && !hasServer) return null;
-
-  // Drop only an exact availability preamble. Keep the entire request as the
-  // goal so the worker checks every item, even if the receiver is online.
+  if(!automatic && !hasMac && !hasServer)return null;
+  if (hasMac && hasServer) {
+    const pair=comparison(s);
+    if(pair)return pair;
+    if(/(?:先|然后|之后|再|接力|交给|转给|交接)/u.test(s))return clarify(relayHelp);
+    return clarify('要分别只读对比哪些指标，还是只在一台设备上执行？我还没有派发任务。');
+  }
+  // A device status preamble can precede a concrete local check. Revalidate
+  // the remaining request; a limitation on either part cannot be discarded.
   const compound=/^([^,]+),(?:顺便|再|同时)(.+)$/u.exec(s);
   if (compound && snapshot(compound[1])) {
     s=compound[2].replace(filler,'');
-    if (!read.test(s) || (hasMac && hasServer)) return clarify(scopeQuestion);
+    if (!read.test(s)) return clarify(scopeQuestion);
   }
-  if (/(?:不|(?<!分)别|勿|禁止|不可|无需|避免|不能|不要|不许)(?:要|再|去|允许)?(?:使用|用|让|在|从|给|发|传|上传|转交|同步|拷贝|复制|访问|连接|调用|动|碰|走|派给|跨|出网|mac|服务器)|仅限|只能用|只用|只允许|不得/u.test(s))
-    return clarify(locationQuestion);
-  if (/不|(?<!分)别|勿|禁止|暂停|暂缓|取消|停止|稍后|等等|先等/u.test(s)) {
-    if (automatic || /不会派发任务/u.test(s)) return clarify(scopeQuestion);
-    return null;
-  }
-  if (hasMac && hasServer) return comparison(s) || clarify('要分别只读对比哪些指标，还是只在一台设备上执行？我还没有派发任务。');
   const body=s.replace(address,'').replace(filler,'').replace(/^(?:做|进行)(?:一次|个)?(?:四|4)项自[查检]/u,'自查四项');
   const check=read.exec(body);
   const op=check||action.exec(body);
-  if (!op) return null;
+  if(restrictions.test(s))return automatic || op || /禁止|只能用|只用|仅限|只允许|派发任务|(?:不要|停止|别|不能)(?:用|使用|检查|运行|执行|传输|转交)/u.test(s)
+    ?clarify(locationQuestion):null;
+  // An unrecognised record lookup must never fall through to a worker.
+  // Explicit /协作 mac and /协作 server assignments bypass this grammar.
+  if(check?recordSubject(s):record(s))return clarify(recordQuestion);
+  if (!op) return fallback;
   const object=body.slice(op[0].length).replace(/^(?:一下|下|一下子)/u,'');
-  if(check && /(?:回复|回信|答复|进度|协作记录|房间消息|任务(?:状态|结果|#|编号)|#[0-9])/u.test(object))
-    return clarify('请用“房间 #编号”或“任务 编号”查询记录。我还没有派发任务。');
   if (!/[\p{L}\p{N}]/u.test(object) || /^(?:为什么|原因|怎么回事|啥情况)[?。!]*$/u.test(object)) return clarify(scopeQuestion);
-  if (/(?:正常|异常|失败|成功|完成|了|没|出错|报错|进度|测试中|执行中|运行中|升级中|安装中|到哪里)[。!]*$/u.test(body)) return null;
+  if (/(?:正常|异常|失败|成功|完成|了|没|出错|报错|进度|测试中|执行中|运行中|升级中|安装中|到哪里)[。!]*$/u.test(body)) return fallback;
   if (question.test(body) && !(check && /磁盘|硬盘|存储|cpu|内存|显存|日志|进程|目录|文件|服务状态/u.test(body)
-      && /(?:还剩多少|有多少|占用多少|有哪些|是否运行|是否存在)\??$/u.test(body))) return null;
+      && /(?:还剩多少|有多少|占用多少|有哪些|是否运行|是否存在)\??$/u.test(body))) return fallback;
   if (/(?:四|4)项/u.test(body) && body.split(/[、,;和及]/u).length<4) return clarify('请列出要自查的四项内容，我再按这四项检查。');
-  if (!hasMac && !hasServer) return null;
+  if (!hasMac && !hasServer)return automatic?{kind:'work',goal:text.trim()}:null;
   return {kind:'work',target:hasMac?'mac':'server',goal:text.trim()};
+}
+
+// A quick question only has the supplied text. Use the same read-only
+// interpretation as the main path, never downgrade a device request to chat.
+export function quickIntent(text) {
+  const plan=planIntent(text);
+  if(plan && !['work','compare'].includes(plan.kind))return plan;
+  const s=normalized(text);
+  if(recordSubject(s))return clarify(recordQuestion);
+  if(restrictions.test(s) && (mac.test(s) || server.test(s) || /转交|转给|发送|传输|出网/u.test(s)))return clarify(locationQuestion);
+  const verb=action.exec(s)??read.exec(s);
+  if(plan || verb && verb[0].length<s.length ||
+    /进程|读文件|读取|执行|渲染|检查|磁盘|日志|查看|查一下|分支|插件|命令|自查|写入|目录|重启|内存|剩余空间|接收器|自检|调度器|cpu|gpu/u.test(s))
+    return clarify('快问只能讨论文字。要核对设备，请直接说需要检查的内容。');
+  return null;
 }
 
 export function deviceText(state,target) {

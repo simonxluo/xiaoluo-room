@@ -88,7 +88,9 @@ export function createLink(config) {
     let socket,proc,watchdog,stable,cancelBackfill,resolve,handshake=false
     const stage=windowOfMessages()
     const readyResult=new Promise(r=>{resolve=r})
-    const ctx=active={readyResult,dispose(){
+    // An invitation belongs to one live connection. The history generation,
+    // unlike this private identity, can survive a clean reconnect.
+    const ctx=active={connection:Symbol(),readyResult,dispose(){
       clearTimeout(watchdog);clearTimeout(stable);cancelBackfill?.()
       socket?.terminate();proc?.kill();resolve({ok:false})
     }}
@@ -249,5 +251,6 @@ export function createLink(config) {
       }catch{finish(false)}
     })
   }
-  return {status,probe,send,onMessage,start(){if(!retry)connect()},stop(){stopped=true;close();state='idle'}}
+  return {status,probe,send,onMessage,get connection(){return active?.connection},
+    start(){if(!retry)connect()},stop(){stopped=true;close();state='idle'}}
 }

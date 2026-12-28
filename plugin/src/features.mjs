@@ -19,6 +19,7 @@ export function receiverFeatures(worker) {
   return {
     known:modern || worker?.protocol===legacyProtocol,
     settings:minor>=threshold.settings,approvals,meeting:approvals && minor>=threshold.meeting,pool,reports,
+    relay:pool && minor>=threshold.relay,
     legacyApprovalLimit:approvals && minor<threshold.tiered,
     tiered:pool && minor>=threshold.tiered && (!reports || worker.approvalCapabilities?.policy==='tiered'),
     fixedMinutes:approvals && minor===threshold.approvals ? (Number(match[3])===0?5:15) : null

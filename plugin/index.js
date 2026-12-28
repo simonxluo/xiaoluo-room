@@ -124,8 +124,8 @@ export function waker(ctx,link,config,room) {
     const valid=room.reserveWake(true,direct)
     if(!valid)return
     if(full)queue.splice(replace,1)
-    const generation=link.status().generation
-    const current=()=>valid()&&link.status().generation===generation
+    const generation=link.status().generation, connection=link.connection
+    const current=()=>valid()&&link.connection===connection&&link.status().generation===generation
     const note='会议消息 #'+m.id+' '+m.who+' '+(direct?'指名找你':'仅通知')+'。'
     queue.push({direct,valid:current,until:Date.now()+60000,text:note+
       '用 read 的 id='+m.id+'、generation='+generation+' 精确读取。限频时依 retryAfterMs 等待后仅重试一次，缺失或代次变化则停止。'+
@@ -185,16 +185,20 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
     if(typeof enabled!=='boolean')return {ok:false}
     grant++;rate.manual(!enabled);return {ok:true}
   }
+  function canWake(direct,initializing=false){
+    const s=rate.state()
+    const granted=direct?s.policy.mentions:s.policy.groupNotices
+    return granted&&s.policy.assistantReplies&&(waking||initializing)&&!s.manual&&!s.pausedUntil
+  }
   function reserveWake(initializing=false,direct=true){
-    const enabled=()=>{
-      const s=rate.state()
-      const granted=direct?s.policy.mentions:s.policy.groupNotices
-      return granted&&s.policy.assistantReplies&&(waking||initializing)&&!s.manual&&!s.pausedUntil
-    }
-    if(!enabled()||direct&&now()<nextWake)return
+    if(!canWake(direct,initializing)||direct&&now()<nextWake)return
     if(direct)nextWake=now()+rate.policy().wakeSeconds*1000
     const current=grant
-    return ()=>enabled()&&grant===current
+    return ()=>canWake(direct,initializing)&&grant===current
+  }
+  function setWaking(value){
+    waking=value
+    if(!waking)invitation=undefined
   }
   async function execute(args,exec){
     if(exec?.signal?.aborted)return {ok:false,reason:'aborted'}
@@ -216,7 +220,8 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
         if(!generation || args.generation!==generation)return {ok:false,reason:'generation-changed'}
         const item=messages.find(m=>m.id===id)
         if(!item || !peer(role,item.who) || !invited(item.text) || !rate.policy().mentions ||
-          (scheduled && (!waking || invitation?.id!==id || invitation.generation!==generation || invitation.grant!==grant)))
+          (scheduled && (!waking || invitation?.id!==id || invitation.generation!==generation ||
+            invitation.connection!==link.connection || invitation.grant!==grant)))
           return {ok:false,reason:'not-invited'}
         reply=generation+'/'+id
         if(replied.has(reply))return {ok:false,reason:'already-replied'}
@@ -228,6 +233,7 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
       if(reply)text='回复 #'+id+' '+text
       if(Buffer.byteLength(text)>8192 || (protocol==='sse/1' && text.trim().length>4000))return {ok:false}
       const refused=rate.reserve(key)
+      if(refused?.reason==='hourlyLimit')invitation=undefined
       if(refused)return refused
       if(reply){
         // A lost acknowledgement does not authorize a second response.
@@ -241,13 +247,13 @@ export function meeting(link,now=Date.now,store,alert,config={}) {
       if(now()<nextRead)return {ok:false,retryAfterMs:nextRead-now()}
       nextRead=now()+rate.policy().readSeconds*1000
       const result=read(snapshot,args,exec,rate.policy().batchSize)
-      if(scheduled && id && args.generation===generation && result.untrustedMessages.length)
-        invitation={id,generation,grant}
+      if(scheduled && state==='online' && id && args.generation===generation && result.untrustedMessages.length && canWake(true))
+        invitation={id,generation,grant,connection:link.connection}
       return result
     }
     return {state,role,nextRetry,count:messages.length,cursor,generation,version,protocol,gap:meetingGap(snapshot),...rate.state(),waking}
   }
-  return {status,allow,execute,configure,reserveWake,setWaking:value=>{waking=value},
+  return {status,allow,execute,configure,reserveWake,setWaking,
     onPanel:fn=>{panel=fn},send:text=>link.send(text,m=>panel?.(m)),probe:()=>link.probe()}
 }
 const initializers = []

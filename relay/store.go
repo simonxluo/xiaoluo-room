@@ -50,10 +50,6 @@ type replayReader struct {
 	rows *sql.Rows
 }
 
-func replay(ctx context.Context, db *sql.DB, since int64) (*replayReader, int64, error) {
-	return replayWindow(ctx, db, since, 0)
-}
-
 func replayWindow(ctx context.Context, db *sql.DB, since, window int64) (*replayReader, int64, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

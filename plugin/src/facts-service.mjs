@@ -40,9 +40,16 @@ export function meetingText(plan,snapshot=read(),now=Date.now()) {
   if(view==='contact')return '服务器已连上 Room，可以给 Mac 留言。收到回复前无法确认对方已读。';
   if(facts.gap && facts.gap!=='window')return '会议记录有断层或编号已重置，暂时无法确认，请核对房间原文。';
   const {lastMac,question,markedReply}=facts;
+  if(view==='latest'){
+    const last=snapshot.messages.at(-1);
+    if(!last || !server(last)&&!mac(last))return '当前会议窗口没有可核对的最近发言。';
+    return (recent(last,now)?'':'历史记录，')+(mac(last)?'Mac':'服务器')+' '+when(last)+' '+quote(last);
+  }
   const item=id==null?lastMac:snapshot.messages.find(m=>m.id===id);
   if(id && (!item || !server(item) && !mac(item)))return '当前会议窗口无法核对 #'+id+'，不能据此判断是否回复。';
-  if(view==='content' || id && mac(item) && view==='reply'){
+  if(id && mac(item) && view==='reply')
+    return '房间 #'+id+' 是 Mac 发言，无法据此确认后续是否有人回复。';
+  if(view==='content' || id && mac(item) && view==='replyContent'){
     if(!item)return '当前会议窗口没有可核对的 Mac 发言。';
     const label=mac(item)?'Mac':'服务器';
     return (recent(item,now)?'':'历史记录，')+label+' '+when(item)+' '+quote(snapshot.messages.find(m=>m.id===item.id));
@@ -60,7 +67,7 @@ export function meetingText(plan,snapshot=read(),now=Date.now()) {
 export function factsText(room,source,plan) {
   if(plan.kind==='tasks')return (plan.today?'本会话今天提交的':'本会话最近的')+' Room 协作记录'+(plan.target?'（最初派给'+(plan.target==='mac'?' Mac':'服务器')+'）':'')+'。\n'+
     taskFactsText(room.taskFacts(source,plan));
-  if(plan.ambiguous || plan.view==='reply' && !plan.id && !plan.roomOnly){
+  if(!plan.id && (plan.ambiguous || plan.view==='reply' && !plan.roomOnly)){
     const note=plan.ambiguous?'你指的是哪条消息或任务？请发“房间 #编号”或“任务 编号”。\n':'';
     const tasks=room.taskFacts(source,plan.ambiguous?{}:{target:'mac'});
     return note+meetingText({view:'reply'})+'\n'+taskFactsText(tasks,{brief:true});

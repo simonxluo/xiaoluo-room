@@ -2,7 +2,7 @@ import https from 'node:https';
 import {pipeline} from 'node:stream/promises';
 import {createHash} from 'node:crypto';
 import COS from 'cos-nodejs-sdk-v5';
-import {requireThat} from '../src/queue.mjs';
+import {requireThat} from '../src/utils.mjs';
 
 export function cos({Bucket,Region,SecretId,SecretKey,SecurityToken}){
   requireThat(/^[a-z0-9-]+-\d+$/.test(Bucket) && /^[a-z]+-[a-z0-9-]+$/.test(Region) && SecretId && SecretKey);

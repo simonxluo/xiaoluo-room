@@ -27,6 +27,7 @@ export function fileHost(q,{media,inputs=()=>[],reserveBytes=8*1024**3},ready,pa
   const locate=(id,step,role)=>q.one('SELECT * FROM room_assets WHERE id=? AND step=? AND role=?',id,step,role);
   const same=(a,b)=>a && a.sha===b.sha && a.size===b.size && a.ext===b.ext;
   const catalogue=j=>{
+    if(q.jobs.relay(j.id))return [];
     const files=inputs(j);
     requireThat(Array.isArray(files) && files.length<=32);
     return files.map(({path,sha,size,ext,version})=>{

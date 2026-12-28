@@ -1,3 +1,4 @@
+import {isModelResult} from './results.mjs';
 import {schema} from './room-config.mjs';
 import {env} from './env.mjs';
 import {requireThat} from './utils.mjs';
@@ -26,7 +27,7 @@ export function schedulerService({q,signal,ready,options,prefs,approvals,approva
     try {
       const response = job.diagnostic ? {op:'finish',text:'服务器收件正常'} :
         await server({...job,expires,clock,approvalDetails:1,ownerReview,approvalWindowMs:windowMs},channel.exchange);
-      requireThat(['handoff','finish','failed','needs_input','needs_approval'].includes(response.op) && !response.filename);
+      requireThat(isModelResult(response.op) && !response.filename);
       q.submit('server',{...identity, op:response.op, text:response.text});
     } catch {
       try { q.submit('server',{...identity,op:'uncertain'}); } catch {}

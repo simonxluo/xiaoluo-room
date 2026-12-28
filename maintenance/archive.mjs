@@ -4,7 +4,7 @@ import {constants} from 'node:fs';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
 import {name} from '../src/files.mjs';
-import {requireThat} from '../src/queue.mjs';
+import {requireThat} from '../src/utils.mjs';
 
 const block=512, pad=n=>Math.ceil(n/block)*block, cap=4*1024**3;
 export const objectKey=batch=>'room-archive/v1/'+batch+'.tar';

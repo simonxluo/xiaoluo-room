@@ -86,6 +86,7 @@ export function mayExtend(job) {
 export function policySummary(row) {
   if (!row) return '';
   const reason = {
+    scoped:'受私聊范围限制，本步不自动继承 Full Access',
     'before-mode':'旧任务不继承新开的 Full Access', changed:'权限已切换，本步不继承新授权',
     'receipt-timeout':'设备回执超时，后续自动批准已停止',
     expired:'审批已过期', unconfirmed:'设备回执未确认', conflict:'设备回执冲突，请核对',
@@ -131,7 +132,7 @@ export function receiptTone(row) {
 export function receiptStatus(row) {
   if (row.conflictAt != null) return '设备回执冲突，请核对执行结果';
   if (cancellation(row) === 'cancelled-before-decision') return '任务已取消 · 本次申请未审批，无需处理';
-  if (cancellation(row) === 'cancelled-legacy') return '任务已取消，无需补批 · 旧记录无法确认是否授权';
+  if (cancellation(row) === 'cancelled-legacy') return '任务已取消，无需补批 · 旧记录无法确认是否授权，执行结果待核对';
   const {outcome, decision} = row;
   const timing = (row.receiptExpired ? '设备回执超时 · ' : row.expired ? '已超时 · ' : row.nearDeadline ? '接近时限 · ' : '') +
     (row.lateAt != null ? '迟到回执 · ' : '');
@@ -151,5 +152,5 @@ export function receiptStatus(row) {
   const result = {rejected:'已拒绝', cancelled:'审批已撤销', unavailable:'审批不可用'}[outcome];
   if (result) return timing + (source && decision !== 'reject' ? source + ' · 设备' : '') + result;
   const note = source ? source + '，设备未确认结果' : '审批已结束，设备未确认结果';
-  return timing + note + ' · 无法补批，请核对执行结果';
+  return timing + note + ' · 无法补批，请核对执行结果，勿重复执行';
 }

@@ -1,5 +1,5 @@
 import {env} from '../src/env.mjs';
-import {hash,requireThat} from '../src/queue.mjs';
+import {hash,requireThat} from '../src/utils.mjs';
 
 export async function connect(config) {
   const {default:mysql}=await import('mysql2/promise');

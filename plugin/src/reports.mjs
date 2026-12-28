@@ -5,10 +5,10 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { requireThat } from './utils.mjs';
 import { safeText } from './privacy.mjs';
+import { isTerminal } from './results.mjs';
 import { validate,name as mediaName } from './files.mjs';
 
 // Only signed, idempotent terminal reports are retryable. Never replay work or a claim.
-const terminal = new Set(['finish','handoff','uncertain','needs_input','needs_approval','failed']);
 const suffix = event => event.id+'-'+event.step;
 const file = (event,media=false) => (media?'upload-':'pending-')+suffix(event)+'.json';
 // listen() holds the device lock across restarts. Within that receiver, reserve
@@ -42,7 +42,7 @@ export async function save(path, value) {
   } finally { await unlink(tmp).catch(()=>{}); }
 }
 export function checked(event) {
-  requireThat(event && terminal.has(event.op) && /^[0-9a-f]{32}$/.test(event.id)
+  requireThat(event && isTerminal(event.op) && /^[0-9a-f]{32}$/.test(event.id)
     && Number.isSafeInteger(event.step) && event.step>=0 && event.protocol===protocol);
   requireThat(Object.keys(event).every(k=>['id','step','op','protocol','text','artifact'].includes(k)));
   if (event.op !== 'uncertain')

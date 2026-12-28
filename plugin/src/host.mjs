@@ -81,6 +81,7 @@ export function host({ origin, protectWrites=false, storage, ownerReview=false, 
   const versions=updates(q,catalog(releaseRoot),()=>receiver.current());
   const shared={q,origin,ready,options,prefs,settings,access,approvals,versions,signal};
   const receiver=deviceService({...shared,readFacts:data=>facts.remote(data)??{available:false},storage,root,send,waitMs,ownerReview});
+  q.macRelay=()=>receiver.features().relay;
   const delivery=deliveryService({q,matches,signal,options,roots,pace,link,send,split:storage?.splitDelivery});
   const scheduler=schedulerService({q,signal,ready,options,prefs,approvals,approvalStandby,
     receiver,delivery,server,capacity,ownerReview});

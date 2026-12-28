@@ -10,6 +10,7 @@
     "meeting": 4,
     "pool": 6,
     "tiered": 8,
-    "reports": 10
+    "reports": 10,
+    "relay": 16
   }
 }

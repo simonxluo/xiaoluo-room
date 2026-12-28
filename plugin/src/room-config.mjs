@@ -13,6 +13,20 @@ export function valid(k,v) {
   return typeof s.value==='boolean' ? typeof v==='boolean' :
     Number.isSafeInteger(v) && v>=s.min && v<=s.max;
 }
+
+// The v1 policy tag hashes the ordered JSON. Keep the wire allowlist independent
+// of the console field order and never include task or approval settings.
+export const meetingKeys=Object.freeze(['assistantReplies','mentions','groupNotices','hourlyLimit','pauseMinutes',
+  'wakeSeconds','duplicateSeconds','readSeconds','batchSize','probeSeconds']);
+export const pick=(keys,values)=>Object.fromEntries(keys.map(k=>[k,values[k]]));
+export const meetingPolicy=values=>pick(meetingKeys,values);
+export const meetingDefaults=Object.freeze(meetingPolicy(defaults));
+export function validMeetingPolicy(policy) {
+  return !!policy && typeof policy==='object' && !Array.isArray(policy) &&
+    Object.keys(policy).length===meetingKeys.length &&
+    meetingKeys.every(k=>Object.hasOwn(policy,k) && valid(k,policy[k]));
+}
+
 export function validatePatch(patch) {
   requireThat(patch && typeof patch==='object' && !Array.isArray(patch) &&
     Object.keys(patch).length && Object.entries(patch).every(([k,v])=>valid(k,v)));

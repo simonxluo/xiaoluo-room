@@ -1,3 +1,5 @@
+import {meetingDefaults} from './room-config.mjs';
+import {isTerminal} from './results.mjs';
 import {env} from './env.mjs';
 import {basename,dirname,resolve} from 'node:path';
 import {open,realpath} from 'node:fs/promises';
@@ -60,9 +62,7 @@ export function deviceService({q,ready,readFacts,options,prefs,settings,access,a
       requireThat(Object.keys(data).length===2 && Number.isSafeInteger(at) && Math.abs(now-at)<60000);
       const key='mac-room-limit-v1';
       const last=Number(q.setting(key)||0);
-      const policy=prefs.state(worker);
-      const limit=policy.meetingMac?options().hourlyLimit:60;
-      const pause=policy.meetingMac?options().pauseMinutes:5;
+      const {hourlyLimit:limit,pauseMinutes:pause}=prefs.state(worker).meetingMac?options():meetingDefaults;
       if (last&&at-last<pause*60000) return {notified:false,suppressed:true};
       q.set(key,String(at));
       const receipt=await send({id:hash('mac-room-limit:'+at).slice(0,32),msg_type:'text',content:{text:'⚠️ Mac 房间助手：过去一小时已尝试发言 '+limit+' 次，第 '+(limit+1)+' 次被拦截。已暂停自动发言和点名唤醒 '+pause+' 分钟。手动聊天和签名任务不受影响。'}});
@@ -85,9 +85,8 @@ export function deviceService({q,ready,readFacts,options,prefs,settings,access,a
       lastContact=q.now();
       return response;
     }
-    const terminal = ['finish','handoff','uncertain','needs_input','needs_approval','failed'];
-    requireThat(data && (['poll','status','claim','progress','handoff','finish','uncertain'].includes(data.op)
-      || (v3 && terminal.includes(data.op))));
+    const terminal=isTerminal(data?.op,v3);
+    requireThat(data && (['poll','status','claim','progress'].includes(data.op) || terminal));
     requireThat(Object.keys(data).every(k=>['op','id','step','text','artifact'].includes(k) ||
       (v3 && (k==='protocol' || data.op==='claim' && (k==='capabilities' || k==='fileV1' && q.files && storage.receive && data.fileV1===1)))));
     if (data.op === 'poll' || data.op === 'status') {
@@ -158,13 +157,14 @@ export function deviceService({q,ready,readFacts,options,prefs,settings,access,a
     if (data.artifact !== undefined) { requireThat(data.op === 'finish'); validate(data.artifact); }
     requireThat(paired === q.setting('mac'));
     // A cancelled step acknowledges disposal, never success. No state transition or delivery.
-    if (v3 && terminal.includes(data.op) && q.jobs.cancelled(data.id,data.step,'mac'))
+    if (v3 && terminal && q.jobs.cancelled(data.id,data.step,'mac'))
       return {protocol,state:'cancelled'};
     const lane = data.op!=='claim' ? 'any' : v3 ?
       (q.get(data.id)?.diagnostic ? 'diagnostic':features().pool&&q.quick(data.id)?'quick':'work') :
       (legacyProbe()?.id===data.id ? 'diagnostic':'any');
     const report=Object.hasOwn(data,'capabilities')?checkReceiverApprovals(worker,data.capabilities):null;
-    const state = v3 && terminal.includes(data.op) ? q.submit('mac',data) : q.transition('mac',{...data,lane});
+    if(data.op==='claim' && q.jobs.relay(data.id))requireThat(v3 && features().relay && report,'relay requires a capable Host');
+    const state = v3 && terminal ? q.submit('mac',data) : q.transition('mac',{...data,lane});
     if (report) worker.approvalCapabilities=report;
     lastContact=q.now();
     if (data.op !== 'progress') signal();
@@ -190,7 +190,7 @@ export function deviceService({q,ready,readFacts,options,prefs,settings,access,a
         ...(minutes>5?{approvalWindowMs:windowMs}:{}),
         ...(reserve?{approvalBudgetMs:reserve,media:pick(mediaKeys,options())}:{})};
     }
-    if (terminal.includes(data.op)) approvals.sweep();
+    if (terminal) approvals.sweep();
     return v3 ? {state,protocol,...layout} : {state};
   }
   return {

@@ -155,7 +155,7 @@ func TestRetentionAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = database(t, path)
-	rd, seq, err := replay(context.Background(), db, 0)
+	rd, seq, err := replayWindow(context.Background(), db, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestReadersSeeOneSnapshotDuringTrimming(t *testing.T) {
 	readers := make([]*replayReader, 8)
 	for i := range readers {
 		var high int64
-		readers[i], high, err = replay(context.Background(), db, 0)
+		readers[i], high, err = replayWindow(context.Background(), db, 0, 0)
 		if err != nil || high != historySize {
 			t.Fatalf("snapshot %d %v", high, err)
 		}

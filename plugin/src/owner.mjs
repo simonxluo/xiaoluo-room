@@ -1,4 +1,5 @@
-import {taskFacts} from './task-facts.mjs';
+import {approvalText} from './privacy.mjs';
+import {excerpt,taskFacts,taskFactsText} from './task-facts.mjs';
 import {bindingOf} from './request-repository.mjs';
 import {schema} from './room-config.mjs';
 import {hash,requireThat} from './utils.mjs';
@@ -8,7 +9,7 @@ import {legacyProtocol,receiverFeatures} from './features.mjs';
 import {effectiveMinutes} from './preferences.mjs';
 import {acceptParent,dependencyView,matchedReceipt} from './dependencies.mjs';
 import {dependencyLabel,deliveryLabel} from './console-view.mjs';
-import {resultState} from './results.mjs';
+import {readResult,resultState} from './results.mjs';
 
 export function ownerService({q,origin,ready,options,prefs,settings,access,approvals,versions,signal,
   receiver,capacity,roots,pace,storage}) {
@@ -18,16 +19,22 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     requireThat(key===bindingOf(origin()),'conversation changed');
     return key;
   }
-  function create({id,target,goal,minutes,diagnostic=false,quick=false,after,origin:source,localOnly=false,compare}) {
+  function relayEnabled(){
+    return options().handoffs>0 && !!q.setting('mac') && receiver.presence().pollFresh &&
+      receiver.features().relay && receiver.current()?.executorReady===true;
+  }
+  function create({id,target,goal,minutes,diagnostic=false,quick=false,after,origin:source,localOnly=false,compare,relay=false}) {
     requireThat(ready());
     requireThat(!diagnostic || (!source && !compare && goal==='连接检查'),
       'diagnostic accepts only a connection check');
     const key=hash(id).slice(0,32);
     const first=!q.jobs.hasRoot(key);
+    if(relay)requireThat(source && localOnly && !quick && !after && !compare && !diagnostic &&
+      approvalText(goal) && (!first || relayEnabled()),'explicit relay unavailable');
     if(!first && minutes==null)minutes=q.jobs.submission(key)?.minutes;
     const task={id:key,target,goal,after,quick,diagnostic,
       minutes:diagnostic||quick?schema.serverMinutes.min:minutes??options()[target+'Minutes'],
-      handoffs:quick||localOnly||compare?0:options().handoffs,restricted:!!localOnly||!!compare};
+      relay,handoffs:relay?1:quick||localOnly||compare?0:options().handoffs,restricted:!!localOnly||!!compare};
     const policy={rejectUnresolved:true,quickAvailable:!quick || (receiver.online() && receiver.features().pool && receiver.worker.executorReady)};
     let job;
     if(source){
@@ -105,6 +112,15 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     signal();
     return op === 'cancel' ? '已关闭后续交接和投递。已开始的外部操作请另行核对。' : '已续期 '+options().extendMinutes+' 分钟。';
   }
+  function lanes(resources){
+    const key = q.setting('mac');
+    const contact = receiver.online();
+    return {
+      mac:q.dispatch('mac',!key?'unpaired':!contact?'offline':!receiver.worker?'legacy':
+        receiver.worker.executorReady?'ready':'waiting'),
+      server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
+    };
+  }
   function approvalState(jobs) {
     requireThat(ready());
     const key=q.setting('mac'), contact=receiver.online();
@@ -115,7 +131,7 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
   }
   return {
     owner,create,
-    ...(origin?{origin,inbound,
+    ...(origin?{origin,inbound,relayEnabled,
       rejectUnbound(id){
         requireThat(ready());
         // Separate namespace from bindingOf([chat,session,workspace]).
@@ -141,17 +157,37 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     },
     scopedState(source){
       const binding=scope(source);
-      const snapshot=this.state();
-      const jobs=snapshot.jobs.filter(j=>{
-        const record=q.requests.route(j.id);
-        return record?record.binding===binding:['queued','running','paused','unknown','ready','sending'].includes(j.state);
-      }).map(j=>q.requests.route(j.id)?j:{id:j.id,target:j.target,state:j.state,step:j.step,updated:j.updated,diagnostic:j.diagnostic});
+      const resources=capacity(),dispatch=lanes(resources),jobs=[];
+      for(const j of q.recent()){
+        if(j.diagnostic)continue;
+        const route=q.requests.route(j.id);
+        const {id,target,state,step,updated,diagnostic}=j;
+        const base={id,target,state,step,updated,diagnostic};
+        if(!route){
+          if(['queued','running','paused','unknown','ready','sending'].includes(state))
+            jobs.push({...base,unbound:true});
+        }else if(route.binding===binding){
+          const {execution,delivery,deliveryIssue,deliveryUnknown,accepted}=j;
+          jobs.push({...base,execution,delivery,deliveryIssue,deliveryUnknown,accepted,
+            progress:j.progress?excerpt(j.progress):''});
+        }
+      }
       const visible=new Set(jobs.map(j=>j.id));
-      return {...snapshot,jobs,approvals:snapshot.approvals.filter(a=>visible.has(a.job))};
+      for(const [target,lane] of Object.entries(dispatch)){
+        if(!visible.has(lane.blockerId))lane.blockerId=null;
+        lane.queued=jobs.filter(j=>j.target===target && j.state==='queued').length;
+      }
+      return {jobs,dispatch,now:q.now(),online:receiver.online(),presence:receiver.presence(),
+        worker:receiver.current(),paired:!!q.setting('mac'),capacity:resources,
+        approvals:q.jobs.openApprovals(binding).filter(a=>visible.has(a.job))};
     },
     inspect(prefix,source){
       requireThat(ready() && typeof prefix==='string' && /^[a-f0-9]{8,32}$/.test(prefix));
-      const matches=q.jobs.matching(prefix,source?scope(source):undefined);
+      if(source){
+        const facts=taskFacts(q,scope(source),{prefix});
+        return facts.status==='none'?'本会话未找到该任务，请从控制台核对编号。':taskFactsText(facts);
+      }
+      const matches=q.jobs.matching(prefix);
       if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
       const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
       const issue=q.pairingIssue(j);
@@ -163,19 +199,18 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
       }
       if (!j.result) return head+' · '+({running:j.progress||'执行中',queued:'等待领取',cancelled:'已关闭',
         paused:j.progress||'已暂停',expired:'已到期',unknown:'执行结果待核对'}[j.state]||'暂无结果')+'，尚无可校验的结果。';
-      const {text}=JSON.parse(j.result);
       const deliveryIssue=q.jobs.deliveryIssue(j.id);
       const result=resultState({...j,quick:q.quick(j.id),deliveryIssue});
       const delivery=deliveryLabel({...result,state:j.state,deliveryIssue});
       if (result.execution==='needs_review')
         return head+' · 结果待核对，'+delivery+
-          '。请核对原设备记录，未自动重跑。\n'+text.slice(0,400);
+          '。请核对原设备记录，未自动重跑。';
       const step=matchedReceipt(q,j);
       if (!step)
         return head+' · 缺少匹配的执行回执，无法校验。'+delivery+'。';
       const accepted=q.dependencies.acceptedReceipt(j.id,step.step,step.digest);
       const detail=accepted?'前项已验收。':result.delivery==='unsent'?'系统不会自动重发。':'仅核对回执，内容正确性仍需核对。';
-      return head+' · 结果与执行回执一致，'+delivery+'。'+detail+'\n'+text.slice(0,400)+(text.length>400?'…':'');
+      return head+' · 结果与执行回执一致，'+delivery+'。'+detail+'\n'+excerpt(step.text,400);
     },
     approvalState:()=>approvalState(),
     approvalHistoryFor(query){
@@ -189,15 +224,9 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     state(pin=null) {
       requireThat(ready());
       requireThat(pin===null||typeof pin==='string'&&/^[a-f0-9]{32}$/.test(pin));
-      const key = q.setting('mac');
-      const contact = receiver.online(), resources = capacity();
-      const dispatch = {
-        mac:q.dispatch('mac',!key?'unpaired':!contact?'offline':!receiver.worker?'legacy':
-          receiver.worker.executorReady?'ready':'waiting'),
-        server:q.dispatch('server',resources.pauseBackground?'pressure':'ready')
-      };
+      const resources=capacity(),dispatch=lanes(resources);
       const jobs=q.recent(pin).map(({result,...j})=>{
-        const output = result && JSON.parse(result);
+        const output = readResult(result);
         const storageState=output?.artifact && q.files && q.jobs.storageState(j.id);
         return {...j,...(storageState?{storageState}:{}),goal:j.goal.slice(0,96),text:output?.text?.slice(0,400),
           file:!!output?.artifact && j.state==='done' && Date.now()-j.updated < q.fileDays(j.id)*86400000};

@@ -1,7 +1,8 @@
 import {factsText} from './facts-service.mjs';
-import {planIntent,statusText,deviceText} from './intent.mjs';
+import {planIntent,statusText,deviceText,mediaCandidate,relayIntent,quickIntent} from './intent.mjs';
 import {bindingOf} from './request-repository.mjs';
 import {protocol} from './features.mjs';
+import {defaults} from './room-config.mjs';
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
 import { checkRelease } from './release.mjs';
 import { workerVersion } from './protocol.mjs';
@@ -35,16 +36,17 @@ export function describe(state, resources=false) {
     'Mac 接收器 '+worker.version+' · '+(worker.executorReady?'执行器自检通过':'执行器未就绪'):'Mac 最近有联系，执行器状态未知';
   const label={running:'已领取',queued:'排队中',unknown:'执行待核对',expired:'已过期',paused:'已暂停',ready:'等待投递',sending:'投递中',done:'已投递',cancelled:'已关闭'};
   const list=jobs.filter(j=>!j.diagnostic).sort((a,b)=>b.updated-a.updated);
+  const labels=new Map(list.map(j=>[j.id,(j.unbound?'控制台单 ':'')+j.id.slice(0,8)]));
   const lane=({status,blockerId,queued})=>{
-    const id=blockerId?.slice(0,8);
-    const reason={review:`${id} 执行待核对，暂停接单`,running:`${id} 已领取`,
+    const id=labels.get(blockerId);
+    const reason={review:(id?id+' ':'')+'执行待核对，暂停接单',running:id?id+' 已领取':'执行槽已满',
       ready:'可接单',pressure:'资源紧张，暂缓新计算',offline:'等待连接',waiting:'等待执行器',
       legacy:'可排队',unpaired:'暂不可派单'}[status];
     return reason+(queued?' · 已排队 '+queued+' 项':'');
   };
   const lines=[mac+' · '+lane(dispatch.mac),
     '服务器 · '+lane(dispatch.server)+(resources&&c?.availableMiB!=null?' · 可用 '+c.availableMiB+' MiB':'')];
-  const approvals=state.approvals||[];
+  const approvals=(state.approvals||[]).filter(a=>labels.has(a.job));
   const phase=a=>a.expired||a.deadline<=(state.now??Date.now())?'审批已超时':
     a.choice?'审批决定等待设备确认':a.connected===false?'审批等待设备重连':'待审批';
   const summary=rows=>{
@@ -55,15 +57,15 @@ export function describe(state, resources=false) {
   const requests=item=>approvals.filter(a=>a.job===item.id&&a.target===item.target&&
     (a.step==null||a.step===item.step));
   if (approvals.length) {
-    const ids=[...new Set(approvals.map(a=>(a.target==='mac'?'Mac ':'服务器 ')+a.job.slice(0,8)))];
+    const ids=[...new Set(approvals.map(a=>(a.target==='mac'?'Mac ':'服务器 ')+labels.get(a.job)))];
     lines.push(ids.join('、')+' · '+summary(approvals)+(approvals.some(a=>phase(a)==='待审批')?'，请打开小罗控制台':''));
   }
   if (!resources) {
     for (const item of list.filter(j=>j.state==='running'||j.state==='queued').slice(0,8)) {
       const waiting=dependencyLabel(item);
-      const progress=waiting?waiting+' '+item.dependency.id.slice(0,8):
+      const progress=waiting?[waiting,labels.get(item.dependency.id)].filter(Boolean).join(' '):
         requests(item).length?summary(requests(item)):item.progress||label[item.state];
-      lines.push(item.id.slice(0,8)+' · '+(item.target==='mac'?'Mac':'服务器')+' · '+progress);
+      lines.push(labels.get(item.id)+' · '+(item.target==='mac'?'Mac':'服务器')+' · '+progress);
     }
     const j=list[0];
     if (!j) lines.push('暂无任务。');
@@ -73,7 +75,7 @@ export function describe(state, resources=false) {
       const delivery=deliveryLabel(j);
       const result=j.execution==='needs_review'?'结果待核对':
         !j.accepted && (j.deliveryUnknown || j.delivery==='unsent')?'已回报':'';
-      lines.push('最近任务 '+j.id.slice(0,8)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
+      lines.push('最近任务 '+labels.get(j.id)+'（'+(j.target==='mac'?'Mac':'服务器')+'）'+
         ([result,delivery].filter(Boolean).join('，')||progress||label[j.state])+'。');
     }
   }
@@ -91,18 +93,30 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
   const inspect=/^\/协作\s+(?:进度|校验)\s+([0-9a-f]{8,32})\s*$/i.exec(text);
   const info=/^\/协作\s+(状态|资源)\s*$/.exec(text);
   const status=/^(?:Mac(?:端)?(?:小罗)?|小罗[（(]Mac[）)])\s*[，,:：]?\s*(?:现在|目前)?\s*(?:在吗|(?:是否|是不是)\s*在线吗?|在线吗|状态|任务进度(?:怎么样了?)?|任务处理好了没|任务怎么样了)[？?。!！]*$/iu.test(text.trim());
-  const direct=!explicit && natural===true && !m.parent_id && !m.root_id && !m.thread_id;
-  const enabled=direct && room?.options?.().naturalMac!==false;
-  const media=direct && room?.options?.().naturalMedia!==false && mediaGoal?.(text);
-  const match=/^\/协作\s+(mac|server|服务器|自动)(?:\s+([0-9]{1,3})m)?\s+([\s\S]+)$/i.exec(text);
+  const standalone=!m.parent_id && !m.root_id && !m.thread_id;
+  const direct=!explicit && natural===true && standalone;
+  const options=direct?room?.options?.():null;
+  const enabled=direct && options?.naturalMac!==false;
+  const match=/^\/协作\s+(mac|server|服务器|自动)(?:\s+([0-9]{1,3})m)?\s+(\S[\s\S]*)$/i.exec(text);
   const automatic=match?.[1]==='自动';
-  const plan=automatic?planIntent(match[3],{automatic:true}):enabled && room?.origin?planIntent(text):null;
-  const route=!!(media || enabled && (status||quick||(room?.origin?plan:macIntent(text))));
-  if (!explicit && !route && !room?.origin) return false;
-  if (!owner || event.sender.sender_id?.open_id!==owner || !allowed || !/^om_[a-z0-9_-]+$/i.test(m.message_id)) return explicit||route;
+  const authenticated=owner && event.sender.sender_id?.open_id===owner && allowed && /^om_[a-z0-9_-]+$/i.test(m.message_id);
   const fresh=m.create_time && Math.abs(Date.now()-Number(m.create_time))<300000;
+  const relayCommand=explicit && /^\/协作\s+接力/u.test(text);
+  const classified=direct || automatic ? planIntent(automatic?match[3]:text,{automatic}) : null;
+  let plan=(automatic || enabled && room?.origin)?classified:null;
+  if(relayCommand)plan=relayIntent(text,standalone);
+  if(quick && (enabled || explicit))plan=quickIntent(quick);
+  // Media recognition is a fallback, never a replacement for the original
+  // device assignment, a read-only request, or an explicit refusal.
+  const media=direct && authenticated && fresh && options?.naturalMedia!==false && !quick && !status &&
+    mediaGoal && mediaCandidate(text,classified) && mediaGoal(text);
+  const legacy=!room?.origin && enabled && (!classified || classified.kind==='work') && macIntent(text);
+  const route=!!(media || enabled && (status||quick||plan||legacy));
+  if (!explicit && !route && !room?.origin) return false;
+  if (!authenticated) return explicit||route;
   const id='feishu-'+m.message_id;
   let source,stamp;
+  const snapshot=pin=>source && room.scopedState?room.scopedState(source):room.state(pin);
   const current=()=>{try{return chat()===m.chat_id && (!source||bindingOf(room.origin())===stamp)}catch{return false}};
   const tell=(kind,text,job)=>void Promise.resolve().then(()=>{
     const valid=recipient=>(recipient===undefined||recipient===m.chat_id) && current() && (!job || !room.accepted || room.accepted(job.id));
@@ -127,13 +141,16 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     }
     if(!fresh)return explicit||route;
     const attach=source?{origin:source,localOnly:true}:{};
+    const relay=plan?.kind==='relay';
+    const relayBlocked=relay && (!source || room.relayEnabled?.()!==true);
     const facts=plan?.kind==='meeting'||plan?.kind==='tasks';
-    const isRead=inspect||info||facts||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
-      (!quick && !match && !route);
+    const isRead=inspect||info||facts||relayBlocked||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
+      (!quick && !match && !route && !relay);
     if(source && isRead && room.inbound(id,source,'reply'))return true;
-    if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
+    if(relayBlocked)tell('relay','接力未开启、私聊未绑定或 Mac 接收器暂不支持接力。未派发任务。');
+    else if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
     else if (/^\/协作\s+(?:版本|检查更新)\s*$/.test(text)) {
-      const {online,worker}=room.state();
+      const {online,worker}=snapshot();
       const devices='服务器 '+workerVersion+' · Mac '+(online?worker?.version||'版本未知':'离线');
       if(text.trim().endsWith('检查更新')) {
         void checkRelease().then(({version})=>tell('version',devices+'\n项目索引 '+version+
@@ -144,34 +161,36 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase(),source));
     else if (facts) tell('facts',source?factsText(room,source,plan):'请先在已绑定的私聊中查询。');
     else if (plan?.kind==='clarify') tell('clarify',plan.text);
-    else if (quick) {
-      if(source && /进程|读文件|读取|执行|渲染|检查|磁盘|日志|查看|查一下|分支|插件|命令|自查|写入|目录|重启|内存|剩余空间|接收器|自检|调度器|CPU|GPU/iu.test(quick)){
-        room.inbound(id,source,'reply');
-        tell('clarify','快问只能讨论文字。要核对设备，请直接说需要检查的内容。');
-      }else room.create({id,target:'mac',goal:quick,quick:true,...attach});
-    }
+    else if (quick && plan?.kind!=='status')room.create({id,target:'mac',goal:quick,quick:true,...attach});
     else if (source && (plan?.kind==='status'||direct&&status)) {
       const target=plan?.target??'mac';
-      if(room.taskFacts && /任务|进度|队列/u.test(text)){
-        tell('status',deviceText(room.state(null),target)+'。\n'+factsText(room,source,{kind:'tasks',target:/他那边/u.test(text)&&!/mac/iu.test(text)?undefined:target}));
+      if(room.taskFacts && room.scopedState){
+        const indirect=/他那边/u.test(text)&&!/mac/iu.test(text);
+        const device=indirect?'':deviceText(snapshot(),target)+'。\n';
+        tell('status',device+factsText(room,source,{kind:'tasks',target:indirect?undefined:target}));
         return true;
       }
       const pin=room.latest(source,target);
-      const snapshot=room.state(pin??null);
-      const job=pin?snapshot.jobs.find(j=>j.id===pin):null;
-      tell('status',statusText(snapshot,job??null,target));
+      const currentState=snapshot(pin??null);
+      const job=pin?currentState.jobs.find(j=>j.id===pin):null;
+      tell('status',statusText(currentState,job??null,target));
     }
-    else if (info || direct&&status || plan?.kind==='status') tell('status',describe(source?room.scopedState(source):room.state(),info?.[1]==='资源'));
-    else if (!match && !route) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
+    else if (info || direct&&status || plan?.kind==='status') tell('status',describe(snapshot(),info?.[1]==='资源'));
+    else if (!match && !route && !relay) tell('error','可用 /协作 自动 任务、/协作 mac 任务、/协作 server 任务、/协作 资源 或 /协作 状态。');
     else if(plan?.kind==='compare' && !source)tell('error','当前会话未绑定，无法安全汇总两端结果。');
     else {
       const compare=plan?.kind==='compare';
       const goal=compare?plan.steps.mac:media||plan?.goal||match?.[3]?.trim()||text.trim();
       const target=compare?'mac':plan?.target??(automatic?placement(goal):!match||match[1].toLowerCase()==='mac'?'mac':'server');
-      const minutes=Number(match?.[2]||room.requestMinutes?.(id,target)||room.options?.()[target+'Minutes']||(target==='mac'?180:10));
-      const job=room.create({id,target,minutes,goal,...attach,...(compare?{compare:plan.steps.server}:{})});
+      const minutes=Number(match?.[2]||room.requestMinutes?.(id,target)||room.options?.()[target+'Minutes']||defaults[target+'Minutes']);
+      const job=room.create({id,target,minutes,goal,...attach,...(relay?{relay:true}:{}),...(compare?{compare:plan.steps.server}:{})});
       if ((target==='mac'||source) && job?.first && report) {
-        const lane=room.state().dispatch[target];
+        if(relay){
+          const direction=target==='mac'?'Mac → 服务器':'服务器 → Mac';
+          tell('accepted',direction+' 接力任务 '+job.id.slice(0,8)+' 已保存。两端可见原目标，只交接一次文字摘要，不传文件或工具权限。',job);
+          return true;
+        }
+        const lane=snapshot().dispatch[target];
         const hint={offline:'等待 Mac 连接',waiting:'等待执行器就绪',running:'等待空位',pressure:'等待资源恢复'}[lane.status];
         const who=compare?'双机':target==='mac'?'Mac':'服务器';
         tell('accepted',who+' 任务 '+job.id.slice(0,8)+' 已保存'+(hint?'，'+hint:'')+'。',job);
@@ -190,6 +209,7 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     // Older hosts do not attach a submission hint.
     if (e.submissionHint) tell('error',e.submissionHint);
     else if (e.message==='请先在控制台配对 Mac。') tell('error','请先在控制台的双机协作中配对 Mac。');
+    else if (e.message==='explicit relay unavailable')tell('error','接力暂不可用或任务包含受保护的内容。未派发任务。');
     else if (e.message==='quick unavailable') tell('error','快问需要 Mac 接收器 2.6 以上在线。');
     else tell('error',e instanceof DispatchHeld ? e.message : '未确认任务已保存，请在控制台核对。');
   }

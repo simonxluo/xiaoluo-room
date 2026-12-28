@@ -12,7 +12,7 @@ const approvalLabels={
   unavailable:'审批通道不可用',unconfirmed:'审批回执待核对'
 };
 
-function excerpt(value,limit=env.facts.summaryChars) {
+export function excerpt(value,limit=env.facts.summaryChars) {
   // Check the whole value before shortening it. Keep user and tool text on a
   // single line so it cannot introduce another apparent task or status.
   if(!approvalText(value))return '内容已隐藏';
@@ -49,13 +49,8 @@ function stepFact(q,binding,{id,originTarget},now) {
   if(j.expires<=now && ['queued','running','ready'].includes(j.state))
     j.state=j.state==='running'?'unknown':'expired';
   const approval=approvalPhase(q.jobs.approval(j),j.state,now);
-  let text;
-  if(j.result){
-    try {text=JSON.parse(j.result)?.text;} catch { /* Legacy malformed result. */ }
-  }
-  const usable=typeof text==='string' && !!text.trim();
-  const state=resultState(usable?j:{...j,result:null});
-  if(!usable && (j.result!=null || ['ready','sending','done'].includes(j.state))){
+  const state=resultState(j);
+  if(j.result==null && ['ready','sending','done'].includes(j.state)){
     state.execution='needs_review';
     state.delivery=j.receipt?'sent':j.deliveryIssue?'unsent':'unknown';
   }
@@ -63,12 +58,12 @@ function stepFact(q,binding,{id,originTarget},now) {
   const accepted=!!receipt && q.dependencies.acceptedReceipt(id,receipt.step,receipt.digest);
   return {
     id,shortId:q.requests.shortId(binding,id),originTarget,target:j.target,
-    step:j.step,reportStep:receipt?.step??null,state:j.state,created:j.created,updated:j.updated,
+    relayStage:j.relayStage,step:j.step,reportStep:receipt?.step??null,state:j.state,created:j.created,updated:j.updated,
     goal:excerpt(j.goal,96),phase:phase({...j,...state},approval),approval,
     execution:state.execution,delivery:state.delivery,deliveryIssue:j.deliveryIssue,
     verifiedReceipt:!!receipt,accepted,lateEvidenceAt:j.lateEvidenceAt,
     progress:j.state==='running' && j.progress?excerpt(j.progress):null,
-    summary:receipt?excerpt(text):null
+    summary:receipt?excerpt(receipt.text):null
   };
 }
 
@@ -109,6 +104,7 @@ function describeStep(j,comparison,compact){
   const route=j.originTarget===j.target?target:(devices[j.originTarget]||'初始设备未知')+' → '+target;
   const renewed=j.reportStep!=null && j.reportStep!==j.step;
   const parts=[(comparison?j.shortId+' · ':'')+route+' · 第 '+((j.reportStep??j.step)+1)+' 步',j.phase];
+  if(j.relayStage)parts.push('接力 '+j.relayStage+'/2');
   const approval=approvalLabels[j.approval];
   if(approval && approval!==j.phase)parts.push(approval);
   if(!compact && j.progress && j.approval==='none')parts.push(j.progress);

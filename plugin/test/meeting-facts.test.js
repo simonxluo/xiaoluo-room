@@ -156,6 +156,30 @@ test('SSE overlap rechecks every retained ID even if the newest record is identi
   assert.equal(link.status().gap,null)
 })
 
+test('a clean SSE reconnect retains the history cursor but invalidates an outstanding reply',async t=>{
+  const f=await fixture(t)
+  const link=f.open('mac')
+  await link.probe()
+  const {id}=f.post('server','@mac 在吗')
+  await until(()=>link.status().cursor===id)
+  const {generation}=link.status()
+  let now=0
+  const room=meeting(link,()=>now,undefined,undefined,{wakeSession:'wake'})
+  room.setWaking(true)
+  const call=action=>room.execute({action,id,generation,text:'在'},{agent:{session:{id:'wake'}}})
+  assert.deepEqual(ids(await call('read')),[id])
+  for(const res of f.streams)res.destroy()
+  await until(()=>link.status().state==='offline')
+  await link.probe()
+  assert.equal(link.status().generation,generation)
+  assert.equal(link.status().cursor,id)
+  assert.equal((await call('send')).reason,'not-invited')
+  assert.equal(room.status().used,0)
+  now+=2000
+  assert.deepEqual(ids(await call('read')),[id])
+  assert.equal((await call('send')).ok,true)
+})
+
 test('automatic replies require a live invitation, same generation and exact read before spending budget',async()=>{
   const sent=[]
   const original={id:63,t:123,who:'server-lead',text:'@home 你好'}
@@ -200,4 +224,50 @@ test('automatic replies require a live invitation, same generation and exact rea
   assert.ok((await room.execute({action:'send',text:'@server 普通提问'},ordinary)).ok)
   assert.ok((await room.send('面板发言')).ok)
   assert.deepEqual(sent,['回复 #63 在的','@server 普通提问','面板发言'])
+})
+
+test('a previous, paused or offline read cannot authorize a reply after recovery',async()=>{
+  const sent=[]
+  const snapshot={state:'online',role:'mac',generation:'A',cursor:1,
+    messages:[{id:1,t:1,who:'server',text:'@mac 在吗'}]}
+  let now=0
+  const room=meeting({status:()=>snapshot,send:text=>sent.push(text)},()=>now,undefined,undefined,{wakeSession:'wake'})
+  const call=action=>room.execute({action,id:1,generation:'A',text:'在'},{agent:{session:{id:'wake'}}})
+  room.setWaking(true)
+  await call('read')
+  room.setWaking(false)
+  room.setWaking(true)
+  assert.equal((await call('send')).reason,'not-invited')
+  room.setWaking(false)
+  now+=2000
+  await call('read')
+  room.setWaking(true)
+  assert.equal((await call('send')).reason,'not-invited')
+  snapshot.state='offline'
+  now+=2000
+  assert.deepEqual(ids(await call('read')),[1])
+  snapshot.state='online'
+  assert.equal((await call('send')).reason,'not-invited')
+  assert.equal(room.status().used,0)
+  now+=2000
+  await call('read')
+  await call('send')
+  assert.deepEqual(sent,['回复 #1 在'])
+})
+
+test('a rate pause also invalidates a pending reply when the rolling hour resets',async()=>{
+  let now=0
+  const snapshot={state:'online',role:'mac',generation:'A',cursor:1,
+    messages:[{id:1,t:1,who:'server',text:'@mac 在吗'}]}
+  const room=meeting({status:()=>snapshot,send:()=>({ok:true})},()=>now,undefined,undefined,{wakeSession:'wake'})
+  room.setWaking(true)
+  room.configure({...room.status().policy,hourlyLimit:1,pauseMinutes:1})
+  await room.execute({action:'send',text:'先前发言'})
+  now=3595000
+  const call=action=>room.execute({action,id:1,generation:'A',text:'在'},{agent:{session:{id:'wake'}}})
+  await call('read')
+  assert.equal((await call('send')).reason,'hourlyLimit')
+  now+=61000
+  assert.equal(room.status().turns,1)
+  assert.equal((await call('send')).reason,'not-invited')
 })

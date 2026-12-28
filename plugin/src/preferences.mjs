@@ -3,12 +3,9 @@ import {requireThat,hash} from './utils.mjs';
 import {receiverFeatures} from './features.mjs';
 
 import {roomConfigRepository} from './room-config-repository.mjs';
-import {schema} from './room-config.mjs';
-export {schema,defaults,valid,validatePatch} from './room-config.mjs';
-const meetingKeys=['assistantReplies','mentions','groupNotices','hourlyLimit','pauseMinutes','wakeSeconds',
-  'duplicateSeconds','readSeconds','batchSize','probeSeconds'];
+import {schema,meetingPolicy} from './room-config.mjs';
+export {schema,defaults,valid,validatePatch,pick} from './room-config.mjs';
 export const mediaKeys=['previewSeconds','previewWidth','previewThreads'];
-export const pick=(keys,values)=>Object.fromEntries(keys.map(k=>[k,values[k]]));
 export function effectiveMinutes(worker,minutes) {
   const features=receiverFeatures(worker);
   return features.approvals ? (features.fixedMinutes??minutes) : null;
@@ -18,7 +15,7 @@ export function preferences(q,handoffs,db) {
   let record=config.load(),macAck,serverAck;
   const values=()=>record.values;
   const meeting=()=>{
-    const policy=pick(meetingKeys,values());
+    const policy=meetingPolicy(values());
     return {policy,tag:hash(JSON.stringify(policy)).slice(0,24)};
   };
   function commit(data) {
