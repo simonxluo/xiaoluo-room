@@ -19,10 +19,23 @@
         "en": "Xiaoluo Room"
       },
       "description": {
-        "zh": "双端会议、Mac 接单、服务器调度、审批和文件回传共用一个版本。默认仅启用会议功能。接单需要本机配对，调度需要接入已认证的服务端。",
-        "en": "Meetings, paired Mac execution, server scheduling, approvals and file delivery in one bundle. Defaults to meeting only. Execution requires local pairing or an authenticated server bridge."
+        "zh": "默认仅启用会议面板，共用同一 DSH 进程中的已配对 Mac 接收器或内嵌服务端。已有接收器时无需再启用接单。",
+        "en": "The meeting panel uses the paired Mac receiver or embedded server in the same DSH process. Keep the default meeting mode if a receiver is already installed."
       },
       "versions": [
+        {
+          "version": "2.17.0",
+          "publishTimestamp": 1798448033,
+          "engines": {
+            "dsh": ">=0.3.0-rc.1"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/simonxluo/xiaoluo-room",
+            "commit": "d9237c94b33e0eecd726c2d3678e61ccefc4e14e",
+            "path": "plugin"
+          }
+        },
         {
           "version": "2.16.1",
           "publishTimestamp": 1798441873,
