@@ -1,3 +1,4 @@
+import {taskFacts} from './task-facts.mjs';
 import {bindingOf} from './request-repository.mjs';
 import {schema} from './room-config.mjs';
 import {hash,requireThat} from './utils.mjs';
@@ -115,10 +116,16 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
   return {
     owner,create,
     ...(origin?{origin,inbound,
+      rejectUnbound(id){
+        requireThat(ready());
+        // Separate namespace from bindingOf([chat,session,workspace]).
+        return q.requests.select(hash(id).slice(0,32),hash('unbound-inbound'),'reply');
+      },
       handled:id=>{
         const key=hash(id).slice(0,32),record=q.requests.route(key);
         return record?record.route!=='im':q.jobs.hasRoot(key);
       },
+      taskFacts:(source,query)=>taskFacts(q,scope(source),query),
       latest:(source,target)=>q.requests.latest(scope(source),target),
       accepted:id=>{const j=q.get(id);return !!j&&['queued','running'].includes(j.state)}
     }:{}),
@@ -144,14 +151,9 @@ export function ownerService({q,origin,ready,options,prefs,settings,access,appro
     },
     inspect(prefix,source){
       requireThat(ready() && typeof prefix==='string' && /^[a-f0-9]{8,32}$/.test(prefix));
-      const matches=q.jobs.matching(prefix);
+      const matches=q.jobs.matching(prefix,source?scope(source):undefined);
       if (matches.length!==1) return '未找到唯一任务，请从控制台核对编号。';
       const j=matches[0], head=j.id.slice(0,8)+' · '+(j.target==='mac'?'Mac':'服务器');
-      if(source){
-        const binding=scope(source), record=q.requests.route(j.id);
-        if(!record)return head+' · 未绑定会话，请从控制台核对进度与结果。';
-        if(record.binding!==binding)return '未找到唯一任务，请从控制台核对编号。';
-      }
       const issue=q.pairingIssue(j);
       if (issue) return head+' · '+issue+'。';
       if (j.state==='queued') {

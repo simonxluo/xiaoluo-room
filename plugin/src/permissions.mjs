@@ -14,6 +14,7 @@ export async function classify(exec,workspace,scope) {
   if(exec.host || exec.parent || definition?.name!==name || !a || typeof a!=='object' ||
       !Object.isFrozen(a) || Array.isArray(a))return manual;
   if(name==='job_list' && definition.host==='independent' && only(a))return {kind:'routine'};
+  if(name==='room_facts' && only(a))return {kind:'routine'};
   if(name==='xiaoluo_room' && a.action==='status' && only(a,'action'))return {kind:'routine'};
   if(definition.host!=='bound' || !['read','grep','write','edit'].includes(name))return manual;
   try {

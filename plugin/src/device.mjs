@@ -23,7 +23,7 @@ async function seesProbe(root,id) {
   finally {await file?.close();}
 }
 
-export function deviceService({q,ready,options,prefs,settings,access,approvals,versions,signal,
+export function deviceService({q,ready,readFacts,options,prefs,settings,access,approvals,versions,signal,
   storage,root,send,waitMs,ownerReview}) {
   let lastContact=0,lastPollAt=0,worker,wake,closed=false;
   const cancellation=new Map();
@@ -44,6 +44,7 @@ export function deviceService({q,ready,options,prefs,settings,access,approvals,v
     const data = authenticate(q,raw);
     const paired = q.setting('mac');
     requireThat(ready());
+    if (data?.op==='roomFacts')return readFacts(data);
     if (data?.op==='archived' && q.files) {
       requireThat(/^[0-9a-f]{32}$/.test(data.id)&&Number.isSafeInteger(data.step));
       return {files:q.jobs.archived(data.id,data.step,hash(paired))};

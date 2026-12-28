@@ -1,4 +1,5 @@
-import {planIntent,statusText} from './intent.mjs';
+import {factsText} from './facts-service.mjs';
+import {planIntent,statusText,deviceText} from './intent.mjs';
 import {bindingOf} from './request-repository.mjs';
 import {protocol} from './features.mjs';
 // Call on the original authenticated Feishu event, before synthesizing any DSH prompts.
@@ -113,6 +114,7 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       source=room.origin();
       if(!source?.session || source.chat!==m.chat_id){
         if(!fresh || !explicit && !route)return explicit||route;
+        if(room.rejectUnbound?.(id))return true;
         source=null;
         tell('error','当前会话未绑定，未提交任务。请先在这里建立对话。');
         return true;
@@ -125,7 +127,8 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     }
     if(!fresh)return explicit||route;
     const attach=source?{origin:source,localOnly:true}:{};
-    const isRead=inspect||info||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
+    const facts=plan?.kind==='meeting'||plan?.kind==='tasks';
+    const isRead=inspect||info||facts||plan?.kind==='status'||plan?.kind==='clarify'||(direct&&status)||
       (!quick && !match && !route);
     if(source && isRead && room.inbound(id,source,'reply'))return true;
     if (!room) tell('error','协作暂不可用，请稍后在控制台核对。');
@@ -139,6 +142,7 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
       } else tell('version',devices);
     }
     else if (inspect) tell('inspect',room.inspect(inspect[1].toLowerCase(),source));
+    else if (facts) tell('facts',source?factsText(room,source,plan):'请先在已绑定的私聊中查询。');
     else if (plan?.kind==='clarify') tell('clarify',plan.text);
     else if (quick) {
       if(source && /进程|读文件|读取|执行|渲染|检查|磁盘|日志|查看|查一下|分支|插件|命令|自查|写入|目录|重启|内存|剩余空间|接收器|自检|调度器|CPU|GPU/iu.test(quick)){
@@ -148,6 +152,10 @@ export function command(event, { owner, chat, allowed, room, report, natural=fal
     }
     else if (source && (plan?.kind==='status'||direct&&status)) {
       const target=plan?.target??'mac';
+      if(room.taskFacts && /任务|进度|队列/u.test(text)){
+        tell('status',deviceText(room.state(null),target)+'。\n'+factsText(room,source,{kind:'tasks',target:/他那边/u.test(text)&&!/mac/iu.test(text)?undefined:target}));
+        return true;
+      }
       const pin=room.latest(source,target);
       const snapshot=room.state(pin??null);
       const job=pin?snapshot.jobs.find(j=>j.id===pin):null;

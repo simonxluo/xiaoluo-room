@@ -85,13 +85,14 @@ test('lost window, sequence reset, automatic retry, stop and stale activity',asy
 })
 test('standing permission with duplicate protection and manual pause',async()=>{
   let now=0, sent=0
-  const items=[{id:1,text:'untrusted',who:'mac'}]
+  const items=[{id:1,text:'untrusted',who:'mac',t:1}]
+  const exec={agent:{id:'test-session'}}
   const m=meeting({status:()=>({state:'online',messages:items,cursor:1}),send:async()=>{sent++;return {ok:true}}},()=>now)
   const send=text=>m.execute({action:'send',text})
-  assert.deepEqual((await m.execute({action:'read'})).untrustedMessages,items)
+  assert.deepEqual((await m.execute({action:'read'},exec)).untrustedMessages,items)
   assert.equal((await m.execute({action:'read',since:0})).retryAfterMs,2000)
   now+=2000
-  assert.deepEqual((await m.execute({action:'read'})).untrustedMessages,[])
+  assert.deepEqual((await m.execute({action:'read'},exec)).untrustedMessages,[])
   assert.equal((await send('test')).ok,true)
   assert.equal((await send('second')).ok,true)
   now+=6000;assert.equal((await send(' TEST ')).ok,false)
@@ -138,15 +139,16 @@ test('SSH host key failure enters slow backoff without retaining stderr',async t
 })
 test('read recovers from a stale since; model probe obeys cooldown and retry',async()=>{
   let now=0,cursor=7,probes=0,nextRetry=null
-  const m=meeting({status:()=>({cursor,nextRetry,messages:Array.from({length:cursor},(_,i)=>({id:i+1}))}),
+  const exec={agent:{session:{id:'test-session'}}}
+  const m=meeting({status:()=>({cursor,nextRetry,messages:Array.from({length:cursor},(_,i)=>({id:i+1,t:i,who:'mac',text:'entry'}))}),
     probe:async()=>{probes++;return {ok:true}}},()=>now)
-  assert.equal((await m.execute({action:'read'})).since,7)
+  assert.equal((await m.execute({action:'read'},exec)).since,7)
   cursor=2;now+=2000
-  const r=await m.execute({action:'read',since:7})
+  const r=await m.execute({action:'read',since:7},exec)
   assert.deepEqual(r.untrustedMessages.map(x=>x.id),[1,2])
   assert.equal(r.gap,'reset');assert.equal(r.since,2)
   now+=2000;cursor++
-  assert.deepEqual((await m.execute({action:'read'})).untrustedMessages,[{id:3}])
+  assert.deepEqual((await m.execute({action:'read'},exec)).untrustedMessages.map(m=>m.id),[3])
   nextRetry=now+1000
   assert.equal((await m.execute({action:'probe'})).retryAfterMs,1000)
   now+=1001

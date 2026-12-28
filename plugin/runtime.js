@@ -28,7 +28,7 @@ export async function bindServer(ctx, bridge) {
   const [{host},{command},{dsh},{feishu}] = await Promise.all([
     import('./src/host.mjs'),import('./src/control.mjs'),import('./src/agent.mjs'),import('./src/feishu.mjs')
   ])
-  const options = bridge.options({dsh,feishu})
+  const options = bridge.options({dsh:(h,w,s,u,options)=>dsh(h,w,s,u,{...options,scope:options?.scope??ctx}),feishu})
   if (!options?.ready?.() || typeof options.server !== 'function' || typeof options.send !== 'function' ||
       typeof bridge.attach !== 'function') throw Error('Authenticated room bridge required')
   ctx.effect(()=>{

@@ -1,3 +1,4 @@
+import {factQuery} from './fact-query.mjs';
 import {deliveryLabel,dependencyLabel} from './console-view.mjs';
 
 // The bridge authenticates the original, unquoted private event. This module
@@ -50,6 +51,8 @@ export function planIntent(text,{automatic=false}={}) {
     return automatic?clarify(scopeQuestion):null;
   const status=snapshot(s);
   if (status) return status;
+  const facts=factQuery(s);
+  if(facts)return facts;
   const hasMac=mac.test(s)||/本地(?:素材|资源|视频|照片|文件|项目)/u.test(s);
   const hasServer=server.test(s);
   if (!automatic && !hasMac && !hasServer) return null;
@@ -73,6 +76,8 @@ export function planIntent(text,{automatic=false}={}) {
   const op=check||action.exec(body);
   if (!op) return null;
   const object=body.slice(op[0].length).replace(/^(?:一下|下|一下子)/u,'');
+  if(check && /(?:回复|回信|答复|进度|协作记录|房间消息|任务(?:状态|结果|#|编号)|#[0-9])/u.test(object))
+    return clarify('请用“房间 #编号”或“任务 编号”查询记录。我还没有派发任务。');
   if (!/[\p{L}\p{N}]/u.test(object) || /^(?:为什么|原因|怎么回事|啥情况)[?。!]*$/u.test(object)) return clarify(scopeQuestion);
   if (/(?:正常|异常|失败|成功|完成|了|没|出错|报错|进度|测试中|执行中|运行中|升级中|安装中|到哪里)[。!]*$/u.test(body)) return null;
   if (question.test(body) && !(check && /磁盘|硬盘|存储|cpu|内存|显存|日志|进程|目录|文件|服务状态/u.test(body)
@@ -82,7 +87,7 @@ export function planIntent(text,{automatic=false}={}) {
   return {kind:'work',target:hasMac?'mac':'server',goal:text.trim()};
 }
 
-function deviceText(state,target) {
+export function deviceText(state,target) {
   const lane=state.dispatch?.[target];
   const busy={running:'执行槽已满',review:'有任务待核对，暂停接单',pressure:'资源紧张，暂缓接单'}[lane?.status];
   if (target==='server') return '服务器'+(busy || (lane?.status==='ready'?'可接单':'接单状态未知'));

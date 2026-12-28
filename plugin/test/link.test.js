@@ -11,6 +11,7 @@ import {WebSocketServer} from 'ws'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createLink,endpoint} from '../link.js'
 import {checkpoint} from '../session.js'
+import {until} from './fixture.js'
 
 test('no default target; refuse unsafe URLs',()=>{
   for(const u of ['ssh://-oProxyCommand','ssh://foo bar','ws://example.org/ws','wss://secret@example.org/ws','wss://example.org/ws?t=x']) assert.throws(()=>endpoint(u))
@@ -95,4 +96,34 @@ test('a rebuilt WS room starts at zero even when old cold-start since equals the
   assert.equal(link.status().gap,'reset')
   assert.deepEqual(offsets,[2,0])
   assert.deepEqual(link.status().messages.map(m=>m.id),[1,2])
+})
+
+test('WS reconnect verifies one overlapping row before trusting reused message IDs',async t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'room-reuse-')))
+  const tokenFile=join(dir,'key')
+  writeFileSync(tokenFile,randomBytes(32).toString('hex'),{mode:0o600})
+  const server=new WebSocketServer({host:'127.0.0.1',port:0})
+  await once(server,'listening')
+  const link=createLink({url:'ws://127.0.0.1:'+server.address().port+'/ws',role:'mac',tokenFile})
+  t.after(()=>{link.stop();server.close();rmSync(dir,{recursive:true,force:true})})
+  const offsets=[]
+  let text='old'
+  server.on('connection',(ws,req)=>{
+    const since=Number(new URL(req.url,'ws://127.0.0.1').searchParams.get('since'))
+    offsets.push(since)
+    for(let id=since+1;id<=2;id++)ws.send(JSON.stringify({type:'message',who:'server',id,t:id,text}))
+    ws.send(JSON.stringify({type:'ready',seq:2,role:'mac',protocol:2}))
+  })
+  assert.equal((await link.probe()).ok,true)
+  const original=link.status().generation
+  for(const socket of server.clients)socket.terminate()
+  await until(()=>link.status().state==='offline')
+  text='new'
+  assert.equal((await link.probe()).ok,false)
+  assert.deepEqual(link.status().messages,[])
+  assert.equal((await link.probe()).ok,true)
+  assert.notEqual(link.status().generation,original)
+  assert.equal(link.status().gap,'reset')
+  assert.deepEqual(link.status().messages.map(m=>m.text),['new','new'])
+  assert.deepEqual(offsets,[0,1,0])
 })

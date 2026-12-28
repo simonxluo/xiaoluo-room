@@ -37,7 +37,29 @@ export function jobRepository(q) {
     bindPrincipal,pair,busyForUpdate,reschedule,
     hasRoot: id=>!!q.one('SELECT 1 FROM roots WHERE id=?',id),
     submission: id=>q.one('SELECT minutes,accepted FROM submissions WHERE id=?',id),
-    matching: prefix=>q.db.prepare('SELECT * FROM jobs WHERE diagnostic=0 AND id LIKE ? LIMIT 2').all(prefix+'%'),
+    matching: (prefix,binding)=>q.db.prepare(`SELECT j.* FROM jobs j
+      ${binding?"JOIN room_inbound r ON r.id=j.id AND r.binding=? AND r.route='work'":''}
+      WHERE j.diagnostic=0 AND j.id BETWEEN ? AND ? LIMIT 2`)
+      .all(...(binding?[binding]:[]),prefix.padEnd(32,'0'),prefix.padEnd(32,'f')),
+    // No approval callback, tool arguments, receipt token or handoff note can
+    // leave the repository through this read-only conversation projection.
+    fact: (binding,id)=>q.one(`SELECT j.id,j.goal,j.target,j.step,j.state,j.progress,j.result,
+      j.created,j.updated,j.expires,j.id IN quick_jobs AS quick,coalesce(j.receipt<>'',0) AS receipt,
+      s.late_at AS lateEvidenceAt,s.outcome,d.reason AS deliveryIssue,
+      EXISTS (SELECT 1 FROM job_dependencies x WHERE x.job=j.id
+        AND NOT EXISTS (SELECT 1 FROM job_acceptance WHERE job=x.parent)) AS waiting
+      FROM jobs j JOIN room_inbound r ON r.id=j.id AND r.route='work' AND r.binding=?
+      LEFT JOIN step_reports s ON s.id=j.id AND s.step=j.step
+      LEFT JOIN delivery_failures d ON d.id=j.id
+      WHERE j.id=? AND j.diagnostic=0`,binding,id),
+    // Prefer an open request over a settled sibling. Reading approvalHub.state()
+    // would refresh the live lane and can change the database.
+    approval: ({id,step,target})=>q.one(`SELECT ended,decision IS NOT NULL AS decided,
+      coalesce(receipt_deadline,deadline) AS due,
+      CASE WHEN conflict_at IS NOT NULL THEN 'unconfirmed' ELSE coalesce(late_outcome,outcome) END AS outcome
+      FROM approval_log WHERE job=? AND step=? AND target=?
+      ORDER BY ended IS NULL DESC, (ended IS NULL AND decision IS NULL) DESC, ended DESC, opened DESC
+      LIMIT 1`,id,step,target),
     macRunning: ()=>!!q.one("SELECT 1 FROM jobs WHERE target='mac' AND state='running'"),
     cancelled: (id,step,target)=>!!q.one(
       "SELECT 1 FROM jobs WHERE id=? AND step=? AND target=? AND state='cancelled'",id,step,target),

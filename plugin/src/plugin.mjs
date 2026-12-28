@@ -3,7 +3,8 @@ import { dirname, resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFile, writeFile } from 'node:fs/promises';
 import { workerVersion } from './protocol.mjs';
-import { listen } from './mac.mjs';
+import {registerMacFacts} from './facts-tool.mjs';
+import { listen,privateKey,transport } from './mac.mjs';
 
 // A single, local receipt for a pending upgrade. Never interpret a command
 // or a filename from the network. With no installation in progress, no writes.
@@ -29,6 +30,13 @@ export async function apply(ctx, config) {
   const connection = harnessConnection(ctx);
   const onReady = await readiness(config.state);
   const abort = new AbortController();
+  ctx.inject?.(['tools'],child=>{
+    let rpc;
+    registerMacFacts(child,async (packet,signal)=>{
+      rpc??=transport(config.endpoint,await privateKey(config.state),abort.signal);
+      return rpc(packet,signal);
+    });
+  });
   ctx.effect(()=>{
     const stopped=listen(config,abort.signal,connection,onReady).catch(()=>{
       if (!abort.signal.aborted) console.warn('[room] listener stopped; check local profile and duplicate receivers');

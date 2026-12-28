@@ -19,6 +19,7 @@ export function readEnv(source=process.env,home=homedir()) {
       defaultHome,dshHome,state:join(home,desktop.state),profile:join(dshHome,desktop.profile),
       defaultProfile:join(defaultHome,desktop.profile),releases:join(defaultHome,desktop.releases)
     }),
+    facts:Object.freeze({...defaults.facts}),
     imVersions:Object.freeze([...desktop.imVersions]),
     sqlite:Object.freeze({
       busyMs:integer('ROOM_SQLITE_BUSY_MS',sqlite.busyMs,0,5000),

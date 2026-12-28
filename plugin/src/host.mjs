@@ -15,6 +15,8 @@ import {approvalHub} from './approval-hub.mjs';
 import {deviceService} from './device.mjs';
 import {ownerService} from './owner.mjs';
 import {schedulerService} from './scheduler.mjs';
+import {factsService} from './facts-service.mjs';
+import {provideServerFacts} from './facts-tool.mjs';
 import {deliveryService} from './delivery.mjs';
 
 function approvalPage(link) {
@@ -78,22 +80,24 @@ export function host({ origin, protectWrites=false, storage, ownerReview=false, 
   const roots=id=>q.files?.local(id)?storage.media:root;
   const versions=updates(q,catalog(releaseRoot),()=>receiver.current());
   const shared={q,origin,ready,options,prefs,settings,access,approvals,versions,signal};
-  const receiver=deviceService({...shared,storage,root,send,waitMs,ownerReview});
+  const receiver=deviceService({...shared,readFacts:data=>facts.remote(data)??{available:false},storage,root,send,waitMs,ownerReview});
   const delivery=deliveryService({q,matches,signal,options,roots,pace,link,send,split:storage?.splitDelivery});
   const scheduler=schedulerService({q,signal,ready,options,prefs,approvals,approvalStandby,
     receiver,delivery,server,capacity,ownerReview});
   const owner=ownerService({...shared,receiver,capacity,roots,pace,storage});
+  const facts=factsService({q,ready,origin,receiver,owner});
+  const detach=origin?provideServerFacts(facts.local):null;
   function signal() {
     receiver.wake();
     scheduler.signal();
   }
   signal();
   return {
-    ...owner,device:receiver.device,options,chat:chat?.handle,
+    ...owner,contact:receiver.online,device:receiver.device,options,chat:chat?.handle,
     file:(raw,stream)=>q.files.exchange(raw,stream),
     handleFile:q.files ? (req,res)=>fileRoute({file:q.files.exchange},req,res) : undefined,
     close() {
-      scheduler.close(); receiver.close(); chat?.close(); approvals.close(); q.close();
+      detach?.(); scheduler.close(); receiver.close(); chat?.close(); approvals.close(); q.close();
     }
   };
 }

@@ -1,6 +1,7 @@
 import WebSocket from 'ws'
 import { randomUUID } from 'node:crypto'
 import {checkpoint,message,windowOfMessages,retryMs} from './session.js'
+import {meetingWindow} from './src/meeting-facts.mjs'
 import {request,backfill} from './legacy.js'
 import { readFileSync, lstatSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
@@ -38,13 +39,20 @@ export function createLink(config) {
   let cursor=url?saved.read():0, persisted=false, dirty=false, saveTimer, gap=null, problem=null
   let stableNonce=false
   let protocol=legacy?'sse/1':'ws/1', messages=[], revision=randomUUID()
+  // Local continuity token, distinct from the UI revision. Never persist it
+  // across a process restart or reuse it for a rebuilt room.
+  let generation=randomUUID()
+  function reset(){
+    generation=randomUUID()
+    cursor=0;messages=[];gap='reset'
+  }
   const pending=new Map()
   // Observers fire only for live peer frames after the handshake: staged replay, history
   // backfill and this device's own sends never notify, so a reconnect cannot wake anyone.
   const listeners=new Set()
   function onMessage(fn){ listeners.add(fn); return () => listeners.delete(fn) }
   function status(known){
-    return {state,url:url||'',role,nextRetry,revision,version,protocol,cursor,persisted,gap,problem,
+    return {state,url:url||'',role,nextRetry,revision,generation,version,protocol,cursor,persisted,gap,problem,
       ...(known===revision?{}:{messages:messages.slice()})}
   }
   function flush(){
@@ -59,8 +67,11 @@ export function createLink(config) {
     if(!legacy && m.who===role) pending.get(m.nonce)?.ack(m)
     if(m.id<=cursor) return
     if(cursor && m.id!==cursor+1) gap='missing'
+    else if(gap==='reset') gap=null
     cursor=m.id;messages.push(m)
-    if(messages.length>100) messages.shift()
+    if(messages.length>meetingWindow) messages.shift()
+    if(gap==='missing' && messages.length===meetingWindow &&
+       cursor-messages[0].id===meetingWindow-1)gap=null
     changed()
     if(m.who!==role) for(const fn of listeners){ try{ fn(m) }catch{} }
   }
@@ -91,15 +102,28 @@ export function createLink(config) {
     function watch(ms){
       clearTimeout(watchdog);watchdog=setTimeout(()=>fail(),ms);watchdog.unref()
     }
+    function replaced(rows) {
+      const cached=new Map(messages.map(m=>[m.id,m]))
+      return rows.some(m=>{
+        const old=cached.get(m.id)
+        return old && (old.t!==m.t || old.who!==m.who || old.text!==m.text || old.nonce!==m.nonce)
+      })
+    }
     function commit(seq,history){
       if(active!==ctx||state!=='connecting')return
-      if(seq<cursor) { cursor=0;messages=[];gap='reset' }
+      if(seq<cursor || replaced(stage.list) || (history&&replaced(history.list)))reset()
+      const first=history?.first||stage.first
+      // Never splice cached rows from one room into an unrelated replay
+      // when the overlap has already been lost.
+      if(messages.length && first>cursor){
+        reset()
+        gap='missing'
+      }
       const all=new Map()
       for(const m of [...messages,...(history?.list||[]),...stage.list]) all.set(m.id,m)
-      const first=history?.first||stage.first
       if(stage.skipped || history?.skipped || (cursor && first>cursor+1) ||
         (history?.last && stage.first>history.last+1) || (seq>cursor && !stage.last)) gap='missing'
-      messages=[...all.values()].sort((a,b)=>a.id-b.id).slice(-100)
+      messages=[...all.values()].sort((a,b)=>a.id-b.id).slice(-meetingWindow)
       cursor=Math.max(seq,stage.last,history?.last||0)
       stage.list.length=0
       changed();flush()
@@ -127,9 +151,9 @@ export function createLink(config) {
               if(handshake) return fail()
               handshake=true
               stableNonce=frame.stableNonce===true
-              if(cursor && stage.first>cursor+1){
+              if(cursor && stage.first>cursor+(messages.length?0:1)){
                 watch(75000)
-                cancelBackfill=backfill(url,cursor,(history,reason)=>{
+                cancelBackfill=backfill(url,messages.length?cursor-1:cursor,(history,reason)=>{
                   if(active!==ctx)return
                   // A failed catch-up must not acknowledge a newer replay.
                   if(!history?.first || history.last<stage.first-1)return fail(reason)
@@ -149,10 +173,10 @@ export function createLink(config) {
     }
     try{
       const token=credential(config.tokenFile)
-      // On a cold start rebuild the last display window even when nothing new arrived.
-      const since=messages.length?cursor:Math.max(0,cursor-100)
+      // Include a single overlap on reconnect to detect reused sequence IDs.
+      const since=Math.max(0,cursor-(messages.length?1:meetingWindow))
       socket=new WebSocket(url+'?since='+since,{
-        headers:{Authorization:'Bearer '+token,'X-Room-Protocol':'2','X-Room-Window':'100'},
+        headers:{Authorization:'Bearer '+token,'X-Room-Protocol':'2','X-Room-Window':String(meetingWindow)},
         handshakeTimeout:12000,maxPayload:65536,perMessageDeflate:false,followRedirects:false
       })
       ctx.socket=socket
@@ -171,13 +195,12 @@ export function createLink(config) {
             if(frame.role!==undefined && frame.role!==role) return fail('identity')
             if(frame.protocol!==undefined && (frame.protocol!==2 || frame.role!==role))return fail('protocol')
             protocol=frame.protocol===2?'ws/2':'ws/1'
+            if(stage.last>frame.seq) return fail('protocol')
             // Even when a cold snapshot includes the tail, a lower sequence
             // means the old since may have hidden the start of a rebuilt room.
-            if(frame.seq<cursor && since>0){
-              gap='reset';cursor=0;messages=[];changed();return fail()
+            if((frame.seq<cursor || replaced(stage.list)) && since>0){
+              reset();changed();return fail()
             }
-            if(frame.seq<cursor) gap='reset'
-            if(stage.last>frame.seq) return fail('protocol')
             commit(frame.seq)
           }else if(frame.type==='message'){
             const m=message(frame)
